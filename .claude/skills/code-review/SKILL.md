@@ -442,7 +442,7 @@ If any new MCP tools were added or existing tools renamed in `hindsight-api-slim
 - **`_ALL_TOOLS` set** in `mcp_tools.py` — must include the new tool name
 - **`tools_to_register` default set** in `register_mcp_tools()` in `mcp_tools.py` — must include the new tool name
 - **`_SINGLE_BANK_TOOLS` set** in `hindsight-api-slim/hindsight_api/api/mcp.py` — must include the new tool if it is bank-scoped (not a bank-management tool like `list_banks`/`create_bank`)
-- **`MCP_TOOL_GROUPS`** in `hindsight-control-plane/src/components/bank-config-view.tsx` — must include the new tool in the appropriate group for the UI tool selector
+- **`getMcpToolGroups`** in `hindsight-control-plane/src/components/bank-config-view.tsx` — must include the new tool in the appropriate group for the UI tool selector
 - **Tool count assertions** in tests (e.g., `test_mcp_tools.py`) — must be updated to reflect the new count
 
 ### 11. Check backup/restore table coverage
