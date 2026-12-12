@@ -16,7 +16,7 @@ from contextvars import ContextVar
 from datetime import datetime
 from importlib import metadata
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, Literal, get_args
 from urllib.parse import quote
 
 import aiohttp
@@ -47,6 +47,7 @@ DEFAULT_USER_AGENT = f"hindsight-client-python/{_CLIENT_VERSION}"
 #: refused with 422 rather than silently dropping the attachments.
 ContentBlock = dict[str, Any]
 from hindsight_client_api.api import (
+    audit_api,
     bank_transfer_api,
     banks_api,
     directives_api,
@@ -54,11 +55,13 @@ from hindsight_client_api.api import (
     documents_api,
     entities_api,
     files_api,
-    knowledge_base_api,
+    knowledge_banks_api,
+    knowledge_base_api,  # deprecated alias, remove in 2.x
     memory_api,
     mental_models_api,
     monitoring_api,
     operations_api,
+    pages_api,
     webhooks_api,
 )
 from hindsight_client_api.models import (
@@ -68,11 +71,30 @@ from hindsight_client_api.models import (
     retain_request,
 )
 from hindsight_client_api.models.bank_profile_response import BankProfileResponse
+from hindsight_client_api.models.create_knowledge_bank_request import CreateKnowledgeBankRequest
 from hindsight_client_api.models.file_retain_response import FileRetainResponse
+from hindsight_client_api.models.get_memory_units_request import GetMemoryUnitsRequest
+from hindsight_client_api.models.get_memory_units_response import GetMemoryUnitsResponse
+from hindsight_client_api.models.knowledge_bank_config_response import KnowledgeBankConfigResponse
+from hindsight_client_api.models.knowledge_bank_config_update import KnowledgeBankConfigUpdate
+from hindsight_client_api.models.knowledge_bank_list_response import KnowledgeBankListResponse
+from hindsight_client_api.models.knowledge_bank_response import KnowledgeBankResponse
+from hindsight_client_api.models.knowledge_deleted_response import KnowledgeDeletedResponse
+from hindsight_client_api.models.knowledge_document_detail_response import KnowledgeDocumentDetailResponse
+from hindsight_client_api.models.knowledge_document_list_response import KnowledgeDocumentListResponse
+from hindsight_client_api.models.knowledge_ingest_request import KnowledgeIngestRequest
+from hindsight_client_api.models.knowledge_ingest_response import KnowledgeIngestResponse
+from hindsight_client_api.models.knowledge_ingest_text_item import KnowledgeIngestTextItem
+from hindsight_client_api.models.knowledge_search_request import KnowledgeSearchRequest
+from hindsight_client_api.models.knowledge_search_response import KnowledgeSearchResponse
+from hindsight_client_api.models.knowledge_tags_response import KnowledgeTagsResponse
+from hindsight_client_api.models.list_documents_response import ListDocumentsResponse
 from hindsight_client_api.models.list_memory_units_response import ListMemoryUnitsResponse
+from hindsight_client_api.models.memory_unit_response import MemoryUnitResponse
 from hindsight_client_api.models.recall_response import RecallResponse
 from hindsight_client_api.models.reflect_include_options import ReflectIncludeOptions
 from hindsight_client_api.models.reflect_response import ReflectResponse
+from hindsight_client_api.models.refresh_mental_model_request import RefreshMentalModelRequest
 from hindsight_client_api.models.retain_response import RetainResponse
 from hindsight_client_api.models.tool_calls_include_options import ToolCallsIncludeOptions
 from hindsight_client_api.models.version_response import VersionResponse
@@ -80,6 +102,21 @@ from hindsight_client_api.models.version_response import VersionResponse
 # Sentinel for "argument not provided", where None is itself a meaningful value
 # the server distinguishes from absence (e.g. parent_id=None means "the root").
 _UNSET: Any = object()
+
+
+def _tag_groups_to_models(request_model: type, tag_groups: list[dict[str, Any]] | None) -> list[Any] | None:
+    """Turn tag_groups dicts into the request's own union model.
+
+    The generator names that one shared union after the first schema that uses it, so the
+    class name changes whenever the spec gains an earlier-sorting tag_groups field (#6785).
+    Reading it off the request's field annotation (Optional[List[Union]]) never goes stale.
+    """
+    if tag_groups is None:
+        return None
+    annotation = request_model.model_fields["tag_groups"].annotation
+    (list_type,) = [a for a in get_args(annotation) if a is not type(None)]
+    (union_model,) = get_args(list_type)
+    return [union_model.from_dict(tg) for tg in tag_groups]
 
 
 def _run_async(coro):
@@ -91,6 +128,21 @@ def _run_async(coro):
         asyncio.set_event_loop(loop)
 
     return loop.run_until_complete(coro)
+
+
+def _warn_renamed(old: str, new: str) -> None:
+    """Warn that ``old`` was renamed to ``new`` (pages used to be "knowledge pages")."""
+    warnings.warn(
+        f"{old} is deprecated, use {new}; it will be removed in Hindsight 2.x.", DeprecationWarning, stacklevel=3
+    )
+
+
+def _renamed_arg(new_value: Any, old_value: Any, old: str, new: str) -> Any:
+    """Return ``new_value``, falling back to the deprecated ``old_value`` with a warning."""
+    if old_value is None:
+        return new_value
+    _warn_renamed(old, new)
+    return new_value if new_value is not None else old_value
 
 
 def _warn_if_operation_id_dropped(retain_async: bool, operation_id: str | None) -> None:
@@ -129,9 +181,7 @@ def _trigger_input(trigger: dict[str, Any]) -> Any:
 
     model = mental_model_trigger_input.MentalModelTriggerInput
     unnamed_defaults = {
-        name: None
-        for name, field in model.model_fields.items()
-        if name not in trigger and field.default is not None
+        name: None for name, field in model.model_fields.items() if name not in trigger and field.default is not None
     }
     return model(**unnamed_defaults, **trigger)
 
@@ -259,6 +309,7 @@ class Hindsight:
         - ``client.operations``: Async operation tracking (OperationsApi)
         - ``client.webhooks``: Webhook management (WebhooksApi)
         - ``client.files``: File upload (FilesApi)
+        - ``client.knowledge_banks``: Knowledge banks (KnowledgeBanksApi)
         - ``client.monitoring``: Health/version checks (MonitoringApi)
     """
 
@@ -277,31 +328,39 @@ class Hindsight:
             base_url: The base URL of the Hindsight API server
             api_key: Optional API key for authentication (sent as Bearer token)
             timeout: Request timeout in seconds (default: 300.0)
-            user_agent: Override the default ``User-Agent`` header. Integrations
-                should set this to identify themselves (e.g.
-                ``"hindsight-crewai/1.2.0"``). Defaults to
-                ``hindsight-client-python/<version>``.
+            user_agent: Product token placed in front of the client's own in the
+                ``User-Agent`` header. Integrations should set this to identify
+                themselves (e.g. ``"hindsight-crewai/1.2.0"`` is sent as
+                ``"hindsight-crewai/1.2.0 hindsight-client-python/<version>"``).
+                Defaults to ``hindsight-client-python/<version>`` alone.
             max_attempts: Total attempts for *idempotent* calls (recall, reflect)
                 when the server reports it is at capacity (429/503). 1 disables
                 retrying. Waits honour ``Retry-After`` and are jittered; writes are
                 never retried here.
         """
+        # Generated routes already start with a slash, like the handwritten bank
+        # routes. Normalize once so a URL copied with a trailing slash works for both.
+        base_url = base_url.rstrip("/")
         config = hindsight_client_api.Configuration(host=base_url, access_token=api_key)
         self._api_client = hindsight_client_api.ApiClient(config)
-        self._api_client.user_agent = user_agent or DEFAULT_USER_AGENT
+        # Prefix rather than replace, so the server still learns the client version behind an
+        # integration. Before, a caller's value replaced the default and the version was lost.
+        self._api_client.user_agent = f"{user_agent} {DEFAULT_USER_AGENT}" if user_agent else DEFAULT_USER_AGENT
         self._timeout = timeout
         self._max_attempts = max(1, max_attempts)
         # Per-client RNG so jitter is injectable in tests and independent of any
         # seeding the calling application does to the global `random` module.
         self._retry_rng = random.Random()
-        self._base_url = base_url.rstrip("/")
-        self._api_key = api_key
+        self._base_url = base_url
         self._retain_suspended: ContextVar[bool] = ContextVar("retain_suspended", default=False)
         if api_key:
             self._api_client.set_default_header("Authorization", f"Bearer {api_key}")
         self._memory_api = memory_api.MemoryApi(self._api_client)
         self._banks_api = banks_api.BanksApi(self._api_client)
         self._mental_models_api = mental_models_api.MentalModelsApi(self._api_client)
+        self._pages_api = pages_api.PagesApi(self._api_client)
+        self._knowledge_banks_api = knowledge_banks_api.KnowledgeBanksApi(self._api_client)
+        # Deprecated alias (old paths), backs the `knowledge_base` property. Remove in 2.x.
         self._knowledge_base_api = knowledge_base_api.KnowledgeBaseApi(self._api_client)
         self._directives_api = directives_api.DirectivesApi(self._api_client)
         self._files_api = files_api.FilesApi(self._api_client)
@@ -310,6 +369,7 @@ class Hindsight:
         self._operations_api = operations_api.OperationsApi(self._api_client)
         self._webhooks_api = webhooks_api.WebhooksApi(self._api_client)
         self._monitoring_api = monitoring_api.MonitoringApi(self._api_client)
+        self._audit_api = audit_api.AuditApi(self._api_client)
         self._document_transfer_api = document_transfer_api.DocumentTransferApi(self._api_client)
         self._bank_transfer_api = bank_transfer_api.BankTransferApi(self._api_client)
 
@@ -378,8 +438,19 @@ class Hindsight:
         return self._mental_models_api
 
     @property
+    def pages(self) -> pages_api.PagesApi:
+        """Low-level Pages API — folder/page tree, page CRUD, search, export."""
+        return self._pages_api
+
+    @property
+    def knowledge_banks(self) -> knowledge_banks_api.KnowledgeBanksApi:
+        """Low-level Knowledge Banks API — banks, ingest, search, documents, operations, config."""
+        return self._knowledge_banks_api
+
+    @property
     def knowledge_base(self) -> knowledge_base_api.KnowledgeBaseApi:
-        """Low-level Knowledge Base API — folder/page tree, page CRUD, search, export."""
+        """Deprecated: use :attr:`pages`. Calls the old, deprecated paths. Remove in 2.x."""
+        _warn_renamed("knowledge_base", "pages")
         return self._knowledge_base_api
 
     @property
@@ -406,6 +477,11 @@ class Hindsight:
     def monitoring(self) -> monitoring_api.MonitoringApi:
         """Low-level Monitoring API — health check, version, metrics."""
         return self._monitoring_api
+
+    @property
+    def audit(self) -> audit_api.AuditApi:
+        """Low-level Audit API — list a bank's audit log, get one entry with its bodies."""
+        return self._audit_api
 
     def __enter__(self):
         """Context manager entry."""
@@ -461,7 +537,7 @@ class Hindsight:
         self,
         bank_id: str,
         content: str | list[ContentBlock],
-        timestamp: datetime | None = None,
+        timestamp: datetime | str | None = None,
         context: str | None = None,
         document_id: str | None = None,
         metadata: dict[str, str] | None = None,
@@ -471,6 +547,10 @@ class Hindsight:
         update_mode: str | None = None,
         retain_async: bool = False,
         operation_id: str | None = None,
+        observation_scopes: Literal["per_tag", "combined", "all_combinations", "shared"]
+        | list[list[str]]
+        | None = None,
+        strategy: str | None = None,
     ) -> RetainResponse:
         """
         Store a single memory (sync wrapper — prefer :meth:`aretain` in async code).
@@ -481,7 +561,7 @@ class Hindsight:
                 content blocks so an image sits inline where it actually appears —
                 see :data:`ContentBlock`. The block form needs a vision-capable
                 retain LLM server-side.
-            timestamp: Optional event timestamp
+            timestamp: Optional event timestamp (datetime, ISO string, or "unset" for timeless content)
             context: Optional context description
             document_id: Optional document ID for grouping
             metadata: Optional user-defined metadata
@@ -492,6 +572,8 @@ class Hindsight:
             update_mode: How to handle existing documents ('replace' or 'append')
             retain_async: If True, process asynchronously in background (default: False)
             operation_id: Optional caller-supplied UUID for idempotent async retries; ignored by sync retain
+            observation_scopes: Observation grouping mode or explicit tag scopes, as in retain_batch items
+            strategy: Named extraction strategy configured on the bank
 
         Returns:
             RetainResponse with success status
@@ -508,6 +590,10 @@ class Hindsight:
             item["resolve_entities"] = resolve_entities
         if update_mode is not None:
             item["update_mode"] = update_mode
+        if observation_scopes is not None:
+            item["observation_scopes"] = observation_scopes
+        if strategy is not None:
+            item["strategy"] = strategy
         batch_kwargs: dict[str, Any] = {
             "bank_id": bank_id,
             "items": [item],
@@ -636,7 +722,8 @@ class Hindsight:
         tags: list[str] | None = None,
         tags_match: Literal["any", "all", "any_strict", "all_strict", "exact"] = "any",
         tag_groups: list[dict[str, Any]] | None = None,
-        prefer_observations: bool = False,
+        prefer_observations: bool | None = None,
+        rerank: dict[str, bool | None] | None = None,
         min_scores: dict[str, float] | None = None,
         temporal_window: dict[str, Any] | None = None,
     ) -> RecallResponse:
@@ -665,8 +752,14 @@ class Hindsight:
             tag_groups: Optional list of tag group filters for advanced boolean tag matching.
             prefer_observations: When recalling raw facts ("world"/"experience") together with
                 "observation", drop any raw fact a returned observation was consolidated from, so the
-                observation supersedes it (no duplicate content). Disabled by default; no effect unless
-                "observation" and at least one raw type are both in ``types``.
+                observation supersedes it (no duplicate content). No effect unless "observation" and at
+                least one raw type are both in ``types``. ``None`` (default) uses the bank's
+                ``recall_prefer_observations`` config.
+            rerank: What a decision model set up for recall does beyond ordering, e.g.
+                ``{"prune": True, "dedup": True}``. ``prune`` drops the results it judges no help
+                instead of only ranking them last; ``dedup`` drops a result repeating a better-ranked
+                one, at the cost of one more decision-model request. A key left out (or ``None``) uses
+                the bank's ``recall_decision_model_prune`` / ``recall_decision_model_dedup`` config.
             min_scores: Optional per-stage score floors, e.g. ``{"semantic": 0.2, "final": 0.5}``.
                 ``semantic`` and ``keyword`` are retrieval-level cutoffs; ``reranker`` and ``final``
                 are applied to the scored results after reranking. Any omitted stage imposes no floor.
@@ -699,6 +792,7 @@ class Hindsight:
                 tags_match=tags_match,
                 tag_groups=tag_groups,
                 prefer_observations=prefer_observations,
+                rerank=rerank,
                 min_scores=min_scores,
                 temporal_window=temporal_window,
             )
@@ -724,6 +818,7 @@ class Hindsight:
         exclude_mental_model_ids: list[str] | None = None,
         reflect_search_observations_max_tokens: int | None = None,
         reflect_search_observations_include_entities: bool | None = None,
+        reflect_search_mental_models_max_tokens: int | None = None,
     ) -> ReflectResponse:
         """
         Generate a contextual answer based on bank identity and memories (sync wrapper — prefer :meth:`areflect` in async code).
@@ -761,6 +856,10 @@ class Hindsight:
             reflect_search_observations_include_entities: Whether search_observations attaches
                 resolved entity names, which can be over half the tool payload. None uses the
                 bank default (enabled).
+            reflect_search_mental_models_max_tokens: Token budget for the mental models the
+                agent's search_mental_models calls return in full. The best-ranked one is always in
+                full; the rest that do not fit come back as a snippet. None uses the bank's
+                reflect_default_options, then the shipped default.
 
         Returns:
             ReflectResponse with answer text, optionally facts used, optionally a 'trace' with
@@ -787,6 +886,7 @@ class Hindsight:
                 exclude_mental_model_ids=exclude_mental_model_ids,
                 reflect_search_observations_max_tokens=reflect_search_observations_max_tokens,
                 reflect_search_observations_include_entities=reflect_search_observations_include_entities,
+                reflect_search_mental_models_max_tokens=reflect_search_mental_models_max_tokens,
             )
         )
 
@@ -803,6 +903,9 @@ class Hindsight:
         offset: int = 0,
         tags: list[str] | None = None,
         tags_match: str | None = None,
+        document_id: str | None = None,
+        state: Literal["valid", "invalidated"] | None = None,
+        consolidation_state: Literal["failed", "pending", "done"] | None = None,
     ) -> ListMemoryUnitsResponse:
         """
         List memory units with pagination (sync wrapper — prefer :meth:`alist_memories` in async code).
@@ -822,6 +925,9 @@ class Hindsight:
                 offset=offset,
                 tags=tags,
                 tags_match=tags_match,
+                document_id=document_id,
+                state=state,
+                consolidation_state=consolidation_state,
             )
         )
 
@@ -838,6 +944,9 @@ class Hindsight:
         offset: int = 0,
         tags: list[str] | None = None,
         tags_match: str | None = None,
+        document_id: str | None = None,
+        state: Literal["valid", "invalidated"] | None = None,
+        consolidation_state: Literal["failed", "pending", "done"] | None = None,
     ) -> ListMemoryUnitsResponse:
         """List memory units with pagination (async — preferred over :meth:`list_memories`).
 
@@ -853,6 +962,10 @@ class Hindsight:
 
         tags / tags_match filter by the memories' tags ('any', 'all', 'any_strict',
         'all_strict', 'exact'; the server defaults to 'any').
+
+        document_id restricts results to one retained document. state selects
+        valid or invalidated facts; consolidation_state selects failed, pending,
+        or done consolidation. Omitted filters preserve the server defaults.
         """
         return await self._memory_api.list_memories(
             bank_id=bank_id,
@@ -866,6 +979,130 @@ class Hindsight:
             offset=offset,
             tags=tags,
             tags_match=tags_match,
+            document_id=document_id,
+            state=state,
+            consolidation_state=consolidation_state,
+            _request_timeout=self._timeout,
+        )
+
+    def get_memory(self, bank_id: str, memory_id: str) -> MemoryUnitResponse:
+        """
+        Fetch a single memory unit (sync wrapper — prefer :meth:`aget_memory` in async code).
+
+        See :meth:`aget_memory` for the full argument and return documentation.
+        """
+        return _run_async(self.aget_memory(bank_id=bank_id, memory_id=memory_id))
+
+    async def aget_memory(self, bank_id: str, memory_id: str) -> MemoryUnitResponse:
+        """Fetch a single memory unit: text, metadata, entities, dates and state
+        (async — preferred over :meth:`get_memory`)."""
+        return await self._memory_api.get_memory(
+            bank_id=bank_id,
+            memory_id=memory_id,
+            _request_timeout=self._timeout,
+        )
+
+    def get_memories(self, bank_id: str, ids: list[str]) -> GetMemoryUnitsResponse:
+        """
+        Fetch several memory units by ID (sync wrapper — prefer :meth:`aget_memories` in async code).
+
+        See :meth:`aget_memories` for the full argument and return documentation.
+        """
+        return _run_async(self.aget_memories(bank_id=bank_id, ids=ids))
+
+    async def aget_memories(self, bank_id: str, ids: list[str]) -> GetMemoryUnitsResponse:
+        """Fetch up to 100 memory units by ID in one request (async — preferred over :meth:`get_memories`).
+
+        Returns a response whose ``items`` maps each found ID to its unit (same fields as a
+        single fetch) and whose ``missing`` lists the IDs that do not exist in the bank or
+        that the caller cannot read. A malformed ID fails the whole request.
+        """
+        return await self._memory_api.get_memories(
+            bank_id=bank_id,
+            get_memory_units_request=GetMemoryUnitsRequest(ids=ids),
+            _request_timeout=self._timeout,
+        )
+
+    def list_documents(
+        self,
+        bank_id: str,
+        q: str | None = None,
+        tags: list[str] | None = None,
+        tags_match: str | None = None,
+        tag_groups: list[dict[str, Any]] | None = None,
+        time_field: Literal["created_at", "updated_at"] | None = None,
+        start_date: str | None = None,
+        end_date: str | None = None,
+        limit: int | None = None,
+        offset: int | None = None,
+        cursor: str | None = None,
+    ) -> ListDocumentsResponse:
+        """
+        List documents (sync wrapper — prefer :meth:`alist_documents` in async code).
+
+        See :meth:`alist_documents` for the full argument and return documentation.
+        """
+        return _run_async(
+            self.alist_documents(
+                bank_id=bank_id,
+                q=q,
+                tags=tags,
+                tags_match=tags_match,
+                tag_groups=tag_groups,
+                time_field=time_field,
+                start_date=start_date,
+                end_date=end_date,
+                limit=limit,
+                offset=offset,
+                cursor=cursor,
+            )
+        )
+
+    async def alist_documents(
+        self,
+        bank_id: str,
+        q: str | None = None,
+        tags: list[str] | None = None,
+        tags_match: str | None = None,
+        tag_groups: list[dict[str, Any]] | None = None,
+        time_field: Literal["created_at", "updated_at"] | None = None,
+        start_date: str | None = None,
+        end_date: str | None = None,
+        limit: int | None = None,
+        offset: int | None = None,
+        cursor: str | None = None,
+    ) -> ListDocumentsResponse:
+        """List documents in a bank (async — preferred over :meth:`list_documents`).
+
+        Args:
+            bank_id: The memory bank ID
+            q: Case-insensitive substring match on document ID or text (unindexed; for browsing)
+            tags: Only documents carrying these tags, matched per ``tags_match``
+            tags_match: 'any', 'all', 'any_strict' (server default), 'all_strict' or 'exact'
+            tag_groups: Compound boolean tag filter, same shape as recall's ``tag_groups``.
+                Not combined with ``tags``.
+            time_field: Axis to filter and order by, 'created_at' or 'updated_at' (default)
+            start_date: ISO-8601, inclusive
+            end_date: ISO-8601, exclusive
+            limit: Maximum documents to return (server default 100)
+            offset: Rows to skip; not combined with ``cursor``
+            cursor: The previous page's ``next_cursor``, to resume right after it
+
+        Returns:
+            ListDocumentsResponse with ``items``, ``total`` and ``next_cursor``
+        """
+        return await self._documents_api.list_documents(
+            bank_id=bank_id,
+            q=q,
+            tags=tags,
+            tags_match=tags_match,
+            tag_groups=json.dumps(tag_groups) if tag_groups else None,
+            time_field=time_field,
+            start_date=start_date,
+            end_date=end_date,
+            limit=limit,
+            offset=offset,
+            cursor=cursor,
             _request_timeout=self._timeout,
         )
 
@@ -1023,7 +1260,8 @@ class Hindsight:
             body["enable_reranking"] = enable_reranking
 
         url = f"{self._base_url}/v1/default/banks/{quote(bank_id, safe='')}"
-        headers = {"Authorization": f"Bearer {self._api_key}"} if self._api_key else {}
+        # Keep integration attribution and configured headers consistent with generated calls.
+        headers = self._api_client.default_headers.copy()
         async with aiohttp.ClientSession(trust_env=True) as session:
             async with session.put(
                 url, json=body, headers=headers, timeout=aiohttp.ClientTimeout(total=self._timeout)
@@ -1211,7 +1449,7 @@ class Hindsight:
         self,
         bank_id: str,
         content: str | list[ContentBlock],
-        timestamp: datetime | None = None,
+        timestamp: datetime | str | None = None,
         context: str | None = None,
         document_id: str | None = None,
         metadata: dict[str, str] | None = None,
@@ -1221,6 +1459,10 @@ class Hindsight:
         update_mode: str | None = None,
         retain_async: bool = False,
         operation_id: str | None = None,
+        observation_scopes: Literal["per_tag", "combined", "all_combinations", "shared"]
+        | list[list[str]]
+        | None = None,
+        strategy: str | None = None,
     ) -> RetainResponse:
         """
         Store a single memory (async — preferred over :meth:`retain`).
@@ -1231,7 +1473,7 @@ class Hindsight:
                 content blocks so an image sits inline where it actually appears —
                 see :data:`ContentBlock`. The block form needs a vision-capable
                 retain LLM server-side.
-            timestamp: Optional event timestamp
+            timestamp: Optional event timestamp (datetime, ISO string, or "unset" for timeless content)
             context: Optional context description
             document_id: Optional document ID for grouping
             metadata: Optional user-defined metadata
@@ -1242,6 +1484,8 @@ class Hindsight:
             update_mode: How to handle existing documents ('replace' or 'append')
             retain_async: If True, process asynchronously in background (default: False)
             operation_id: Optional caller-supplied UUID for idempotent async retries; ignored by sync retain
+            observation_scopes: Observation grouping mode or explicit tag scopes, as in retain_batch items
+            strategy: Named extraction strategy configured on the bank
 
         Returns:
             RetainResponse with success status
@@ -1258,6 +1502,10 @@ class Hindsight:
             item["resolve_entities"] = resolve_entities
         if update_mode is not None:
             item["update_mode"] = update_mode
+        if observation_scopes is not None:
+            item["observation_scopes"] = observation_scopes
+        if strategy is not None:
+            item["strategy"] = strategy
         batch_kwargs: dict[str, Any] = {
             "bank_id": bank_id,
             "items": [item],
@@ -1287,7 +1535,8 @@ class Hindsight:
         tags: list[str] | None = None,
         tags_match: Literal["any", "all", "any_strict", "all_strict", "exact"] = "any",
         tag_groups: list[dict[str, Any]] | None = None,
-        prefer_observations: bool = False,
+        prefer_observations: bool | None = None,
+        rerank: dict[str, bool | None] | None = None,
         min_scores: dict[str, float] | None = None,
         temporal_window: dict[str, Any] | None = None,
     ) -> RecallResponse:
@@ -1321,8 +1570,14 @@ class Hindsight:
 
             prefer_observations: When recalling raw facts ("world"/"experience") together with
                 "observation", drop any raw fact a returned observation was consolidated from, so the
-                observation supersedes it (no duplicate content). Disabled by default; no effect unless
-                "observation" and at least one raw type are both in ``types``.
+                observation supersedes it (no duplicate content). No effect unless "observation" and at
+                least one raw type are both in ``types``. ``None`` (default) uses the bank's
+                ``recall_prefer_observations`` config.
+            rerank: What a decision model set up for recall does beyond ordering, e.g.
+                ``{"prune": True, "dedup": True}``. ``prune`` drops the results it judges no help
+                instead of only ranking them last; ``dedup`` drops a result repeating a better-ranked
+                one, at the cost of one more decision-model request. A key left out (or ``None``) uses
+                the bank's ``recall_decision_model_prune`` / ``recall_decision_model_dedup`` config.
             min_scores: Optional per-stage score floors, e.g. ``{"semantic": 0.2, "final": 0.5}``.
                 ``semantic`` and ``keyword`` are retrieval-level cutoffs; ``reranker`` and ``final``
                 are applied to the scored results after reranking. Any omitted stage imposes no floor.
@@ -1353,16 +1608,7 @@ class Hindsight:
             else None,
         )
 
-        tag_groups_objs = None
-        if tag_groups is not None:
-            # The generator emits one union model for every tag_groups field and names it after
-            # the first schema that used it; there is no RecallRequest-specific class. Importing
-            # the non-existent name raised ModuleNotFoundError for every caller passing tag_groups.
-            from hindsight_client_api.models.mental_model_trigger_input_tag_groups_inner import (
-                MentalModelTriggerInputTagGroupsInner,
-            )
-
-            tag_groups_objs = [MentalModelTriggerInputTagGroupsInner.from_dict(tg) for tg in tag_groups]
+        tag_groups_objs = _tag_groups_to_models(recall_request.RecallRequest, tag_groups)
 
         min_scores_obj = None
         if min_scores is not None:
@@ -1374,10 +1620,19 @@ class Hindsight:
                 # Fail loud instead of silently dropping a misspelled floor, which
                 # would make the caller believe filtering is active when it is not.
                 raise ValueError(
-                    f"Unknown min_scores keys: {sorted(unknown)}. "
-                    f"Allowed keys: {sorted(allowed_min_scores)}."
+                    f"Unknown min_scores keys: {sorted(unknown)}. Allowed keys: {sorted(allowed_min_scores)}."
                 )
             min_scores_obj = MinScores.from_dict(min_scores)
+
+        rerank_obj = None
+        if rerank is not None:
+            from hindsight_client_api.models.rerank_options import RerankOptions
+
+            unknown_rerank = set(rerank) - {"prune", "dedup"}
+            if unknown_rerank:
+                # Fail loud, as for min_scores: a misspelled key would leave the bank's default on.
+                raise ValueError(f"Unknown rerank keys: {sorted(unknown_rerank)}. Allowed keys: ['dedup', 'prune'].")
+            rerank_obj = RerankOptions.from_dict(rerank)
 
         temporal_window_obj = None
         if temporal_window is not None:
@@ -1389,6 +1644,7 @@ class Hindsight:
             query=query,
             types=types,
             prefer_observations=prefer_observations,
+            rerank=rerank_obj,
             budget=budget,
             max_tokens=max_tokens,
             trace=trace,
@@ -1427,6 +1683,7 @@ class Hindsight:
         exclude_mental_model_ids: list[str] | None = None,
         reflect_search_observations_max_tokens: int | None = None,
         reflect_search_observations_include_entities: bool | None = None,
+        reflect_search_mental_models_max_tokens: int | None = None,
     ) -> ReflectResponse:
         """
         Generate a contextual answer based on bank identity and memories (async — preferred over :meth:`reflect`).
@@ -1464,6 +1721,10 @@ class Hindsight:
             reflect_search_observations_include_entities: Whether search_observations attaches
                 resolved entity names, which can be over half the tool payload. None uses the
                 bank default (enabled).
+            reflect_search_mental_models_max_tokens: Token budget for the mental models the
+                agent's search_mental_models calls return in full. The best-ranked one is always in
+                full; the rest that do not fit come back as a snippet. None uses the bank's
+                reflect_default_options, then the shipped default.
 
         Returns:
             ReflectResponse with answer text, optionally facts used, optionally a 'trace' with
@@ -1477,16 +1738,7 @@ class Hindsight:
                 tool_calls=ToolCallsIncludeOptions(output=include_tool_call_output) if include_tool_calls else None,
             )
 
-        tag_groups_objs = None
-        if tag_groups is not None:
-            # The generator emits one union model for every tag_groups field and names it after
-            # the first schema that used it; there is no RecallRequest-specific class. Importing
-            # the non-existent name raised ModuleNotFoundError for every caller passing tag_groups.
-            from hindsight_client_api.models.mental_model_trigger_input_tag_groups_inner import (
-                MentalModelTriggerInputTagGroupsInner,
-            )
-
-            tag_groups_objs = [MentalModelTriggerInputTagGroupsInner.from_dict(tg) for tg in tag_groups]
+        tag_groups_objs = _tag_groups_to_models(reflect_request.ReflectRequest, tag_groups)
 
         request_obj = reflect_request.ReflectRequest(
             query=query,
@@ -1504,6 +1756,7 @@ class Hindsight:
             exclude_mental_model_ids=exclude_mental_model_ids,
             reflect_search_observations_max_tokens=reflect_search_observations_max_tokens,
             reflect_search_observations_include_entities=reflect_search_observations_include_entities,
+            reflect_search_mental_models_max_tokens=reflect_search_mental_models_max_tokens,
         )
 
         return await _retry_on_capacity(
@@ -1586,9 +1839,11 @@ class Hindsight:
         bank_id: str,
         tags: list[str] | None = None,
         tags_match: Literal["any", "all", "exact"] | None = None,
-        detail: Literal["metadata", "content", "full"] | None = None,
+        detail: Literal["basic", "metadata", "content", "full"] | None = None,
         limit: int | None = None,
         offset: int | None = None,
+        exclude_knowledge_pages: bool | None = None,  # deprecated alias, remove in 2.x
+        exclude_pages: bool | None = None,
     ):
         """
         List all mental models in a bank (sync wrapper — prefer :meth:`alist_mental_models` in async code).
@@ -1603,6 +1858,8 @@ class Hindsight:
                 detail=detail,
                 limit=limit,
                 offset=offset,
+                exclude_pages=exclude_pages,
+                exclude_knowledge_pages=exclude_knowledge_pages,  # deprecated alias, remove in 2.x
             )
         )
 
@@ -1611,9 +1868,11 @@ class Hindsight:
         bank_id: str,
         tags: list[str] | None = None,
         tags_match: Literal["any", "all", "exact"] | None = None,
-        detail: Literal["metadata", "content", "full"] | None = None,
+        detail: Literal["basic", "metadata", "content", "full"] | None = None,
         limit: int | None = None,
         offset: int | None = None,
+        exclude_knowledge_pages: bool | None = None,  # deprecated alias, remove in 2.x
+        exclude_pages: bool | None = None,
     ):
         """
         List all mental models in a bank (async — preferred over :meth:`list_mental_models`).
@@ -1622,13 +1881,17 @@ class Hindsight:
             bank_id: The memory bank ID
             tags: Optional tags to filter by
             tags_match: How to match tags ("any", "all", or "exact")
-            detail: Detail level — "metadata" (names/tags/staleness), "content"
+            detail: Detail level — "basic" (names/tags, no staleness: skips a
+                scan of each model's memories), "metadata" (names/tags/staleness), "content"
                 (adds content/config), or "full" (includes the large
                 reflect_response provenance chains). Defaults server-side to
                 "metadata"; pass "content" or "full" when you need the models'
                 text, or read a single model with get_mental_model.
             limit: Maximum number of mental models to return
             offset: Number of mental models to skip (for pagination)
+            exclude_pages: Leave out the models that hold page content, listing
+                standalone mental models only (server default: false)
+            exclude_knowledge_pages: Deprecated spelling of ``exclude_pages``.
 
         Returns:
             ListMentalModelsResponse with items
@@ -1640,6 +1903,65 @@ class Hindsight:
             detail=detail,
             limit=limit,
             offset=offset,
+            # exclude_knowledge_pages: deprecated alias, remove in 2.x.
+            exclude_pages=_renamed_arg(
+                exclude_pages, exclude_knowledge_pages, "exclude_knowledge_pages", "exclude_pages"
+            ),
+            _request_timeout=self._timeout,
+        )
+
+    def search_mental_models(
+        self,
+        bank_id: str,
+        q: str,
+        limit: int | None = None,
+        tags: list[str] | None = None,
+        tags_match: str | None = None,
+        tag_groups: list[dict[str, Any]] | None = None,
+    ):
+        """
+        Hybrid search over mental models (sync wrapper — prefer :meth:`asearch_mental_models` in async code).
+
+        See :meth:`asearch_mental_models` for the full argument and return documentation.
+        """
+        return _run_async(
+            self.asearch_mental_models(
+                bank_id=bank_id, q=q, limit=limit, tags=tags, tags_match=tags_match, tag_groups=tag_groups
+            )
+        )
+
+    async def asearch_mental_models(
+        self,
+        bank_id: str,
+        q: str,
+        limit: int | None = None,
+        tags: list[str] | None = None,
+        tags_match: str | None = None,
+        tag_groups: list[dict[str, Any]] | None = None,
+    ):
+        """
+        Hybrid search over all of a bank's mental models, the ones behind pages included
+        (async — preferred over :meth:`search_mental_models`).
+
+        Args:
+            bank_id: The memory bank ID
+            q: Search query
+            limit: Maximum results to return (1-50, defaults to 10 server-side)
+            tags: Only return mental models carrying these tags, matched per ``tags_match`` (recall semantics)
+            tags_match: 'any', 'all', 'any_strict', 'all_strict' or 'exact' (server default 'any',
+                which also returns untagged mental models)
+            tag_groups: Compound boolean tag filter, same shape as recall's ``tag_groups``
+
+        Returns:
+            MentalModelSearchResponse with ranked results
+        """
+        return await self._mental_models_api.search_mental_models(
+            bank_id,
+            q,
+            limit=limit,
+            tags=tags,
+            tags_match=tags_match,
+            tag_groups=json.dumps(tag_groups) if tag_groups else None,
             _request_timeout=self._timeout,
         )
 
@@ -1647,7 +1969,7 @@ class Hindsight:
         self,
         bank_id: str,
         mental_model_id: str,
-        detail: Literal["metadata", "content", "full"] | None = None,
+        detail: Literal["basic", "metadata", "content", "full"] | None = None,
     ):
         """
         Get a specific mental model (sync wrapper — prefer :meth:`aget_mental_model` in async code).
@@ -1660,7 +1982,7 @@ class Hindsight:
         self,
         bank_id: str,
         mental_model_id: str,
-        detail: Literal["metadata", "content", "full"] | None = None,
+        detail: Literal["basic", "metadata", "content", "full"] | None = None,
     ):
         """
         Get a specific mental model (async — preferred over :meth:`get_mental_model`).
@@ -1668,7 +1990,7 @@ class Hindsight:
         Args:
             bank_id: The memory bank ID
             mental_model_id: The mental model ID
-            detail: Detail level — "metadata" (names/tags only), "content" (adds
+            detail: Detail level — "basic"/"metadata" (names/tags only), "content" (adds
                 content/config), or "full" (includes the large reflect_response
                 provenance chains). Defaults server-side to "full"; pass a lighter
                 level to avoid pulling large payloads you don't need.
@@ -1680,27 +2002,33 @@ class Hindsight:
             bank_id, mental_model_id, detail=detail, _request_timeout=self._timeout
         )
 
-    def refresh_mental_model(self, bank_id: str, mental_model_id: str):
+    def refresh_mental_model(self, bank_id: str, mental_model_id: str, mode: Literal["full"] | None = None):
         """
         Refresh a mental model (sync wrapper — prefer :meth:`arefresh_mental_model` in async code).
 
         See :meth:`arefresh_mental_model` for the full argument and return documentation.
         """
-        return _run_async(self.arefresh_mental_model(bank_id=bank_id, mental_model_id=mental_model_id))
+        return _run_async(self.arefresh_mental_model(bank_id=bank_id, mental_model_id=mental_model_id, mode=mode))
 
-    async def arefresh_mental_model(self, bank_id: str, mental_model_id: str):
+    async def arefresh_mental_model(self, bank_id: str, mental_model_id: str, mode: Literal["full"] | None = None):
         """
         Refresh a mental model (async — preferred over :meth:`refresh_mental_model`).
 
         Args:
             bank_id: The memory bank ID
             mental_model_id: The mental model ID
+            mode: "full" regenerates the content from scratch this once, whatever the
+                model's trigger mode is; the trigger is not changed. None runs the
+                model's own mode.
 
         Returns:
             RefreshMentalModelResponse with operation_id
         """
         return await self._mental_models_api.refresh_mental_model(
-            bank_id, mental_model_id, _request_timeout=self._timeout
+            bank_id,
+            mental_model_id,
+            refresh_mental_model_request=RefreshMentalModelRequest(mode=mode) if mode else None,
+            _request_timeout=self._timeout,
         )
 
     def dry_run_refresh_mental_model(self, bank_id: str, mental_model_id: str):
@@ -1866,35 +2194,37 @@ class Hindsight:
             bank_id, mental_model_id, _request_timeout=self._timeout
         )
 
-    # Knowledge base methods
+    # Page methods
 
-    def get_knowledge_base_tree(
+    def get_page_tree(
         self,
         bank_id: str,
         tags: list[str] | None = None,
         tags_match: str | None = None,
         tag_groups: list[dict[str, Any]] | None = None,
+        detail: Literal["basic", "metadata"] | None = None,
     ):
         """
-        Get the knowledge base as a nested folder/page tree (sync wrapper — prefer :meth:`aget_knowledge_base_tree` in async code).
+        Get the bank's pages as a nested folder/page tree (sync wrapper — prefer :meth:`aget_page_tree` in async code).
 
-        See :meth:`aget_knowledge_base_tree` for the full argument and return documentation.
+        See :meth:`aget_page_tree` for the full argument and return documentation.
         """
         return _run_async(
-            self.aget_knowledge_base_tree(bank_id=bank_id, tags=tags, tags_match=tags_match, tag_groups=tag_groups)
+            self.aget_page_tree(bank_id=bank_id, tags=tags, tags_match=tags_match, tag_groups=tag_groups, detail=detail)
         )
 
-    async def aget_knowledge_base_tree(
+    async def aget_page_tree(
         self,
         bank_id: str,
         tags: list[str] | None = None,
         tags_match: str | None = None,
         tag_groups: list[dict[str, Any]] | None = None,
+        detail: Literal["basic", "metadata"] | None = None,
     ):
         """
-        Get the knowledge base as a nested folder/page tree (async — preferred over :meth:`get_knowledge_base_tree`).
+        Get the bank's pages as a nested folder/page tree (async — preferred over :meth:`get_page_tree`).
 
-        Page bodies are not included; fetch a page with :meth:`get_knowledge_page`.
+        Page bodies are not included; fetch a page with :meth:`get_page`.
 
         Args:
             bank_id: The memory bank ID
@@ -1903,30 +2233,33 @@ class Hindsight:
             tags_match: 'any', 'all', 'any_strict', 'all_strict' or 'exact' (server default 'any',
                 which also returns untagged pages)
             tag_groups: Compound boolean tag filter, same shape as recall's ``tag_groups``
+            detail: "basic" leaves ``is_stale`` unset, which skips a scan of each page's memories
+                (server default "metadata")
 
         Returns:
-            KnowledgeTreeResponse with roots
+            PageTreeResponse with roots
         """
-        return await self._knowledge_base_api.get_knowledge_base_tree(
+        return await self._pages_api.get_page_tree(
             bank_id,
             tags=tags,
             tags_match=tags_match,
             # Sent as one JSON query param: the endpoint is a GET, and a boolean tree has no flat form.
             tag_groups=json.dumps(tag_groups) if tag_groups else None,
+            detail=detail,
             _request_timeout=self._timeout,
         )
 
-    def create_knowledge_folder(self, bank_id: str, name: str, parent_id: str | None = None):
+    def create_page_folder(self, bank_id: str, name: str, parent_id: str | None = None):
         """
-        Create a knowledge-base folder (sync wrapper — prefer :meth:`acreate_knowledge_folder` in async code).
+        Create a folder (sync wrapper — prefer :meth:`acreate_page_folder` in async code).
 
-        See :meth:`acreate_knowledge_folder` for the full argument and return documentation.
+        See :meth:`acreate_page_folder` for the full argument and return documentation.
         """
-        return _run_async(self.acreate_knowledge_folder(bank_id=bank_id, name=name, parent_id=parent_id))
+        return _run_async(self.acreate_page_folder(bank_id=bank_id, name=name, parent_id=parent_id))
 
-    async def acreate_knowledge_folder(self, bank_id: str, name: str, parent_id: str | None = None):
+    async def acreate_page_folder(self, bank_id: str, name: str, parent_id: str | None = None):
         """
-        Create a knowledge-base folder (async — preferred over :meth:`create_knowledge_folder`).
+        Create a folder (async — preferred over :meth:`create_page_folder`).
 
         Args:
             bank_id: The memory bank ID
@@ -1934,17 +2267,15 @@ class Hindsight:
             parent_id: Optional parent folder ID (None creates it at the root)
 
         Returns:
-            KnowledgeNode
+            PageNode
         """
         from hindsight_client_api.models import create_folder_request
 
         request_obj = create_folder_request.CreateFolderRequest(name=name, parent_id=parent_id)
 
-        return await self._knowledge_base_api.create_knowledge_folder(
-            bank_id, request_obj, _request_timeout=self._timeout
-        )
+        return await self._pages_api.create_page_folder(bank_id, request_obj, _request_timeout=self._timeout)
 
-    def create_knowledge_page(
+    def create_page(
         self,
         bank_id: str,
         name: str,
@@ -1955,12 +2286,12 @@ class Hindsight:
         trigger: dict[str, Any] | None = None,
     ):
         """
-        Create a knowledge-base page (sync wrapper — prefer :meth:`acreate_knowledge_page` in async code).
+        Create a page (sync wrapper — prefer :meth:`acreate_page` in async code).
 
-        See :meth:`acreate_knowledge_page` for the full argument and return documentation.
+        See :meth:`acreate_page` for the full argument and return documentation.
         """
         return _run_async(
-            self.acreate_knowledge_page(
+            self.acreate_page(
                 bank_id=bank_id,
                 name=name,
                 source_query=source_query,
@@ -1971,7 +2302,7 @@ class Hindsight:
             )
         )
 
-    async def acreate_knowledge_page(
+    async def acreate_page(
         self,
         bank_id: str,
         name: str,
@@ -1982,7 +2313,7 @@ class Hindsight:
         trigger: dict[str, Any] | None = None,
     ):
         """
-        Create a knowledge-base page (async — preferred over :meth:`create_knowledge_page`).
+        Create a page (async — preferred over :meth:`create_page`).
 
         Content is generated asynchronously; poll the returned ``operation_id``
         to know when the first build has finished.
@@ -2006,7 +2337,7 @@ class Hindsight:
                 you leave out keep their defaults.
 
         Returns:
-            CreateKnowledgePageResponse with page_id, mental_model_id and operation_id
+            CreatePageResponse with page_id, mental_model_id and operation_id
         """
         from hindsight_client_api.models import create_page_request
 
@@ -2021,32 +2352,30 @@ class Hindsight:
             trigger=trigger_obj,
         )
 
-        return await self._knowledge_base_api.create_knowledge_page(
-            bank_id, request_obj, _request_timeout=self._timeout
-        )
+        return await self._pages_api.create_page(bank_id, request_obj, _request_timeout=self._timeout)
 
-    def get_knowledge_page(self, bank_id: str, page_id: str):
+    def get_page(self, bank_id: str, page_id: str):
         """
-        Get a knowledge page rendered as a markdown document (sync wrapper — prefer :meth:`aget_knowledge_page` in async code).
+        Get a page rendered as a markdown document (sync wrapper — prefer :meth:`aget_page` in async code).
 
-        See :meth:`aget_knowledge_page` for the full argument and return documentation.
+        See :meth:`aget_page` for the full argument and return documentation.
         """
-        return _run_async(self.aget_knowledge_page(bank_id=bank_id, page_id=page_id))
+        return _run_async(self.aget_page(bank_id=bank_id, page_id=page_id))
 
-    async def aget_knowledge_page(self, bank_id: str, page_id: str):
+    async def aget_page(self, bank_id: str, page_id: str):
         """
-        Get a knowledge page rendered as a markdown document (async — preferred over :meth:`get_knowledge_page`).
+        Get a page rendered as a markdown document (async — preferred over :meth:`get_page`).
 
         Args:
             bank_id: The memory bank ID
             page_id: The page ID
 
         Returns:
-            KnowledgePageResponse with body and full markdown (frontmatter + body)
+            PageResponse with body and full markdown (frontmatter + body)
         """
-        return await self._knowledge_base_api.get_knowledge_page(bank_id, page_id, _request_timeout=self._timeout)
+        return await self._pages_api.get_page(bank_id, page_id, _request_timeout=self._timeout)
 
-    def search_knowledge_base(
+    def search_pages(
         self,
         bank_id: str,
         q: str,
@@ -2056,17 +2385,17 @@ class Hindsight:
         tag_groups: list[dict[str, Any]] | None = None,
     ):
         """
-        Hybrid search over knowledge pages (sync wrapper — prefer :meth:`asearch_knowledge_base` in async code).
+        Hybrid search over pages (sync wrapper — prefer :meth:`asearch_pages` in async code).
 
-        See :meth:`asearch_knowledge_base` for the full argument and return documentation.
+        See :meth:`asearch_pages` for the full argument and return documentation.
         """
         return _run_async(
-            self.asearch_knowledge_base(
+            self.asearch_pages(
                 bank_id=bank_id, q=q, limit=limit, tags=tags, tags_match=tags_match, tag_groups=tag_groups
             )
         )
 
-    async def asearch_knowledge_base(
+    async def asearch_pages(
         self,
         bank_id: str,
         q: str,
@@ -2076,7 +2405,7 @@ class Hindsight:
         tag_groups: list[dict[str, Any]] | None = None,
     ):
         """
-        Hybrid search over knowledge pages (async — preferred over :meth:`search_knowledge_base`).
+        Hybrid search over pages (async — preferred over :meth:`search_pages`).
 
         Args:
             bank_id: The memory bank ID
@@ -2088,9 +2417,9 @@ class Hindsight:
             tag_groups: Compound boolean tag filter, same shape as recall's ``tag_groups``
 
         Returns:
-            KnowledgePageSearchResponse with ranked results
+            PageSearchResponse with ranked results
         """
-        return await self._knowledge_base_api.search_knowledge_base(
+        return await self._pages_api.search_pages(
             bank_id,
             q,
             limit=limit,
@@ -2100,7 +2429,7 @@ class Hindsight:
             _request_timeout=self._timeout,
         )
 
-    def update_knowledge_node(
+    def update_page_node(
         self,
         bank_id: str,
         node_id: str,
@@ -2112,12 +2441,12 @@ class Hindsight:
         trigger: dict[str, Any] | None = None,
     ):
         """
-        Rename/move a knowledge node and/or update a page's options (sync wrapper — prefer :meth:`aupdate_knowledge_node` in async code).
+        Rename/move a page node and/or update a page's options (sync wrapper — prefer :meth:`aupdate_page_node` in async code).
 
-        See :meth:`aupdate_knowledge_node` for the full argument and return documentation.
+        See :meth:`aupdate_page_node` for the full argument and return documentation.
         """
         return _run_async(
-            self.aupdate_knowledge_node(
+            self.aupdate_page_node(
                 bank_id=bank_id,
                 node_id=node_id,
                 name=name,
@@ -2129,7 +2458,7 @@ class Hindsight:
             )
         )
 
-    async def aupdate_knowledge_node(
+    async def aupdate_page_node(
         self,
         bank_id: str,
         node_id: str,
@@ -2141,7 +2470,7 @@ class Hindsight:
         trigger: dict[str, Any] | None = None,
     ):
         """
-        Rename/move a knowledge node and/or update a page's options (async — preferred over :meth:`update_knowledge_node`).
+        Rename/move a page node and/or update a page's options (async — preferred over :meth:`update_page_node`).
 
         Only the fields you pass are applied. ``parent_id`` is only sent when
         provided, so passing ``None`` explicitly moves the node to the root.
@@ -2158,7 +2487,7 @@ class Hindsight:
                 keys you pass are updated and the rest keep the page's current values
 
         Returns:
-            KnowledgeNode
+            PageNode
         """
         from hindsight_client_api.models import update_node_request
 
@@ -2185,47 +2514,596 @@ class Hindsight:
 
         request_obj = update_node_request.UpdateNodeRequest(**fields)
 
-        return await self._knowledge_base_api.update_knowledge_node(
-            bank_id, node_id, request_obj, _request_timeout=self._timeout
-        )
+        return await self._pages_api.update_page_node(bank_id, node_id, request_obj, _request_timeout=self._timeout)
 
-    def delete_knowledge_node(self, bank_id: str, node_id: str):
+    def delete_page_node(self, bank_id: str, node_id: str):
         """
-        Delete a knowledge folder or page and its whole subtree (sync wrapper — prefer :meth:`adelete_knowledge_node` in async code).
+        Delete a folder or page and its whole subtree (sync wrapper — prefer :meth:`adelete_page_node` in async code).
 
-        See :meth:`adelete_knowledge_node` for the full argument and return documentation.
+        See :meth:`adelete_page_node` for the full argument and return documentation.
         """
-        return _run_async(self.adelete_knowledge_node(bank_id=bank_id, node_id=node_id))
+        return _run_async(self.adelete_page_node(bank_id=bank_id, node_id=node_id))
 
-    async def adelete_knowledge_node(self, bank_id: str, node_id: str):
+    async def adelete_page_node(self, bank_id: str, node_id: str):
         """
-        Delete a knowledge folder or page and its whole subtree (async — preferred over :meth:`delete_knowledge_node`).
+        Delete a folder or page and its whole subtree (async — preferred over :meth:`delete_page_node`).
 
         Args:
             bank_id: The memory bank ID
             node_id: The folder or page ID
         """
-        return await self._knowledge_base_api.delete_knowledge_node(bank_id, node_id, _request_timeout=self._timeout)
+        return await self._pages_api.delete_page_node(bank_id, node_id, _request_timeout=self._timeout)
 
-    def export_knowledge_base(self, bank_id: str):
+    def export_pages(self, bank_id: str):
         """
-        Export the knowledge base as a portable markdown bundle (sync wrapper — prefer :meth:`aexport_knowledge_base` in async code).
+        Export the bank's pages as a portable markdown bundle (sync wrapper — prefer :meth:`aexport_pages` in async code).
 
-        See :meth:`aexport_knowledge_base` for the full argument and return documentation.
+        See :meth:`aexport_pages` for the full argument and return documentation.
         """
-        return _run_async(self.aexport_knowledge_base(bank_id=bank_id))
+        return _run_async(self.aexport_pages(bank_id=bank_id))
 
-    async def aexport_knowledge_base(self, bank_id: str):
+    async def aexport_pages(self, bank_id: str):
         """
-        Export the knowledge base as a portable markdown bundle (async — preferred over :meth:`export_knowledge_base`).
+        Export the bank's pages as a portable markdown bundle (async — preferred over :meth:`export_pages`).
 
         Args:
             bank_id: The memory bank ID
 
         Returns:
-            KnowledgePageBundleResponse with files (index.md, one file per page, history logs)
+            PageBundleResponse with files (index.md, one file per page, history logs)
         """
-        return await self._knowledge_base_api.export_knowledge_base(bank_id, _request_timeout=self._timeout)
+        return await self._pages_api.export_pages(bank_id, _request_timeout=self._timeout)
+
+    # Knowledge bank methods
+
+    def create_knowledge_bank(self, bank_id: str) -> KnowledgeBankResponse:
+        """
+        Create a knowledge bank (sync wrapper — prefer :meth:`acreate_knowledge_bank` in async code).
+
+        See :meth:`acreate_knowledge_bank` for the full argument and return documentation.
+        """
+        return _run_async(self.acreate_knowledge_bank(bank_id=bank_id))
+
+    async def acreate_knowledge_bank(self, bank_id: str) -> KnowledgeBankResponse:
+        """
+        Create a knowledge bank (async — preferred over :meth:`create_knowledge_bank`).
+
+        A knowledge bank holds authoritative files, split into passages and searched as they are
+        written. It shares the id space of memory banks.
+
+        Args:
+            bank_id: Id of the new knowledge bank
+
+        Returns:
+            KnowledgeBankResponse
+        """
+        return await self._knowledge_banks_api.create_knowledge_bank(
+            CreateKnowledgeBankRequest(bank_id=bank_id), _request_timeout=self._timeout
+        )
+
+    def get_knowledge_bank(self, bank_id: str) -> KnowledgeBankResponse:
+        """
+        Get a knowledge bank with its document counts (sync wrapper — prefer :meth:`aget_knowledge_bank` in async code).
+
+        See :meth:`aget_knowledge_bank` for the full argument and return documentation.
+        """
+        return _run_async(self.aget_knowledge_bank(bank_id=bank_id))
+
+    async def aget_knowledge_bank(self, bank_id: str) -> KnowledgeBankResponse:
+        """
+        Get a knowledge bank with its document counts (async — preferred over :meth:`get_knowledge_bank`).
+
+        Args:
+            bank_id: The knowledge bank ID
+
+        Returns:
+            KnowledgeBankResponse
+        """
+        return await self._knowledge_banks_api.get_knowledge_bank(bank_id, _request_timeout=self._timeout)
+
+    def list_knowledge_banks(
+        self, q: str | None = None, limit: int | None = None, offset: int | None = None
+    ) -> KnowledgeBankListResponse:
+        """
+        List knowledge banks (sync wrapper — prefer :meth:`alist_knowledge_banks` in async code).
+
+        See :meth:`alist_knowledge_banks` for the full argument and return documentation.
+        """
+        return _run_async(self.alist_knowledge_banks(q=q, limit=limit, offset=offset))
+
+    async def alist_knowledge_banks(
+        self, q: str | None = None, limit: int | None = None, offset: int | None = None
+    ) -> KnowledgeBankListResponse:
+        """
+        List knowledge banks (async — preferred over :meth:`list_knowledge_banks`).
+
+        Args:
+            q: Part of the bank id, case-insensitive
+            limit: Page size
+            offset: Page offset
+
+        Returns:
+            KnowledgeBankListResponse
+        """
+        return await self._knowledge_banks_api.list_knowledge_banks(
+            limit=limit, offset=offset, q=q, _request_timeout=self._timeout
+        )
+
+    def delete_knowledge_bank(self, bank_id: str) -> KnowledgeDeletedResponse:
+        """
+        Delete a knowledge bank and every document in it (sync wrapper — prefer :meth:`adelete_knowledge_bank` in async code).
+
+        See :meth:`adelete_knowledge_bank` for the full argument and return documentation.
+        """
+        return _run_async(self.adelete_knowledge_bank(bank_id=bank_id))
+
+    async def adelete_knowledge_bank(self, bank_id: str) -> KnowledgeDeletedResponse:
+        """
+        Delete a knowledge bank and every document in it (async — preferred over :meth:`delete_knowledge_bank`).
+
+        Args:
+            bank_id: The knowledge bank ID
+
+        Returns:
+            KnowledgeDeletedResponse
+        """
+        return await self._knowledge_banks_api.delete_knowledge_bank(bank_id, _request_timeout=self._timeout)
+
+    def ingest_knowledge_texts(
+        self, bank_id: str, items: list[dict[str, Any]], ingest_async: bool = False
+    ) -> KnowledgeIngestResponse:
+        """
+        Ingest text documents into a knowledge bank (sync wrapper — prefer :meth:`aingest_knowledge_texts` in async code).
+
+        See :meth:`aingest_knowledge_texts` for the full argument and return documentation.
+        """
+        return _run_async(self.aingest_knowledge_texts(bank_id=bank_id, items=items, ingest_async=ingest_async))
+
+    async def aingest_knowledge_texts(
+        self, bank_id: str, items: list[dict[str, Any]], ingest_async: bool = False
+    ) -> KnowledgeIngestResponse:
+        """
+        Ingest text documents into a knowledge bank (async — preferred over :meth:`ingest_knowledge_texts`).
+
+        Each item becomes one document. Re-ingesting a document id replaces that document.
+
+        Args:
+            bank_id: The knowledge bank ID
+            items: Up to 100 dicts, each with ``text`` (markdown) and optional ``document_id``,
+                ``filename``, ``tags`` and ``strategy``
+            ingest_async: If True, queue each document and return at once with its operation.
+                If False (default), return once every document is searchable.
+
+        Returns:
+            KnowledgeIngestResponse with document_ids, operation_ids and unchanged_document_ids
+        """
+        request = KnowledgeIngestRequest(
+            items=[KnowledgeIngestTextItem(**item) for item in items], var_async=ingest_async
+        )
+        return await self._knowledge_banks_api.ingest_knowledge_texts(bank_id, request, _request_timeout=self._timeout)
+
+    def ingest_knowledge_files(
+        self,
+        bank_id: str,
+        files: list[str | Path | tuple[str, bytes]],
+        files_options: list[dict[str, Any]] | None = None,
+    ) -> KnowledgeIngestResponse:
+        """
+        Upload files into a knowledge bank (sync wrapper — prefer :meth:`aingest_knowledge_files` in async code).
+
+        See :meth:`aingest_knowledge_files` for the full argument and return documentation.
+        """
+        return _run_async(self.aingest_knowledge_files(bank_id=bank_id, files=files, files_options=files_options))
+
+    async def aingest_knowledge_files(
+        self,
+        bank_id: str,
+        files: list[str | Path | tuple[str, bytes]],
+        files_options: list[dict[str, Any]] | None = None,
+    ) -> KnowledgeIngestResponse:
+        """
+        Upload files into a knowledge bank (async — preferred over :meth:`ingest_knowledge_files`).
+
+        PDF, images, audio, video, text and Office files are accepted. Each file becomes one
+        document, split and embedded in the background: poll the document's status (or the
+        returned operation) to know when it is searchable.
+
+        Args:
+            bank_id: The knowledge bank ID
+            files: File paths, or ``(filename, bytes)`` pairs for content already in memory
+            files_options: Optional per-file options, one per file when given. Each entry can have
+                ``document_id``, ``tags`` and ``strategy``.
+
+        Returns:
+            KnowledgeIngestResponse with document_ids and operation_ids
+        """
+        if files_options is not None and len(files_options) != len(files):
+            raise ValueError("files_options must have one entry per file")
+        file_data: list[tuple[str, bytes]] = []
+        for f in files:
+            if isinstance(f, tuple):
+                file_data.append(f)
+            else:
+                path = Path(f)
+                file_data.append((path.name, await asyncio.to_thread(path.read_bytes)))
+        return await self._knowledge_banks_api.ingest_knowledge_files(
+            bank_id=bank_id,
+            files=file_data,
+            request=json.dumps({"files": files_options}) if files_options else None,
+            _request_timeout=self._timeout,
+        )
+
+    def search_knowledge_bank(
+        self,
+        bank_id: str,
+        query: str | None = None,
+        query_image: str | None = None,
+        query_video: str | None = None,
+        budget: Literal["low", "mid", "high"] = "mid",
+        max_tokens: int = 4096,
+        tags: list[str] | None = None,
+        tags_match: Literal["any", "all", "any_strict", "all_strict", "exact"] = "any",
+        tag_groups: list[dict[str, Any]] | None = None,
+        document_ids: list[str] | None = None,
+        media_types: list[str] | None = None,
+        enable_reranking: bool | None = None,
+        trace: bool = False,
+    ) -> KnowledgeSearchResponse:
+        """
+        Search a knowledge bank (sync wrapper — prefer :meth:`asearch_knowledge_bank` in async code).
+
+        See :meth:`asearch_knowledge_bank` for the full argument and return documentation.
+        """
+        return _run_async(
+            self.asearch_knowledge_bank(
+                bank_id=bank_id,
+                query=query,
+                query_image=query_image,
+                query_video=query_video,
+                budget=budget,
+                max_tokens=max_tokens,
+                tags=tags,
+                tags_match=tags_match,
+                tag_groups=tag_groups,
+                document_ids=document_ids,
+                media_types=media_types,
+                enable_reranking=enable_reranking,
+                trace=trace,
+            )
+        )
+
+    async def asearch_knowledge_bank(
+        self,
+        bank_id: str,
+        query: str | None = None,
+        query_image: str | None = None,
+        query_video: str | None = None,
+        budget: Literal["low", "mid", "high"] = "mid",
+        max_tokens: int = 4096,
+        tags: list[str] | None = None,
+        tags_match: Literal["any", "all", "any_strict", "all_strict", "exact"] = "any",
+        tag_groups: list[dict[str, Any]] | None = None,
+        document_ids: list[str] | None = None,
+        media_types: list[str] | None = None,
+        enable_reranking: bool | None = None,
+        trace: bool = False,
+    ) -> KnowledgeSearchResponse:
+        """
+        Search a knowledge bank (async — preferred over :meth:`search_knowledge_bank`).
+
+        Hits come best first, each text hit with the passages around it joined into its ``text``.
+
+        Args:
+            bank_id: The knowledge bank ID
+            query: Text query (give at least one of query, query_image, query_video)
+            query_image: Image to search by, as a data URL or base64
+            query_video: Video to search by, as a data URL or base64
+            budget: How deep the search ranks: "low", "mid" (default) or "high"
+            max_tokens: What the results may weigh in all, in tokens of their text (default 4096)
+            tags: Only documents carrying these tags, matched per ``tags_match``
+            tags_match: 'any' (default), 'all', 'any_strict', 'all_strict' or 'exact'
+            tag_groups: Compound boolean tag filter, same shape as recall's ``tag_groups``
+            document_ids: Only these documents
+            media_types: Only these media types (document, image, audio, video, text)
+            enable_reranking: Rerank with the cross-encoder; None uses the bank's setting
+            trace: Also return how the search ranked and what the token budget kept
+
+        Returns:
+            KnowledgeSearchResponse with results (and trace when asked)
+        """
+        request = KnowledgeSearchRequest(
+            query=query,
+            query_image=query_image,
+            query_video=query_video,
+            budget=budget,
+            max_tokens=max_tokens,
+            tags=tags,
+            tags_match=tags_match,
+            tag_groups=_tag_groups_to_models(KnowledgeSearchRequest, tag_groups),
+            document_ids=document_ids,
+            media_types=media_types,
+            enable_reranking=enable_reranking,
+            trace=trace,
+        )
+        return await self._knowledge_banks_api.search_knowledge_bank(bank_id, request, _request_timeout=self._timeout)
+
+    def list_knowledge_documents(
+        self,
+        bank_id: str,
+        q: str | None = None,
+        status: str | None = None,
+        media_type: str | None = None,
+        tags: list[str] | None = None,
+        limit: int | None = None,
+        offset: int | None = None,
+    ) -> KnowledgeDocumentListResponse:
+        """
+        List a knowledge bank's documents (sync wrapper — prefer :meth:`alist_knowledge_documents` in async code).
+
+        See :meth:`alist_knowledge_documents` for the full argument and return documentation.
+        """
+        return _run_async(
+            self.alist_knowledge_documents(
+                bank_id=bank_id, q=q, status=status, media_type=media_type, tags=tags, limit=limit, offset=offset
+            )
+        )
+
+    async def alist_knowledge_documents(
+        self,
+        bank_id: str,
+        q: str | None = None,
+        status: str | None = None,
+        media_type: str | None = None,
+        tags: list[str] | None = None,
+        limit: int | None = None,
+        offset: int | None = None,
+    ) -> KnowledgeDocumentListResponse:
+        """
+        List a knowledge bank's documents (async — preferred over :meth:`list_knowledge_documents`).
+
+        Args:
+            bank_id: The knowledge bank ID
+            q: Substring of the document id or filename
+            status: Only documents in this status (e.g. "pending", "ready", "failed")
+            media_type: Only documents of this media type
+            tags: Only documents carrying these tags
+            limit: Page size (server default 50)
+            offset: Page offset
+
+        Returns:
+            KnowledgeDocumentListResponse
+        """
+        return await self._knowledge_banks_api.list_knowledge_documents(
+            bank_id,
+            limit=limit,
+            offset=offset,
+            q=q,
+            status=status,
+            media_type=media_type,
+            tags=tags,
+            _request_timeout=self._timeout,
+        )
+
+    def get_knowledge_document(self, bank_id: str, document_id: str) -> KnowledgeDocumentDetailResponse:
+        """
+        Get one knowledge document with its status (sync wrapper — prefer :meth:`aget_knowledge_document` in async code).
+
+        See :meth:`aget_knowledge_document` for the full argument and return documentation.
+        """
+        return _run_async(self.aget_knowledge_document(bank_id=bank_id, document_id=document_id))
+
+    async def aget_knowledge_document(self, bank_id: str, document_id: str) -> KnowledgeDocumentDetailResponse:
+        """
+        Get one knowledge document with its status (async — preferred over :meth:`get_knowledge_document`).
+
+        Args:
+            bank_id: The knowledge bank ID
+            document_id: The document ID
+
+        Returns:
+            KnowledgeDocumentDetailResponse (``status`` is "ready" once the document is searchable)
+        """
+        return await self._knowledge_banks_api.get_knowledge_document(
+            bank_id, document_id, _request_timeout=self._timeout
+        )
+
+    def delete_knowledge_document(self, bank_id: str, document_id: str) -> KnowledgeDeletedResponse:
+        """
+        Delete one knowledge document (sync wrapper — prefer :meth:`adelete_knowledge_document` in async code).
+
+        See :meth:`adelete_knowledge_document` for the full argument and return documentation.
+        """
+        return _run_async(self.adelete_knowledge_document(bank_id=bank_id, document_id=document_id))
+
+    async def adelete_knowledge_document(self, bank_id: str, document_id: str) -> KnowledgeDeletedResponse:
+        """
+        Delete one knowledge document (async — preferred over :meth:`delete_knowledge_document`).
+
+        Args:
+            bank_id: The knowledge bank ID
+            document_id: The document ID
+
+        Returns:
+            KnowledgeDeletedResponse
+        """
+        return await self._knowledge_banks_api.delete_knowledge_document(
+            bank_id, document_id, _request_timeout=self._timeout
+        )
+
+    def list_knowledge_bank_tags(
+        self, bank_id: str, q: str | None = None, limit: int | None = None, offset: int | None = None
+    ) -> KnowledgeTagsResponse:
+        """
+        List the tags on a knowledge bank's documents (sync wrapper — prefer :meth:`alist_knowledge_bank_tags` in async code).
+
+        See :meth:`alist_knowledge_bank_tags` for the full argument and return documentation.
+        """
+        return _run_async(self.alist_knowledge_bank_tags(bank_id=bank_id, q=q, limit=limit, offset=offset))
+
+    async def alist_knowledge_bank_tags(
+        self, bank_id: str, q: str | None = None, limit: int | None = None, offset: int | None = None
+    ) -> KnowledgeTagsResponse:
+        """
+        List the tags on a knowledge bank's documents (async — preferred over :meth:`list_knowledge_bank_tags`).
+
+        Args:
+            bank_id: The knowledge bank ID
+            q: Wildcard pattern to filter tags (e.g. 'team:*'), case-insensitive
+            limit: Page size
+            offset: Page offset
+
+        Returns:
+            KnowledgeTagsResponse with items (tag, count)
+        """
+        return await self._knowledge_banks_api.list_knowledge_bank_tags(
+            bank_id, q=q, limit=limit, offset=offset, _request_timeout=self._timeout
+        )
+
+    def get_knowledge_bank_config(self, bank_id: str) -> KnowledgeBankConfigResponse:
+        """
+        Get a knowledge bank's settings (sync wrapper — prefer :meth:`aget_knowledge_bank_config` in async code).
+
+        See :meth:`aget_knowledge_bank_config` for the full argument and return documentation.
+        """
+        return _run_async(self.aget_knowledge_bank_config(bank_id=bank_id))
+
+    async def aget_knowledge_bank_config(self, bank_id: str) -> KnowledgeBankConfigResponse:
+        """
+        Get a knowledge bank's settings (async — preferred over :meth:`get_knowledge_bank_config`).
+
+        Args:
+            bank_id: The knowledge bank ID
+
+        Returns:
+            KnowledgeBankConfigResponse with the resolved ``config`` and the bank's ``overrides``
+        """
+        return await self._knowledge_banks_api.get_knowledge_bank_config(bank_id, _request_timeout=self._timeout)
+
+    def update_knowledge_bank_config(self, bank_id: str, updates: dict[str, Any]) -> KnowledgeBankConfigResponse:
+        """
+        Override a knowledge bank's settings (sync wrapper — prefer :meth:`aupdate_knowledge_bank_config` in async code).
+
+        See :meth:`aupdate_knowledge_bank_config` for the full argument and return documentation.
+        """
+        return _run_async(self.aupdate_knowledge_bank_config(bank_id=bank_id, updates=updates))
+
+    async def aupdate_knowledge_bank_config(self, bank_id: str, updates: dict[str, Any]) -> KnowledgeBankConfigResponse:
+        """
+        Override a knowledge bank's settings (async — preferred over :meth:`update_knowledge_bank_config`).
+
+        Args:
+            bank_id: The knowledge bank ID
+            updates: Settings to override, named as in ``config`` (e.g. ``{"text_passage_tokens": 256}``);
+                a None value clears that override. A change applies to files ingested after it.
+
+        Returns:
+            KnowledgeBankConfigResponse
+        """
+        return await self._knowledge_banks_api.update_knowledge_bank_config(
+            bank_id, KnowledgeBankConfigUpdate(updates=updates), _request_timeout=self._timeout
+        )
+
+    def reset_knowledge_bank_config(self, bank_id: str) -> KnowledgeBankConfigResponse:
+        """
+        Drop every override of a knowledge bank's settings (sync wrapper — prefer :meth:`areset_knowledge_bank_config`).
+
+        See :meth:`areset_knowledge_bank_config` for the full argument and return documentation.
+        """
+        return _run_async(self.areset_knowledge_bank_config(bank_id=bank_id))
+
+    async def areset_knowledge_bank_config(self, bank_id: str) -> KnowledgeBankConfigResponse:
+        """
+        Drop every override of a knowledge bank's settings (async — preferred over :meth:`reset_knowledge_bank_config`).
+
+        Args:
+            bank_id: The knowledge bank ID
+
+        Returns:
+            KnowledgeBankConfigResponse, now with the server's settings
+        """
+        return await self._knowledge_banks_api.reset_knowledge_bank_config(bank_id, _request_timeout=self._timeout)
+
+    # Deprecated names from when pages were called "knowledge pages". Remove in 2.x.
+
+    def get_knowledge_base_tree(self, *args: Any, **kwargs: Any) -> Any:
+        """Deprecated: use :meth:`get_page_tree`."""
+        _warn_renamed("get_knowledge_base_tree", "get_page_tree")
+        return self.get_page_tree(*args, **kwargs)
+
+    async def aget_knowledge_base_tree(self, *args: Any, **kwargs: Any) -> Any:
+        """Deprecated: use :meth:`aget_page_tree`."""
+        _warn_renamed("aget_knowledge_base_tree", "aget_page_tree")
+        return await self.aget_page_tree(*args, **kwargs)
+
+    def create_knowledge_folder(self, *args: Any, **kwargs: Any) -> Any:
+        """Deprecated: use :meth:`create_page_folder`."""
+        _warn_renamed("create_knowledge_folder", "create_page_folder")
+        return self.create_page_folder(*args, **kwargs)
+
+    async def acreate_knowledge_folder(self, *args: Any, **kwargs: Any) -> Any:
+        """Deprecated: use :meth:`acreate_page_folder`."""
+        _warn_renamed("acreate_knowledge_folder", "acreate_page_folder")
+        return await self.acreate_page_folder(*args, **kwargs)
+
+    def create_knowledge_page(self, *args: Any, **kwargs: Any) -> Any:
+        """Deprecated: use :meth:`create_page`."""
+        _warn_renamed("create_knowledge_page", "create_page")
+        return self.create_page(*args, **kwargs)
+
+    async def acreate_knowledge_page(self, *args: Any, **kwargs: Any) -> Any:
+        """Deprecated: use :meth:`acreate_page`."""
+        _warn_renamed("acreate_knowledge_page", "acreate_page")
+        return await self.acreate_page(*args, **kwargs)
+
+    def get_knowledge_page(self, *args: Any, **kwargs: Any) -> Any:
+        """Deprecated: use :meth:`get_page`."""
+        _warn_renamed("get_knowledge_page", "get_page")
+        return self.get_page(*args, **kwargs)
+
+    async def aget_knowledge_page(self, *args: Any, **kwargs: Any) -> Any:
+        """Deprecated: use :meth:`aget_page`."""
+        _warn_renamed("aget_knowledge_page", "aget_page")
+        return await self.aget_page(*args, **kwargs)
+
+    def search_knowledge_base(self, *args: Any, **kwargs: Any) -> Any:
+        """Deprecated: use :meth:`search_pages`."""
+        _warn_renamed("search_knowledge_base", "search_pages")
+        return self.search_pages(*args, **kwargs)
+
+    async def asearch_knowledge_base(self, *args: Any, **kwargs: Any) -> Any:
+        """Deprecated: use :meth:`asearch_pages`."""
+        _warn_renamed("asearch_knowledge_base", "asearch_pages")
+        return await self.asearch_pages(*args, **kwargs)
+
+    def update_knowledge_node(self, *args: Any, **kwargs: Any) -> Any:
+        """Deprecated: use :meth:`update_page_node`."""
+        _warn_renamed("update_knowledge_node", "update_page_node")
+        return self.update_page_node(*args, **kwargs)
+
+    async def aupdate_knowledge_node(self, *args: Any, **kwargs: Any) -> Any:
+        """Deprecated: use :meth:`aupdate_page_node`."""
+        _warn_renamed("aupdate_knowledge_node", "aupdate_page_node")
+        return await self.aupdate_page_node(*args, **kwargs)
+
+    def delete_knowledge_node(self, *args: Any, **kwargs: Any) -> Any:
+        """Deprecated: use :meth:`delete_page_node`."""
+        _warn_renamed("delete_knowledge_node", "delete_page_node")
+        return self.delete_page_node(*args, **kwargs)
+
+    async def adelete_knowledge_node(self, *args: Any, **kwargs: Any) -> Any:
+        """Deprecated: use :meth:`adelete_page_node`."""
+        _warn_renamed("adelete_knowledge_node", "adelete_page_node")
+        return await self.adelete_page_node(*args, **kwargs)
+
+    def export_knowledge_base(self, *args: Any, **kwargs: Any) -> Any:
+        """Deprecated: use :meth:`export_pages`."""
+        _warn_renamed("export_knowledge_base", "export_pages")
+        return self.export_pages(*args, **kwargs)
+
+    async def aexport_knowledge_base(self, *args: Any, **kwargs: Any) -> Any:
+        """Deprecated: use :meth:`aexport_pages`."""
+        _warn_renamed("aexport_knowledge_base", "aexport_pages")
+        return await self.aexport_pages(*args, **kwargs)
 
     # Document transfer (export / import between banks — no LLM re-extraction)
 
@@ -2256,7 +3134,7 @@ class Hindsight:
             bank_id: Source bank.
             document_ids: Specific document ids to export; omit for the whole bank.
             include_observations: Also export consolidated observations (whole-bank only).
-            include_knowledge_base: Also export Mental Models and Knowledge Pages (whole-bank only).
+            include_knowledge_base: Also export Mental Models and Pages (whole-bank only).
             poll_interval: Seconds between operation-status polls.
             timeout: Maximum seconds to wait for the export to finish.
 
@@ -2346,7 +3224,7 @@ class Hindsight:
         memories and everything backing them (documents, facts, observations,
         attachments and their bytes, the curation archive, the operations log and
         the maintenance queues); ``include_bank_config`` the bank's own config,
-        mental models and their history, knowledge pages, directives and webhooks;
+        mental models and their history, pages, directives and webhooks;
         ``include_history`` the audit and LLM-request logs.
 
         Embeddings never travel — the importing instance regenerates them with its
@@ -2528,16 +3406,29 @@ class Hindsight:
         """
         loop = asyncio.get_event_loop()
         deadline = loop.time() + timeout
+        timeout_message = f"Export operation {operation_id} did not complete within {timeout}s"
         while True:
-            status = await self._operations_api.get_operation_status(
-                bank_id, operation_id, _request_timeout=self._timeout
-            )
+            # The deadline bounds the in-flight status request and the sleep
+            # too, so a slow poll or a long poll_interval can't overrun it.
+            remaining = deadline - loop.time()
+            if remaining <= 0:
+                raise TimeoutError(timeout_message)
+            try:
+                status = await asyncio.wait_for(
+                    self._operations_api.get_operation_status(bank_id, operation_id, _request_timeout=self._timeout),
+                    remaining,
+                )
+            except asyncio.TimeoutError:
+                raise TimeoutError(timeout_message) from None
             if status.status == "completed":
                 break
             if status.status in ("failed", "cancelled"):
                 raise RuntimeError(f"Export operation {operation_id} {status.status}: {status.error_message}")
-            if loop.time() >= deadline:
-                raise TimeoutError(f"Export operation {operation_id} did not complete within {timeout}s")
+            # Sleeping out a budget that can't fit another poll just burns the
+            # remainder, and on a coarse clock (Windows wakes up to ~16ms early)
+            # it can leave enough slack for a second poll the caller didn't ask for.
+            if deadline - loop.time() <= poll_interval:
+                raise TimeoutError(timeout_message)
             await asyncio.sleep(poll_interval)
 
         meta = status.result_metadata or {}
@@ -2807,7 +3698,8 @@ class Hindsight:
 
     async def _aget_bank_config(self, bank_id: str) -> dict[str, Any]:
         url = f"{self._base_url}/v1/default/banks/{quote(bank_id, safe='')}/config"
-        headers = {"Authorization": f"Bearer {self._api_key}"} if self._api_key else {}
+        # Keep integration attribution and configured headers consistent with generated calls.
+        headers = self._api_client.default_headers.copy()
         async with aiohttp.ClientSession(trust_env=True) as session:
             async with session.get(url, headers=headers, timeout=aiohttp.ClientTimeout(total=self._timeout)) as resp:
                 resp.raise_for_status()
@@ -2831,6 +3723,7 @@ class Hindsight:
         retain_strategies: dict[str, Any] | None = None,
         retain_chunk_batch_size: int | None = None,
         store_document_text: bool | None = None,
+        default_timezone: str | None = None,
         # Entity settings
         entity_labels: list[dict[str, Any]] | None = None,
         entities_allow_free_form: bool | None = None,
@@ -2840,12 +3733,18 @@ class Hindsight:
         max_observations_per_scope: int | None = None,
         observation_scope_limits: list[dict[str, Any]] | None = None,
         consolidation_strategies: list[dict[str, Any]] | None = None,
+        default_observation_scopes: str | list[list[str]] | None = None,
         enable_auto_consolidation: bool | None = None,
+        consolidation_use_decision_model: bool | None = None,
         consolidation_llm_parallelism: int | None = None,
         consolidation_max_memories_per_round: int | None = None,
         mental_model_min_refresh_interval_seconds: int | None = None,
-        knowledge_page_default_trigger: dict[str, Any] | None = None,
+        page_default_trigger: dict[str, Any] | None = None,
+        knowledge_page_default_trigger: dict[str, Any] | None = None,  # deprecated alias, remove in 2.x
         reflect_default_options: dict[str, Any] | None = None,
+        reflect_use_decision_model: bool | None = None,
+        mental_model_refresh_use_decision_model: bool | None = None,
+        mental_model_delta_use_decision_model: bool | None = None,
         enable_text_search: bool | None = None,
         enable_temporal_retrieval: bool | None = None,
         enable_graph_retrieval: bool | None = None,
@@ -2856,6 +3755,9 @@ class Hindsight:
         # Recall settings
         recall_max_tokens: int | None = None,
         recall_include_chunks: bool | None = None,
+        recall_prefer_observations: bool | None = None,
+        recall_decision_model_prune: bool | None = None,
+        recall_decision_model_dedup: bool | None = None,
         recall_chunks_max_tokens: int | None = None,
         recall_budget_function: str | None = None,
         recall_budget_fixed_low: int | None = None,
@@ -2872,6 +3774,12 @@ class Hindsight:
         disposition_empathy: int | None = None,
         # MCP settings
         mcp_enabled_tools: list[str] | None = None,
+        mcp_server_instructions: str | None = None,
+        # Knowledge banks linked to this memory bank (recall/reflect return their passages)
+        knowledge_banks: list[str] | None = None,
+        # How reflect searches those knowledge banks
+        reflect_kb_search_media_types: list[str] | None = None,
+        reflect_kb_search_apply_tags: bool | None = None,
         # Gemini safety settings
         llm_gemini_safety_settings: list[dict[str, str]] | None = None,
         # Security / audit
@@ -2898,6 +3806,7 @@ class Hindsight:
                 retain_strategies=retain_strategies,
                 retain_chunk_batch_size=retain_chunk_batch_size,
                 store_document_text=store_document_text,
+                default_timezone=default_timezone,
                 entity_labels=entity_labels,
                 entities_allow_free_form=entities_allow_free_form,
                 enable_observations=enable_observations,
@@ -2905,12 +3814,18 @@ class Hindsight:
                 max_observations_per_scope=max_observations_per_scope,
                 observation_scope_limits=observation_scope_limits,
                 consolidation_strategies=consolidation_strategies,
+                default_observation_scopes=default_observation_scopes,
                 enable_auto_consolidation=enable_auto_consolidation,
+                consolidation_use_decision_model=consolidation_use_decision_model,
                 consolidation_llm_parallelism=consolidation_llm_parallelism,
                 consolidation_max_memories_per_round=consolidation_max_memories_per_round,
                 mental_model_min_refresh_interval_seconds=mental_model_min_refresh_interval_seconds,
-                knowledge_page_default_trigger=knowledge_page_default_trigger,
+                page_default_trigger=page_default_trigger,
+                knowledge_page_default_trigger=knowledge_page_default_trigger,  # deprecated alias, remove in 2.x
                 reflect_default_options=reflect_default_options,
+                reflect_use_decision_model=reflect_use_decision_model,
+                mental_model_refresh_use_decision_model=mental_model_refresh_use_decision_model,
+                mental_model_delta_use_decision_model=mental_model_delta_use_decision_model,
                 enable_text_search=enable_text_search,
                 enable_temporal_retrieval=enable_temporal_retrieval,
                 enable_graph_retrieval=enable_graph_retrieval,
@@ -2920,6 +3835,9 @@ class Hindsight:
                 consolidation_source_facts_max_tokens_per_observation=consolidation_source_facts_max_tokens_per_observation,
                 recall_max_tokens=recall_max_tokens,
                 recall_include_chunks=recall_include_chunks,
+                recall_prefer_observations=recall_prefer_observations,
+                recall_decision_model_prune=recall_decision_model_prune,
+                recall_decision_model_dedup=recall_decision_model_dedup,
                 recall_chunks_max_tokens=recall_chunks_max_tokens,
                 recall_budget_function=recall_budget_function,
                 recall_budget_fixed_low=recall_budget_fixed_low,
@@ -2934,6 +3852,10 @@ class Hindsight:
                 disposition_literalism=disposition_literalism,
                 disposition_empathy=disposition_empathy,
                 mcp_enabled_tools=mcp_enabled_tools,
+                mcp_server_instructions=mcp_server_instructions,
+                knowledge_banks=knowledge_banks,
+                reflect_kb_search_media_types=reflect_kb_search_media_types,
+                reflect_kb_search_apply_tags=reflect_kb_search_apply_tags,
                 llm_gemini_safety_settings=llm_gemini_safety_settings,
                 memory_defense=memory_defense,
                 audit_log_enabled=audit_log_enabled,
@@ -2958,6 +3880,7 @@ class Hindsight:
         retain_strategies: dict[str, Any] | None = None,
         retain_chunk_batch_size: int | None = None,
         store_document_text: bool | None = None,
+        default_timezone: str | None = None,
         # Entity settings
         entity_labels: list[dict[str, Any]] | None = None,
         entities_allow_free_form: bool | None = None,
@@ -2967,12 +3890,18 @@ class Hindsight:
         max_observations_per_scope: int | None = None,
         observation_scope_limits: list[dict[str, Any]] | None = None,
         consolidation_strategies: list[dict[str, Any]] | None = None,
+        default_observation_scopes: str | list[list[str]] | None = None,
         enable_auto_consolidation: bool | None = None,
+        consolidation_use_decision_model: bool | None = None,
         consolidation_llm_parallelism: int | None = None,
         consolidation_max_memories_per_round: int | None = None,
         mental_model_min_refresh_interval_seconds: int | None = None,
-        knowledge_page_default_trigger: dict[str, Any] | None = None,
+        page_default_trigger: dict[str, Any] | None = None,
+        knowledge_page_default_trigger: dict[str, Any] | None = None,  # deprecated alias, remove in 2.x
         reflect_default_options: dict[str, Any] | None = None,
+        reflect_use_decision_model: bool | None = None,
+        mental_model_refresh_use_decision_model: bool | None = None,
+        mental_model_delta_use_decision_model: bool | None = None,
         enable_text_search: bool | None = None,
         enable_temporal_retrieval: bool | None = None,
         enable_graph_retrieval: bool | None = None,
@@ -2983,6 +3912,9 @@ class Hindsight:
         # Recall settings
         recall_max_tokens: int | None = None,
         recall_include_chunks: bool | None = None,
+        recall_prefer_observations: bool | None = None,
+        recall_decision_model_prune: bool | None = None,
+        recall_decision_model_dedup: bool | None = None,
         recall_chunks_max_tokens: int | None = None,
         recall_budget_function: str | None = None,
         recall_budget_fixed_low: int | None = None,
@@ -2999,6 +3931,12 @@ class Hindsight:
         disposition_empathy: int | None = None,
         # MCP settings
         mcp_enabled_tools: list[str] | None = None,
+        mcp_server_instructions: str | None = None,
+        # Knowledge banks linked to this memory bank (recall/reflect return their passages)
+        knowledge_banks: list[str] | None = None,
+        # How reflect searches those knowledge banks
+        reflect_kb_search_media_types: list[str] | None = None,
+        reflect_kb_search_apply_tags: bool | None = None,
         # Gemini safety settings
         llm_gemini_safety_settings: list[dict[str, str]] | None = None,
         # Security / audit
@@ -3029,6 +3967,7 @@ class Hindsight:
             retain_strategies: Named strategy definitions (dict of strategy name to config).
             retain_chunk_batch_size: Number of chunks per sub-batch in chunks extraction mode.
             store_document_text: Persist the original document text alongside extracted facts.
+            default_timezone: IANA zone (e.g. ``"Europe/Rome"``) a retain time with no UTC offset is read in.
             entity_labels: Controlled vocabulary for entity labels — a list of label-group
                 dicts, each with a ``key`` and a ``type``: ``"value"``/``"multi-values"`` pick
                 from the group's declared ``values``, while ``"text"``/``"multi-text"`` are
@@ -3039,16 +3978,28 @@ class Hindsight:
             max_observations_per_scope: Cap on observations retained per scope (-1 for unlimited).
             observation_scope_limits: Deprecated; use consolidation_strategies. Per-scope observation caps.
             consolidation_strategies: Per-scope consolidation settings (mission, observation cap).
+            default_observation_scopes: observation_scopes for retained items that send none
+                ("combined" when unset); e.g. ``[["topic:*"]]`` scopes by each memory's topic tags.
             enable_auto_consolidation: Consolidate automatically after retain() rather than on demand.
+            consolidation_use_decision_model: When the server has a decision model, let it settle
+                restatements, new facts and chatter before the consolidation LLM call.
             consolidation_llm_parallelism: Concurrent LLM calls during consolidation.
             consolidation_max_memories_per_round: Memories consolidated per round.
             mental_model_min_refresh_interval_seconds: Debounce between mental-model refreshes.
             reflect_default_options: Default reflect options for this bank, applied whenever a
-                reflect request (or a mental model's trigger) leaves the option unset:
-                reflect_search_observations_max_tokens and
-                reflect_search_observations_include_entities.
-            knowledge_page_default_trigger: Trigger fields merged over the built-in default for new
-                knowledge pages, e.g. {"refresh_cron": "0 * * * *"}.
+                reflect request leaves the option unset (mental-model refreshes use their trigger):
+                reflect_search_observations_max_tokens,
+                reflect_search_observations_include_entities and
+                reflect_search_mental_models_max_tokens.
+            reflect_use_decision_model: When the server has a decision model, reflect lets it
+                prune the evidence and decide when to stop (fewer LLM calls). False keeps agent turns.
+            mental_model_refresh_use_decision_model: The same, for page refreshes.
+            mental_model_delta_use_decision_model: When the server has a decision model, a delta
+                page refresh asks it which new memories could change the page instead
+                of running reflect. False keeps reflect.
+            page_default_trigger: Trigger fields merged over the built-in default for new
+                pages, e.g. {"refresh_cron": "0 * * * *"}.
+            knowledge_page_default_trigger: Deprecated spelling of ``page_default_trigger``.
             enable_observations: Toggle automatic observation consolidation after retain().
             observations_mission: Controls what gets synthesised into observations.
             enable_text_search: Run the keyword (BM25) retrieval arm during recall. False
@@ -3063,6 +4014,9 @@ class Hindsight:
                 individual observation in the consolidation prompt.
             recall_max_tokens: Token budget for facts returned by recall.
             recall_include_chunks: Include source chunks in recall results.
+            recall_prefer_observations: Default ``prefer_observations`` for recall requests that omit it.
+            recall_decision_model_prune: Default ``prune`` for recall requests that omit it.
+            recall_decision_model_dedup: Default ``dedup`` for recall requests that omit it.
             recall_chunks_max_tokens: Token budget for those chunks.
             recall_budget_function: How the per-query result budget is derived: 'fixed' or 'adaptive'.
             recall_budget_fixed_low: Fixed budget for low-breadth queries.
@@ -3077,6 +4031,14 @@ class Hindsight:
             disposition_literalism: How literally to interpret information (1=flexible, 5=literal).
             disposition_empathy: How much to consider emotional context (1=detached, 5=empathetic).
             mcp_enabled_tools: List of MCP tool names to enable for this bank.
+            mcp_server_instructions: Instructions sent to MCP clients when they connect to this bank's
+                single-bank endpoint, in the initialize response.
+            knowledge_banks: Knowledge banks linked to this bank: reflect also searches them and treats
+                their passages as authoritative. Recall is unchanged.
+            reflect_kb_search_media_types: Media types reflect's knowledge-bank search may return
+                (some of "document", "image", "audio", "video", "text"); unset returns all.
+            reflect_kb_search_apply_tags: Filter the knowledge-bank search by the reflect's tags,
+                tags_match and tag_groups, as its memories are (default True).
             llm_gemini_safety_settings: Gemini/VertexAI safety overrides, as a list of
                 ``{"category": ..., "threshold": ...}`` dicts (the shape the provider takes).
             memory_defense: Memory-defense (prompt-injection / secret redaction) settings.
@@ -3100,6 +4062,7 @@ class Hindsight:
                 "retain_strategies": retain_strategies,
                 "retain_chunk_batch_size": retain_chunk_batch_size,
                 "store_document_text": store_document_text,
+                "default_timezone": default_timezone,
                 "entity_labels": entity_labels,
                 "entities_allow_free_form": entities_allow_free_form,
                 "enable_observations": enable_observations,
@@ -3107,12 +4070,22 @@ class Hindsight:
                 "max_observations_per_scope": max_observations_per_scope,
                 "observation_scope_limits": observation_scope_limits,
                 "consolidation_strategies": consolidation_strategies,
+                "default_observation_scopes": default_observation_scopes,
                 "enable_auto_consolidation": enable_auto_consolidation,
+                "consolidation_use_decision_model": consolidation_use_decision_model,
                 "consolidation_llm_parallelism": consolidation_llm_parallelism,
                 "consolidation_max_memories_per_round": consolidation_max_memories_per_round,
                 "mental_model_min_refresh_interval_seconds": mental_model_min_refresh_interval_seconds,
-                "knowledge_page_default_trigger": knowledge_page_default_trigger,
+                "page_default_trigger": _renamed_arg(
+                    page_default_trigger,
+                    knowledge_page_default_trigger,  # deprecated alias, remove in 2.x
+                    "knowledge_page_default_trigger",  # deprecated alias, remove in 2.x
+                    "page_default_trigger",
+                ),
                 "reflect_default_options": reflect_default_options,
+                "reflect_use_decision_model": reflect_use_decision_model,
+                "mental_model_refresh_use_decision_model": mental_model_refresh_use_decision_model,
+                "mental_model_delta_use_decision_model": mental_model_delta_use_decision_model,
                 "enable_text_search": enable_text_search,
                 "enable_temporal_retrieval": enable_temporal_retrieval,
                 "enable_graph_retrieval": enable_graph_retrieval,
@@ -3122,6 +4095,9 @@ class Hindsight:
                 "consolidation_source_facts_max_tokens_per_observation": consolidation_source_facts_max_tokens_per_observation,
                 "recall_max_tokens": recall_max_tokens,
                 "recall_include_chunks": recall_include_chunks,
+                "recall_prefer_observations": recall_prefer_observations,
+                "recall_decision_model_prune": recall_decision_model_prune,
+                "recall_decision_model_dedup": recall_decision_model_dedup,
                 "recall_chunks_max_tokens": recall_chunks_max_tokens,
                 "recall_budget_function": recall_budget_function,
                 "recall_budget_fixed_low": recall_budget_fixed_low,
@@ -3136,6 +4112,10 @@ class Hindsight:
                 "disposition_literalism": disposition_literalism,
                 "disposition_empathy": disposition_empathy,
                 "mcp_enabled_tools": mcp_enabled_tools,
+                "mcp_server_instructions": mcp_server_instructions,
+                "knowledge_banks": knowledge_banks,
+                "reflect_kb_search_media_types": reflect_kb_search_media_types,
+                "reflect_kb_search_apply_tags": reflect_kb_search_apply_tags,
                 "llm_gemini_safety_settings": llm_gemini_safety_settings,
                 "memory_defense": memory_defense,
                 "audit_log_enabled": audit_log_enabled,
@@ -3146,7 +4126,8 @@ class Hindsight:
 
     async def _aupdate_bank_config(self, bank_id: str, updates: dict[str, Any]) -> dict[str, Any]:
         url = f"{self._base_url}/v1/default/banks/{quote(bank_id, safe='')}/config"
-        headers = {"Authorization": f"Bearer {self._api_key}"} if self._api_key else {}
+        # Keep integration attribution and configured headers consistent with generated calls.
+        headers = self._api_client.default_headers.copy()
         async with aiohttp.ClientSession(trust_env=True) as session:
             async with session.patch(
                 url, json={"updates": updates}, headers=headers, timeout=aiohttp.ClientTimeout(total=self._timeout)
@@ -3178,7 +4159,8 @@ class Hindsight:
 
     async def _areset_bank_config(self, bank_id: str) -> dict[str, Any]:
         url = f"{self._base_url}/v1/default/banks/{quote(bank_id, safe='')}/config"
-        headers = {"Authorization": f"Bearer {self._api_key}"} if self._api_key else {}
+        # Keep integration attribution and configured headers consistent with generated calls.
+        headers = self._api_client.default_headers.copy()
         async with aiohttp.ClientSession(trust_env=True) as session:
             async with session.delete(url, headers=headers, timeout=aiohttp.ClientTimeout(total=self._timeout)) as resp:
                 resp.raise_for_status()

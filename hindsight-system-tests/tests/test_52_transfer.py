@@ -13,7 +13,7 @@ do not exist here, a mental model whose evidence resolves to nothing. That is
 the shape of the bug that has been fixed twice on this path, which is why the
 assertions below chase the references rather than the counts.
 
-Also pinned: the derived layers are *opt-in*. Observations and knowledge pages
+Also pinned: the derived layers are *opt-in*. Observations and pages
 are expensive to carry and reconstructible from the facts, so a plain export
 leaves them out — and a caller who did not ask must not silently pay for them.
 """
@@ -53,9 +53,7 @@ async def source_bank(client, llm, bank_id, settled) -> str:
         bank_id=bank_id, content="Alice moved to Berlin. Alice renewed her Berlin lease.", document_id="d1"
     )
     await settled(bank_id)
-    await client.knowledge_base.create_knowledge_page(
-        bank_id, {"name": PAGE_NAME, "source_query": "Where does Alice live?"}
-    )
+    await client.pages.create_page(bank_id, {"name": PAGE_NAME, "source_query": "Where does Alice live?"})
     await settled(bank_id)
     return bank_id
 
@@ -107,7 +105,7 @@ async def test_the_derived_layers_are_left_behind_unless_asked_for(client, llm, 
     await settled(destination)
 
     assert [m for m in await _memories(client, destination) if m.fact_type == "observation"] == []
-    assert (await client.knowledge_base.get_knowledge_base_tree(destination)).roots == []
+    assert (await client.pages.get_page_tree(destination)).roots == []
 
 
 async def test_observations_come_across_when_requested(client, llm, source_bank, destination, settled):
@@ -142,14 +140,14 @@ async def test_an_imported_observation_still_points_at_its_evidence(client, llm,
         assert by_id[source_id].fact_type != "observation"
 
 
-async def test_knowledge_pages_come_across_when_requested(client, llm, source_bank, destination, settled):
+async def test_pages_come_across_when_requested(client, llm, source_bank, destination, settled):
     archive = await client.aexport_documents(
         bank_id=source_bank, include_observations=True, include_knowledge_base=True
     )
     await _import(client, llm, destination, archive)
     await settled(destination)
 
-    tree = await client.knowledge_base.get_knowledge_base_tree(destination)
+    tree = await client.pages.get_page_tree(destination)
     assert [node.name for node in tree.roots] == [PAGE_NAME]
 
     # And the page's backing model exists *here*, rather than naming one that was
@@ -178,3 +176,45 @@ async def test_importing_does_not_touch_the_source(client, llm, source_bank, des
 
     texts = sorted(m.text for m in await _memories(client, source_bank))
     assert texts == sorted([BERLIN, LEASE, OBSERVATION])
+
+
+async def test_an_imported_mental_model_still_points_at_its_evidence(client, llm, source_bank, destination, settled):
+    """The same rewrite, one layer up (#5298).
+
+    A mental model stores the ids its last refresh cited. Those were minted by the
+    source too, and the model row is copied verbatim — so an import that rewrites
+    the observations but not the model leaves a model whose evidence resolves to
+    nothing here.
+    """
+    cited = await _memories(client, source_bank)
+    llm.reset()
+    llm.on_step("reflect", tool="done").returns_tool_call(
+        "done",
+        answer="Alice lives in Berlin.",
+        memory_ids=[m.id for m in cited if m.fact_type != "observation"],
+        observation_ids=[m.id for m in cited if m.fact_type == "observation"],
+    )
+    reflect_loop(llm, answer="Alice lives in Berlin.", query="Alice Berlin")
+    created = await client.mental_models.create_mental_model(
+        source_bank,
+        {
+            "name": "Alice housing",
+            "source_query": "Where does Alice live?",
+            # Read the facts themselves, not the fixture's page that already answers this.
+            "trigger": {"exclude_mental_models": True},
+        },
+    )
+    await settled(source_bank)
+
+    archive = await client.aexport_documents(
+        bank_id=source_bank, include_observations=True, include_knowledge_base=True
+    )
+    await _import(client, llm, destination, archive)
+    await settled(destination)
+
+    model = await client.mental_models.get_mental_model(destination, created.mental_model_id, detail="full")
+    based_on = model.reflect_response["based_on"]
+    evidence = [e["id"] for kind in ("world", "experience", "observation") for e in based_on[kind]]
+    here = {m.id: m.text for m in await _memories(client, destination)}
+    assert set(evidence) <= here.keys(), "an imported mental model cites memory ids that do not exist in this bank"
+    assert sorted(here[i] for i in evidence) == sorted([BERLIN, LEASE, OBSERVATION])

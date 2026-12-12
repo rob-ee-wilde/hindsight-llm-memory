@@ -73,7 +73,7 @@
     {
       "id": "pydantic-ai",
       "name": "Pydantic AI",
-      "description": "Integrate Hindsight memory into Pydantic AI agents with a simple dependency injection pattern.",
+      "description": "Give Pydantic AI agents long-term memory with one capability: retain, recall and reflect tools, plus relevant memories recalled into every run.",
       "type": "official",
       "by": "hindsight",
       "category": "framework",
@@ -176,7 +176,7 @@
       "description": "No-MCP long-term memory for ZCode (Z.ai's GLM desktop coding agent) via Hindsight hooks. Recalls relevant context before each prompt and retains conversations after each turn.",
       "type": "official",
       "by": "hindsight",
-      "category": "coding-agent",
+      "category": "legacy",
       "link": "/sdks/integrations/zcode",
       "icon": "/img/icons/zcode.svg"
     },
@@ -551,6 +551,26 @@
       "icon": "/img/icons/obsidian.svg"
     },
     {
+      "id": "openbot",
+      "name": "OpenBot",
+      "description": "Give your OpenBot teammates persistent long-term memory that outlives a single thread and is shared across the whole team — connect Hindsight's MCP server to any OpenBot agent.",
+      "type": "official",
+      "by": "hindsight",
+      "category": "mcp",
+      "link": "/sdks/integrations/openbot",
+      "icon": "/img/icons/openbot.png"
+    },
+    {
+      "id": "openmausbot",
+      "name": "OpenMausBot",
+      "description": "Give your OpenMausBot Bots persistent long-term memory shared across the team — each Bot keeps its own Hindsight bank plus a shared one, carries state between routine runs, and reads the banks your other AI tools write to.",
+      "type": "official",
+      "by": "hindsight",
+      "category": "mcp",
+      "link": "/sdks/integrations/openmausbot",
+      "icon": "/img/icons/openmausbot.png"
+    },
+    {
       "id": "hindclaw",
       "name": "HindClaw",
       "description": "Production memory infrastructure for AI agents \u2014 server-side access control via Hindsight extensions, Terraform provider for users/groups/banks/permissions, and an OpenClaw plugin with auto-managed embed.",
@@ -679,6 +699,56 @@
       "category": "tool",
       "link": "https://github.com/Nyrest/notion-to-hindsight-sync",
       "icon": "/img/icons/notion.svg"
+    },
+    {
+      "id": "hindsight-ingestion",
+      "name": "Hindsight Ingestion",
+      "description": "Syncs documents from Notion, SiYuan, S3, WebDAV, Google Drive, OneDrive, email, SQL, the file system and more into Hindsight. Self-hosted with Docker, with incremental and multimodal sync.",
+      "type": "community",
+      "by": "Nyrest",
+      "category": "tool",
+      "link": "https://github.com/Nyrest/hindsight-ingestion",
+      "icon": "/img/icons/hindsight-ingestion.svg"
+    },
+    {
+      "id": "hindsight-php",
+      "name": "hindsight-php",
+      "description": "PHP client for Hindsight plus memory for Laravel AI SDK agents: one middleware recalls before the agent answers and retains the exchange after, with queued, retry-safe retains and a fake for tests.",
+      "type": "community",
+      "by": "skybleak333",
+      "category": "framework",
+      "link": "https://github.com/skybleak333/hindsight-php",
+      "icon": "/img/icons/laravel.svg"
+    },
+    {
+      "id": "hindsight-livekit",
+      "name": "LiveKit",
+      "description": "Long-term memory for LiveKit voice agents across calls. Recalls what Hindsight knows about the caller at call start, saves each call as a document, and gives realtime models retain/recall/reflect tools.",
+      "type": "community",
+      "by": "namandidthis",
+      "category": "framework",
+      "link": "https://github.com/namandidthis/hindsight-livekit",
+      "icon": "/img/icons/github.png"
+    },
+    {
+      "id": "hindsight-desktop",
+      "name": "Hindsight Desktop",
+      "description": "Independent macOS app for your Hindsight server: review sources, explore memories and knowledge pages, search or ask questions, and follow processing and usage.",
+      "type": "community",
+      "by": "paabL",
+      "category": "tool",
+      "link": "https://github.com/paabL/hindsight-desktop",
+      "icon": "/img/icons/hindsight-desktop.png"
+    },
+    {
+      "id": "cimind",
+      "name": "CiMind",
+      "description": "Memory firewall for assistive-care agents. An operation validator extension that quarantines unverified speech, fences it out of recall and reflect, and ships a healthcare bank template.",
+      "type": "community",
+      "by": "TinkeringDao",
+      "category": "framework",
+      "link": "https://github.com/TinkeringDao/CiMind",
+      "icon": "/img/icons/cimind.png"
     }
   ]
 }

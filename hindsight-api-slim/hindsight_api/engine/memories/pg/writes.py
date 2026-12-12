@@ -20,6 +20,7 @@ from collections.abc import Callable, Sequence
 from typing import TYPE_CHECKING, Any
 
 from ....config import get_config
+from ...document_history import note_observations_removed
 from ..base import StoredMemory
 
 if TYPE_CHECKING:  # pragma: no cover - typing only
@@ -142,6 +143,22 @@ async def insert_facts(
     )
 
 
+async def lock_memories_for_delete(*, conn, fq_table: Callable[[str], str], bank_id: str, where: str, arg) -> None:
+    """Lock, in id order, the memory rows a DELETE or FK cascade is about to remove.
+
+    A bare DELETE locks its rows in scan order. A link insert locks the memories it links
+    to by id (``FOR KEY SHARE``), so a delete meeting them in any other order holds one the
+    linker needs while waiting on one the linker holds: a deadlock (#7217). ``FOR UPDATE``
+    is the lock the delete takes on each row anyway; taking it here only fixes the order.
+    ``where`` selects the rows, with ``$2`` bound to ``arg``.
+    """
+    await conn.execute(
+        f"SELECT id FROM {fq_table('memory_units')} WHERE bank_id = $1 AND {where} ORDER BY id FOR UPDATE",
+        bank_id,
+        arg,
+    )
+
+
 async def delete_document(*, conn, fq_table: Callable[[str], str], bank_id: str, document_id: str) -> None:
     """Delete every memory unit belonging to ``document_id``.
 
@@ -156,6 +173,9 @@ async def delete_document(*, conn, fq_table: Callable[[str], str], bank_id: str,
     arriving moments later — which the ``document_id``/``bank_id`` predicate
     gives for free inside the caller's transaction.
     """
+    await lock_memories_for_delete(
+        conn=conn, fq_table=fq_table, bank_id=bank_id, where="document_id = $2", arg=document_id
+    )
     await conn.execute(
         f"DELETE FROM {fq_table('memory_units')} WHERE document_id = $1 AND bank_id = $2",
         document_id,
@@ -245,7 +265,8 @@ async def delete_stale_observations(
     ops,
     fq_table: Callable[[str], str],
     bank_id: str,
-    fact_ids: list[str | uuid.UUID],
+    fact_ids: Sequence[str | uuid.UUID],
+    also_lock: Sequence[uuid.UUID] = (),
 ) -> int:
     """Delete observations whose source memories are about to be removed.
 
@@ -265,18 +286,23 @@ async def delete_stale_observations(
     Must be called within an active transaction, before the source memories
     are deleted.
 
+    ``also_lock`` are rows the caller writes next (a tag update's own units, #6653): they join
+    the one id-ordered lock pass below, so the caller never takes a lock outside that order.
+
     Returns the number of observations deleted.
     """
-    if not fact_ids:
+    if not fact_ids and not also_lock:
         return 0
 
     fact_uuids = [uuid.UUID(str(fid)) if not isinstance(fid, uuid.UUID) else fid for fid in fact_ids]
 
-    affected_obs = await observations_for_sources(
-        conn=conn, ops=ops, fq_table=fq_table, bank_id=bank_id, unit_ids=fact_uuids
+    affected_obs = (
+        await observations_for_sources(conn=conn, ops=ops, fq_table=fq_table, bank_id=bank_id, unit_ids=fact_uuids)
+        if fact_uuids
+        else []
     )
-    if not affected_obs:
-        return 0
+    # The rows go for good below; the change history keeps their ids (#5638).
+    note_observations_removed({obs.unit_id: list(obs.source_memory_ids) for obs in affected_obs}, fact_uuids)
 
     deleted_set = {str(uid) for uid in fact_uuids}
     obs_ids = [uuid.UUID(obs.unit_id) for obs in affected_obs]
@@ -289,8 +315,8 @@ async def delete_stale_observations(
                 seen_remaining.add(src_str)
 
     # Lock every row this sweep touches — the outgoing facts, the observations and their
-    # surviving co-sources, which belong to OTHER documents — in one id order before writing
-    # any of them. Two sweeps over a shared observation otherwise each hold rows the other
+    # surviving co-sources, which belong to OTHER documents, plus the caller's `also_lock`
+    # rows — in one id order before writing any of them. Two sweeps over a shared observation otherwise each hold rows the other
     # writes next and deadlock (#4251). The engine's delete, edit and invalidate paths, which
     # write their facts first, therefore also sweep before that write, so their locks are
     # taken in this order too.
@@ -300,12 +326,19 @@ async def delete_stale_observations(
     # next enqueues, forming a cross-table deadlock. NO KEY UPDATE still excludes
     # concurrent sweeps and consolidation's FOR SHARE, but lets those FK guards
     # finish; actual DELETEs acquire the stronger lock when they remove a row.
-    await conn.fetch(
-        f"SELECT id FROM {fq_table('memory_units')} WHERE bank_id = $1 AND id = ANY($2::uuid[]) "
-        "ORDER BY id FOR NO KEY UPDATE",
-        bank_id,
-        sorted({*fact_uuids, *obs_ids, *remaining_source_ids}),
-    )
+    # In sorted groups of 1,000, each above the one before, so the order holds across them:
+    # Oracle expands `= ANY` into an IN list, which caps at 1,000 (ORA-01795), and a tag
+    # update's own units are every unit of the document.
+    to_lock = sorted({*fact_uuids, *also_lock, *obs_ids, *remaining_source_ids})
+    for start in range(0, len(to_lock), 1000):
+        await conn.fetch(
+            f"SELECT id FROM {fq_table('memory_units')} WHERE bank_id = $1 AND id = ANY($2::uuid[]) "
+            "ORDER BY id FOR NO KEY UPDATE",
+            bank_id,
+            to_lock[start : start + 1000],
+        )
+    if not obs_ids:
+        return 0
 
     await conn.execute(
         f"DELETE FROM {fq_table('memory_units')} WHERE id = ANY($1::uuid[])",
@@ -495,7 +528,8 @@ async def restore_memory(*, conn, fq_table, bank_id: str, unit_id: str) -> Store
         )
     # Re-consolidate from scratch; links are rebuilt by graph maintenance.
     await conn.execute(
-        f"UPDATE {mu} SET consolidated_at = NULL, consolidation_failed_at = NULL, updated_at = now() "
+        f"UPDATE {mu} SET consolidated_at = NULL, consolidation_failed_at = NULL, "
+        f"consolidation_outage_failures = NULL, consolidation_outage_at = NULL, updated_at = now() "
         f"WHERE id = $1 AND bank_id = $2",
         str(unit_id),
         bank_id,
@@ -528,9 +562,9 @@ async def restore_memory(*, conn, fq_table, bank_id: str, unit_id: str) -> Store
         await rematerialize_causal_links(conn, bank_id, conn.parse_json(causal_json) or [], ops=_ops_for(conn))
     # Invalidation cascaded away this unit's derived outgoing links; queue it so graph maintenance
     # rebuilds them (the drain only touches queued units — it never scans for missing adjacency).
-    await _ops_for(conn).enqueue_graph_maintenance(
-        conn, fq_table("graph_maintenance_queue"), bank_id, [uuid.UUID(str(unit_id))]
-    )
+    from .graph import enqueue_graph_maintenance_at_commit
+
+    await enqueue_graph_maintenance_at_commit(conn, fq_table, bank_id, [uuid.UUID(str(unit_id))])
     await conn.execute(f"DELETE FROM {arch} WHERE id = $1 AND bank_id = $2", str(unit_id), bank_id)
     return _archived_stored(arch_row)
 
@@ -565,10 +599,9 @@ async def apply_edit(
     entity_ids: list[str] | None,
     embedding=None,
 ) -> None:
-    # `entity_ids` and `mentioned_at` are unused here: the entity postings are
-    # re-linked into `unit_entities` by the caller, and an edit does not move the
-    # mention time. Both are on the signature for a store that carries entities on
-    # the memory and rebuilds it wholesale.
+    # `entity_ids` is unused here: the entity postings are re-linked into
+    # `unit_entities` by the caller. It is on the signature for a store that carries
+    # entities on the memory and rebuilds it wholesale.
     from ...causal_links import CAUSAL_LINK_TYPES
     from ...db.ops_postgresql import pg_search_vector_expr
 
@@ -581,12 +614,27 @@ async def apply_edit(
     # Reference the bind parameters, not the columns: PostgreSQL evaluates the
     # UPDATE's RHS before the sibling SET assignments land, so a column reference
     # would see the pre-edit values.
-    sv_expr = pg_search_vector_expr(get_config(), text_col="$3", context_col="$4")
+    # PostgreSQL only: on Oracle search_vector is a CLOB kept by Oracle's own text index, and the
+    # ``::regconfig`` cast would reach it as an unbound ``:REGCONFIG`` placeholder (DPY-4010) — the
+    # same guard as ``observation_search_vector_expr`` in pg/consolidation.py (#3021).
+    from ...schema import _is_oracle
+
+    sv_expr = None if _is_oracle() else pg_search_vector_expr(get_config(), text_col="$3", context_col="$4")
     sv_clause = f", search_vector = {sv_expr}" if sv_expr else ""
     # The re-embedded vector rides the edit's own UPDATE. It describes the text being written by
     # this statement, so writing it here is what keeps the two from ever disagreeing — and it
     # spares a store whose write is not a row update a second write of this row.
-    params: list = [str(unit_id), bank_id, text, context, fact_type, occurred_start, occurred_end, event_date]
+    params: list = [
+        str(unit_id),
+        bank_id,
+        text,
+        context,
+        fact_type,
+        occurred_start,
+        occurred_end,
+        event_date,
+        mentioned_at,
+    ]
     embedding_clause = ""
     if embedding is not None:
         params.append(embedding)
@@ -595,7 +643,8 @@ async def apply_edit(
         f"""
         UPDATE {mu}
         SET text = $3, context = $4, fact_type = $5, occurred_start = $6, occurred_end = $7,
-            event_date = $8, consolidated_at = NULL, consolidation_failed_at = NULL,
+            event_date = $8, mentioned_at = $9, consolidated_at = NULL, consolidation_failed_at = NULL,
+            consolidation_outage_failures = NULL, consolidation_outage_at = NULL,
             edited_at = now(), updated_at = now(){sv_clause}{embedding_clause}
         WHERE id = $1 AND bank_id = $2
         """,

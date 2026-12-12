@@ -40,6 +40,8 @@ import type {
   ReflectRequest,
   ReflectResponse,
   FileRetainResponse,
+  GetMemoryUnitsResponse,
+  MemoryUnitResponse,
   ListMemoryUnitsResponse,
   BankProfileResponse,
   BankConfigResponse,
@@ -55,30 +57,44 @@ import type {
   TagGroupOrInput,
   TagGroupNotInput,
   MinScores,
+  RerankOptions,
   TemporalWindow,
   AsyncOperationSubmitResponse,
-  CreateKnowledgePageResponse,
+  CreatePageResponse,
   CreateMentalModelResponse,
   Base64AttachmentSource,
   DirectiveListResponse,
   DirectiveResponse,
+  DocumentHistoryResponse,
   DocumentResponse,
   DryRunExtractRequest,
   DryRunExtractionResult,
   ExtractedFact,
   ExtractedFactAttachment,
   ExtractionChunk,
-  KnowledgeNode,
-  KnowledgePageBundleResponse,
-  KnowledgePageResponse,
-  KnowledgePageSearchResponse,
-  KnowledgeTreeResponse,
+  PageNode,
+  PageBundleResponse,
+  PageResponse,
+  PageSearchResponse,
+  MentalModelSearchResponse,
+  PageTreeResponse,
+  KnowledgeBankConfigResponse,
+  KnowledgeBankListResponse,
+  KnowledgeBankResponse,
+  KnowledgeDeletedResponse,
+  KnowledgeDocumentDetailResponse,
+  KnowledgeDocumentListResponse,
+  KnowledgeIngestResponse,
+  KnowledgeIngestTextItem,
+  KnowledgeSearchResponse,
+  KnowledgeTagsResponse,
   LabelGroupInput,
   ListDocumentsResponse,
   MentalModelListResponse,
   MentalModelResponse,
   MentalModelTriggerInput,
   MentalModelDryRunRefreshResult,
+  UpdateDocumentRequest,
   UpdateDocumentResponse,
   VersionResponse,
 } from "../generated/types.gen";
@@ -162,10 +178,12 @@ export interface HindsightClientOptions {
    */
   apiKey?: string;
   /**
-   * Override the default `User-Agent` header. Integrations should set this to
-   * identify themselves (e.g. `"hindsight-ai-sdk/1.2.0"`). Browsers ignore
-   * attempts to set `User-Agent`; this only takes effect in Node.js / Bun /
-   * Deno runtimes. Defaults to `hindsight-client-typescript/<version>`.
+   * Product token placed in front of the client's own in the `User-Agent`
+   * header. Integrations should set this to identify themselves (e.g.
+   * `"hindsight-ai-sdk/1.2.0"` is sent as
+   * `"hindsight-ai-sdk/1.2.0 hindsight-client-typescript/<version>"`). Browsers
+   * ignore attempts to set `User-Agent`; this only takes effect in Node.js /
+   * Bun / Deno runtimes. Defaults to `hindsight-client-typescript/<version>`.
    */
   userAgent?: string;
   /** Optional headers sent with every request. */
@@ -228,7 +246,7 @@ export interface MemoryItemInput {
 }
 
 /**
- * Refresh settings for a mental model or knowledge page, in this client's
+ * Refresh settings for a mental model or page, in this client's
  * camelCase style.
  *
  * One shape for every method that takes a trigger, so a setting exposed on
@@ -320,16 +338,19 @@ function warnIfOperationIdDropped(
 }
 
 /**
- * Tag filter for the knowledge-base tree and search, with recall's semantics: the
+ * Tag filter for the page tree and search, with recall's semantics: the
  * server default `tagsMatch` is "any", which also returns untagged pages.
  */
-export interface KnowledgeTagFilterOptions {
+export interface PageTagFilterOptions {
   tags?: string[];
   tagsMatch?: "any" | "all" | "any_strict" | "all_strict" | "exact";
   tagGroups?: Array<TagGroupLeaf | TagGroupAndInput | TagGroupOrInput | TagGroupNotInput>;
 }
 
-function knowledgeTagQuery(options?: KnowledgeTagFilterOptions) {
+/** @deprecated Use {@link PageTagFilterOptions}. Removed in 2.x. */
+export type KnowledgeTagFilterOptions = PageTagFilterOptions;
+
+function pageTagQuery(options?: PageTagFilterOptions) {
   return {
     ...(options?.tags?.length ? { tags: options.tags } : {}),
     ...(options?.tagsMatch ? { tags_match: options.tagsMatch } : {}),
@@ -345,7 +366,11 @@ export class HindsightClient {
   constructor(options: HindsightClientOptions) {
     const headers: Record<string, string> = {
       ...options.headers,
-      "User-Agent": options.userAgent ?? DEFAULT_USER_AGENT,
+      // Prefix rather than replace, so the server still learns the client version behind an
+      // integration. Before, a caller's value replaced the default and the version was lost.
+      "User-Agent": options.userAgent
+        ? `${options.userAgent} ${DEFAULT_USER_AGENT}`
+        : DEFAULT_USER_AGENT,
     };
     if (options.apiKey) {
       headers.Authorization = `Bearer ${options.apiKey}`;
@@ -557,8 +582,10 @@ export class HindsightClient {
     query: string,
     options?: {
       types?: string[];
-      /** When recalling raw facts ('world'/'experience') together with 'observation', drop any raw fact a returned observation was consolidated from, so the observation supersedes it (no duplicate content). Disabled by default; no effect unless 'observation' and at least one raw type are both in types. */
+      /** When recalling raw facts ('world'/'experience') together with 'observation', drop any raw fact a returned observation was consolidated from, so the observation supersedes it (no duplicate content). No effect unless 'observation' and at least one raw type are both in types. Omitted: the bank's recall_prefer_observations config decides (false unless configured). */
       preferObservations?: boolean;
+      /** What a decision model set up for recall does beyond ordering: `prune` drops the results it judges no help instead of only ranking them last; `dedup` drops a result repeating a better-ranked one, at the cost of one more decision-model request. A field left out uses the bank's recall_decision_model_prune / recall_decision_model_dedup config (false unless configured). */
+      rerank?: RerankOptions;
       maxTokens?: number;
       budget?: Budget;
       trace?: boolean;
@@ -593,6 +620,7 @@ export class HindsightClient {
             query,
             types: options?.types,
             prefer_observations: options?.preferObservations,
+            rerank: options?.rerank,
             max_tokens: options?.maxTokens,
             budget: options?.budget || "mid",
             trace: options?.trace,
@@ -656,6 +684,8 @@ export class HindsightClient {
       reflectSearchObservationsMaxTokens?: number;
       /** Whether search_observations attaches resolved entity names, which can be over half the tool payload. Omit to use the bank default (enabled). */
       reflectSearchObservationsIncludeEntities?: boolean;
+      /** Token budget for the mental models the agent's search_mental_models calls return in full (the best-ranked one is always in full; the rest that do not fit come back as a snippet). Omit to use the bank's reflect_default_options, then the shipped default. */
+      reflectSearchMentalModelsMaxTokens?: number;
       /** If true, the response includes a 'based_on' field listing the memories, mental models, and directives used. */
       includeFacts?: boolean;
       /** If true, the response includes a 'trace' field with the tool calls and LLM calls made during reflection (trace.tool_calls / trace.llm_calls). */
@@ -694,6 +724,7 @@ export class HindsightClient {
             reflect_search_observations_max_tokens: options?.reflectSearchObservationsMaxTokens,
             reflect_search_observations_include_entities:
               options?.reflectSearchObservationsIncludeEntities,
+            reflect_search_mental_models_max_tokens: options?.reflectSearchMentalModelsMaxTokens,
             include,
           },
           signal: options?.signal,
@@ -758,6 +789,42 @@ export class HindsightClient {
     });
 
     return this.validateResponse(response, "listMemories");
+  }
+
+  /**
+   * Fetch a single memory unit (text, metadata, entities, dates, state).
+   */
+  async getMemory(
+    bankId: string,
+    memoryId: string,
+    options?: { signal?: AbortSignal }
+  ): Promise<MemoryUnitResponse> {
+    const response = await sdk.getMemory({
+      client: this.client,
+      path: { bank_id: bankId, memory_id: memoryId },
+      signal: options?.signal,
+    });
+
+    return this.validateResponse(response, "getMemory");
+  }
+
+  /**
+   * Fetch up to 100 memory units by ID in one request. `items` maps each found
+   * ID to its unit; `missing` lists IDs that do not exist or that you cannot read.
+   */
+  async getMemories(
+    bankId: string,
+    ids: string[],
+    options?: { signal?: AbortSignal }
+  ): Promise<GetMemoryUnitsResponse> {
+    const response = await sdk.getMemories({
+      client: this.client,
+      path: { bank_id: bankId },
+      body: { ids },
+      signal: options?.signal,
+    });
+
+    return this.validateResponse(response, "getMemories");
   }
 
   /**
@@ -948,13 +1015,24 @@ export class HindsightClient {
       retainChunkBatchSize?: number;
       /** Persist the original document text alongside extracted facts. */
       storeDocumentText?: boolean;
+      /** IANA zone (e.g. "Europe/Rome") a retain time with no UTC offset is read in. */
+      defaultTimezone?: string;
       /** Cap on observations retained per scope (-1 for unlimited). */
       maxObservationsPerScope?: number;
       /** Per-scope observation caps, overriding maxObservationsPerScope. */
       observationScopeLimits?: Record<string, unknown>[];
       consolidationStrategies?: Record<string, unknown>[];
+      /** observation_scopes for retained items that send none ("combined" when unset); e.g. [["topic:*"]]. */
+      defaultObservationScopes?:
+        | "combined"
+        | "per_tag"
+        | "all_combinations"
+        | "shared"
+        | string[][];
       /** Consolidate automatically after retain() rather than on demand. */
       enableAutoConsolidation?: boolean;
+      /** When the server has a decision model, let it settle restatements and chatter before the consolidation LLM call. */
+      consolidationUseDecisionModel?: boolean;
       /** Number of LLM calls to batch during consolidation. */
       consolidationLlmBatchSize?: number;
       /** Concurrent LLM calls during consolidation. */
@@ -967,16 +1045,30 @@ export class HindsightClient {
       consolidationSourceFactsMaxTokensPerObservation?: number;
       /** Debounce between mental-model refreshes. */
       mentalModelMinRefreshIntervalSeconds?: number;
-      /** Trigger fields merged over the built-in default for new knowledge pages. */
+      /** Trigger fields merged over the built-in default for new pages. */
+      pageDefaultTrigger?: Record<string, unknown>;
+      /** @deprecated Use `pageDefaultTrigger`. Removed in 2.x. */
       knowledgePageDefaultTrigger?: Record<string, unknown>;
-      /** Default reflect options for this bank, applied whenever a reflect request (or a mental model's trigger) leaves the option unset: reflect_search_observations_max_tokens, reflect_search_observations_include_entities. */
+      /** Default reflect options for this bank, applied whenever a reflect request leaves the option unset (mental-model refreshes use their trigger instead): reflect_search_observations_max_tokens, reflect_search_observations_include_entities, reflect_search_mental_models_max_tokens. */
       reflectDefaultOptions?: Record<string, unknown>;
+      /** When the server has a decision model, reflect lets it prune the evidence and decide when to stop (fewer LLM calls). False keeps agent turns. */
+      reflectUseDecisionModel?: boolean;
+      /** The same, for page refreshes. */
+      mentalModelRefreshUseDecisionModel?: boolean;
+      /** When the server has a decision model, a delta page refresh asks it which new memories could change the page instead of running reflect. */
+      mentalModelDeltaUseDecisionModel?: boolean;
       /** Token budget for source facts during reflect. -1 disables. */
       reflectSourceFactsMaxTokens?: number;
       /** Token budget for facts returned by recall. */
       recallMaxTokens?: number;
       /** Include source chunks in recall results. */
       recallIncludeChunks?: boolean;
+      /** Default prefer_observations for recall requests that omit it. */
+      recallPreferObservations?: boolean;
+      /** Default prune for recall requests that omit it. */
+      recallDecisionModelPrune?: boolean;
+      /** Default dedup for recall requests that omit it. */
+      recallDecisionModelDedup?: boolean;
       /** Token budget for those chunks. */
       recallChunksMaxTokens?: number;
       /** How the per-query result budget is derived: 'fixed' or 'adaptive'. */
@@ -999,6 +1091,16 @@ export class HindsightClient {
       recallBudgetMax?: number;
       /** MCP tool names enabled for this bank. */
       mcpEnabledTools?: string[];
+      /** Instructions sent to MCP clients when they connect to this bank's single-bank
+       *  endpoint, in the initialize response. */
+      mcpServerInstructions?: string;
+      /** Knowledge banks linked to this bank: reflect also searches them and treats their
+       *  passages as authoritative. Recall is unchanged. */
+      knowledgeBanks?: string[];
+      /** Media types reflect's knowledge-bank search may return; unset returns all. */
+      reflectKbSearchMediaTypes?: ("document" | "image" | "audio" | "video" | "text")[];
+      /** Filter the knowledge-bank search by the reflect's tags, as its memories are. */
+      reflectKbSearchApplyTags?: boolean;
       /** Gemini/VertexAI safety overrides. */
       llmGeminiSafetySettings?: { category: string; threshold: string }[];
       /** Memory-defense (prompt-injection / secret redaction) settings. */
@@ -1048,14 +1150,19 @@ export class HindsightClient {
       updates.retain_chunk_batch_size = options.retainChunkBatchSize;
     if (options.storeDocumentText !== undefined)
       updates.store_document_text = options.storeDocumentText;
+    if (options.defaultTimezone !== undefined) updates.default_timezone = options.defaultTimezone;
     if (options.maxObservationsPerScope !== undefined)
       updates.max_observations_per_scope = options.maxObservationsPerScope;
     if (options.observationScopeLimits !== undefined)
       updates.observation_scope_limits = options.observationScopeLimits;
     if (options.consolidationStrategies !== undefined)
       updates.consolidation_strategies = options.consolidationStrategies;
+    if (options.defaultObservationScopes !== undefined)
+      updates.default_observation_scopes = options.defaultObservationScopes;
     if (options.enableAutoConsolidation !== undefined)
       updates.enable_auto_consolidation = options.enableAutoConsolidation;
+    if (options.consolidationUseDecisionModel !== undefined)
+      updates.consolidation_use_decision_model = options.consolidationUseDecisionModel;
     if (options.consolidationLlmBatchSize !== undefined)
       updates.consolidation_llm_batch_size = options.consolidationLlmBatchSize;
     if (options.consolidationLlmParallelism !== undefined)
@@ -1070,15 +1177,27 @@ export class HindsightClient {
     if (options.mentalModelMinRefreshIntervalSeconds !== undefined)
       updates.mental_model_min_refresh_interval_seconds =
         options.mentalModelMinRefreshIntervalSeconds;
-    if (options.knowledgePageDefaultTrigger !== undefined)
-      updates.knowledge_page_default_trigger = options.knowledgePageDefaultTrigger;
+    const pageDefaultTrigger = options.pageDefaultTrigger ?? options.knowledgePageDefaultTrigger; // deprecated alias, remove in 2.x
+    if (pageDefaultTrigger !== undefined) updates.page_default_trigger = pageDefaultTrigger;
     if (options.reflectDefaultOptions !== undefined)
       updates.reflect_default_options = options.reflectDefaultOptions;
+    if (options.reflectUseDecisionModel !== undefined)
+      updates.reflect_use_decision_model = options.reflectUseDecisionModel;
+    if (options.mentalModelRefreshUseDecisionModel !== undefined)
+      updates.mental_model_refresh_use_decision_model = options.mentalModelRefreshUseDecisionModel;
+    if (options.mentalModelDeltaUseDecisionModel !== undefined)
+      updates.mental_model_delta_use_decision_model = options.mentalModelDeltaUseDecisionModel;
     if (options.reflectSourceFactsMaxTokens !== undefined)
       updates.reflect_source_facts_max_tokens = options.reflectSourceFactsMaxTokens;
     if (options.recallMaxTokens !== undefined) updates.recall_max_tokens = options.recallMaxTokens;
     if (options.recallIncludeChunks !== undefined)
       updates.recall_include_chunks = options.recallIncludeChunks;
+    if (options.recallPreferObservations !== undefined)
+      updates.recall_prefer_observations = options.recallPreferObservations;
+    if (options.recallDecisionModelPrune !== undefined)
+      updates.recall_decision_model_prune = options.recallDecisionModelPrune;
+    if (options.recallDecisionModelDedup !== undefined)
+      updates.recall_decision_model_dedup = options.recallDecisionModelDedup;
     if (options.recallChunksMaxTokens !== undefined)
       updates.recall_chunks_max_tokens = options.recallChunksMaxTokens;
     if (options.recallBudgetFunction !== undefined)
@@ -1098,6 +1217,13 @@ export class HindsightClient {
     if (options.recallBudgetMin !== undefined) updates.recall_budget_min = options.recallBudgetMin;
     if (options.recallBudgetMax !== undefined) updates.recall_budget_max = options.recallBudgetMax;
     if (options.mcpEnabledTools !== undefined) updates.mcp_enabled_tools = options.mcpEnabledTools;
+    if (options.mcpServerInstructions !== undefined)
+      updates.mcp_server_instructions = options.mcpServerInstructions;
+    if (options.knowledgeBanks !== undefined) updates.knowledge_banks = options.knowledgeBanks;
+    if (options.reflectKbSearchMediaTypes !== undefined)
+      updates.reflect_kb_search_media_types = options.reflectKbSearchMediaTypes;
+    if (options.reflectKbSearchApplyTags !== undefined)
+      updates.reflect_kb_search_apply_tags = options.reflectKbSearchApplyTags;
     if (options.llmGeminiSafetySettings !== undefined)
       updates.llm_gemini_safety_settings = options.llmGeminiSafetySettings;
     if (options.memoryDefense !== undefined) updates.memory_defense = options.memoryDefense;
@@ -1309,10 +1435,17 @@ export class HindsightClient {
     options?: {
       tags?: string[];
       tagsMatch?: "any" | "all" | "exact";
-      /** Exclude large provenance chains with "metadata" or "content" when they are not needed. */
-      detail?: "metadata" | "content" | "full";
+      /**
+       * Exclude large provenance chains with "metadata" or "content" when they are not needed.
+       * "basic" is "metadata" without `is_stale`, which skips a scan of each model's memories.
+       */
+      detail?: "basic" | "metadata" | "content" | "full";
       limit?: number;
       offset?: number;
+      /** Leave out the models that hold page content (standalone models only). */
+      excludePages?: boolean;
+      /** @deprecated Use `excludePages`. Removed in 2.x. */
+      excludeKnowledgePages?: boolean;
       signal?: AbortSignal;
     }
   ): Promise<MentalModelListResponse> {
@@ -1325,6 +1458,9 @@ export class HindsightClient {
         ...(options?.detail !== undefined ? { detail: options.detail } : {}),
         ...(options?.limit !== undefined ? { limit: options.limit } : {}),
         ...(options?.offset !== undefined ? { offset: options.offset } : {}),
+        ...((options?.excludePages ?? options?.excludeKnowledgePages) !== undefined // deprecated alias, remove in 2.x
+          ? { exclude_pages: options?.excludePages ?? options?.excludeKnowledgePages } // deprecated alias, remove in 2.x
+          : {}),
       },
       signal: options?.signal,
     });
@@ -1340,7 +1476,7 @@ export class HindsightClient {
     mentalModelId: string,
     options?: {
       /** Exclude large provenance chains with "metadata" or "content" when they are not needed. */
-      detail?: "metadata" | "content" | "full";
+      detail?: "basic" | "metadata" | "content" | "full";
       signal?: AbortSignal;
     }
   ): Promise<MentalModelResponse> {
@@ -1356,15 +1492,19 @@ export class HindsightClient {
 
   /**
    * Refresh a mental model to update with current knowledge.
+   *
+   * `mode: "full"` regenerates the content from scratch this once, whatever the
+   * model's trigger mode is; the trigger is not changed.
    */
   async refreshMentalModel(
     bankId: string,
     mentalModelId: string,
-    options?: { signal?: AbortSignal }
+    options?: { mode?: "full"; signal?: AbortSignal }
   ): Promise<AsyncOperationSubmitResponse> {
     const response = await sdk.refreshMentalModel({
       client: this.client,
       path: { bank_id: bankId, mental_model_id: mentalModelId },
+      ...(options?.mode ? { body: { mode: options.mode } } : {}),
       signal: options?.signal,
     });
 
@@ -1481,51 +1621,58 @@ export class HindsightClient {
   }
 
   /**
-   * Get the knowledge base as a nested folder/page tree.
+   * Get the bank's pages as a nested folder/page tree.
    *
-   * Page bodies are not included — fetch one with `getKnowledgePage`.
+   * Page bodies are not included — fetch one with `getPage`.
    */
-  async getKnowledgeBaseTree(
+  async getPageTree(
     bankId: string,
-    options?: KnowledgeTagFilterOptions & { signal?: AbortSignal }
-  ): Promise<KnowledgeTreeResponse> {
-    const response = await sdk.getKnowledgeBaseTree({
+    options?: PageTagFilterOptions & {
+      /** "basic" leaves `is_stale` null, which skips a scan of each page's memories. */
+      detail?: "basic" | "metadata";
+      signal?: AbortSignal;
+    }
+  ): Promise<PageTreeResponse> {
+    const response = await sdk.getPageTree({
       client: this.client,
       path: { bank_id: bankId },
-      query: knowledgeTagQuery(options),
+      query: {
+        ...pageTagQuery(options),
+        ...(options?.detail !== undefined ? { detail: options.detail } : {}),
+      },
       signal: options?.signal,
     });
 
-    return this.validateResponse(response, "getKnowledgeBaseTree");
+    return this.validateResponse(response, "getPageTree");
   }
 
   /**
-   * Create a knowledge-base folder.
+   * Create a folder.
    */
-  async createKnowledgeFolder(
+  async createPageFolder(
     bankId: string,
     name: string,
     options?: { parentId?: string | null; signal?: AbortSignal }
-  ): Promise<KnowledgeNode> {
-    const response = await sdk.createKnowledgeFolder({
+  ): Promise<PageNode> {
+    const response = await sdk.createPageFolder({
       client: this.client,
       path: { bank_id: bankId },
       body: { name, parent_id: options?.parentId },
       signal: options?.signal,
     });
 
-    return this.validateResponse(response, "createKnowledgeFolder");
+    return this.validateResponse(response, "createPageFolder");
   }
 
   /**
-   * Create a knowledge-base page. Content is generated asynchronously — poll the
+   * Create a page. Content is generated asynchronously — poll the
    * returned `operation_id` to know when the first build has finished.
    *
    * Omit `trigger` to use the page defaults (observation-only, delta mode,
    * refresh after consolidation); a supplied trigger is applied as a patch over
    * them, so the fields you leave out keep their defaults.
    */
-  async createKnowledgePage(
+  async createPage(
     bankId: string,
     name: string,
     sourceQuery: string,
@@ -1543,8 +1690,8 @@ export class HindsightClient {
       trigger?: MentalModelTriggerOptions;
       signal?: AbortSignal;
     }
-  ): Promise<CreateKnowledgePageResponse> {
-    const response = await sdk.createKnowledgePage({
+  ): Promise<CreatePageResponse> {
+    const response = await sdk.createPage({
       client: this.client,
       path: { bank_id: bankId },
       body: {
@@ -1558,55 +1705,77 @@ export class HindsightClient {
       signal: options?.signal,
     });
 
-    return this.validateResponse(response, "createKnowledgePage");
+    return this.validateResponse(response, "createPage");
   }
 
   /**
-   * Get a knowledge page rendered as a markdown document (frontmatter + body).
+   * Get a page rendered as a markdown document (frontmatter + body).
    */
-  async getKnowledgePage(
+  async getPage(
     bankId: string,
     pageId: string,
     options?: { signal?: AbortSignal }
-  ): Promise<KnowledgePageResponse> {
-    const response = await sdk.getKnowledgePage({
+  ): Promise<PageResponse> {
+    const response = await sdk.getPage({
       client: this.client,
       path: { bank_id: bankId, page_id: pageId },
       signal: options?.signal,
     });
 
-    return this.validateResponse(response, "getKnowledgePage");
+    return this.validateResponse(response, "getPage");
   }
 
   /**
-   * Hybrid search (full-text + vector) over the bank's knowledge pages.
+   * Hybrid search (full-text + vector) over all of the bank's mental models, the ones behind pages included.
    */
-  async searchKnowledgeBase(
+  async searchMentalModels(
     bankId: string,
     query: string,
-    options?: KnowledgeTagFilterOptions & { limit?: number; signal?: AbortSignal }
-  ): Promise<KnowledgePageSearchResponse> {
-    const response = await sdk.searchKnowledgeBase({
+    options?: PageTagFilterOptions & { limit?: number; signal?: AbortSignal }
+  ): Promise<MentalModelSearchResponse> {
+    const response = await sdk.searchMentalModels({
       client: this.client,
       path: { bank_id: bankId },
       query: {
         q: query,
         ...(options?.limit !== undefined ? { limit: options.limit } : {}),
-        ...knowledgeTagQuery(options),
+        ...pageTagQuery(options),
       },
       signal: options?.signal,
     });
 
-    return this.validateResponse(response, "searchKnowledgeBase");
+    return this.validateResponse(response, "searchMentalModels");
   }
 
   /**
-   * Rename/move a knowledge node and/or update a page's options.
+   * Hybrid search (full-text + vector) over the bank's pages.
+   */
+  async searchPages(
+    bankId: string,
+    query: string,
+    options?: PageTagFilterOptions & { limit?: number; signal?: AbortSignal }
+  ): Promise<PageSearchResponse> {
+    const response = await sdk.searchPages({
+      client: this.client,
+      path: { bank_id: bankId },
+      query: {
+        q: query,
+        ...(options?.limit !== undefined ? { limit: options.limit } : {}),
+        ...pageTagQuery(options),
+      },
+      signal: options?.signal,
+    });
+
+    return this.validateResponse(response, "searchPages");
+  }
+
+  /**
+   * Rename/move a page node and/or update a page's options.
    *
    * Only the fields present in `options` are sent, so passing `parentId: null`
    * explicitly moves the node to the root.
    */
-  async updateKnowledgeNode(
+  async updatePageNode(
     bankId: string,
     nodeId: string,
     options: {
@@ -1622,8 +1791,8 @@ export class HindsightClient {
       trigger?: MentalModelTriggerInput;
       signal?: AbortSignal;
     }
-  ): Promise<KnowledgeNode> {
-    const response = await sdk.updateKnowledgeNode({
+  ): Promise<PageNode> {
+    const response = await sdk.updatePageNode({
       client: this.client,
       path: { bank_id: bankId, node_id: nodeId },
       body: {
@@ -1637,40 +1806,415 @@ export class HindsightClient {
       signal: options.signal,
     });
 
-    return this.validateResponse(response, "updateKnowledgeNode");
+    return this.validateResponse(response, "updatePageNode");
   }
 
   /**
-   * Delete a knowledge folder or page and its whole subtree.
+   * Delete a folder or page and its whole subtree.
    */
-  async deleteKnowledgeNode(
+  async deletePageNode(
     bankId: string,
     nodeId: string,
     options?: { signal?: AbortSignal }
   ): Promise<unknown> {
-    const response = await sdk.deleteKnowledgeNode({
+    const response = await sdk.deletePageNode({
       client: this.client,
       path: { bank_id: bankId, node_id: nodeId },
       signal: options?.signal,
     });
 
-    return this.validateResponse(response, "deleteKnowledgeNode");
+    return this.validateResponse(response, "deletePageNode");
   }
 
   /**
-   * Export the knowledge base as a portable markdown bundle.
+   * Export the bank's pages as a portable markdown bundle.
    */
-  async exportKnowledgeBase(
+  async exportPages(
     bankId: string,
     options?: { signal?: AbortSignal }
-  ): Promise<KnowledgePageBundleResponse> {
-    const response = await sdk.exportKnowledgeBase({
+  ): Promise<PageBundleResponse> {
+    const response = await sdk.exportPages({
       client: this.client,
       path: { bank_id: bankId },
       signal: options?.signal,
     });
 
-    return this.validateResponse(response, "exportKnowledgeBase");
+    return this.validateResponse(response, "exportPages");
+  }
+
+  // Knowledge bank methods
+
+  /**
+   * Create a knowledge bank: authoritative files, split into passages and searched as written.
+   * It shares the id space of memory banks.
+   */
+  async createKnowledgeBank(
+    bankId: string,
+    options?: { signal?: AbortSignal }
+  ): Promise<KnowledgeBankResponse> {
+    const response = await sdk.createKnowledgeBank({
+      client: this.client,
+      body: { bank_id: bankId },
+      signal: options?.signal,
+    });
+
+    return this.validateResponse(response, "createKnowledgeBank");
+  }
+
+  /**
+   * Get a knowledge bank with its document counts.
+   */
+  async getKnowledgeBank(
+    bankId: string,
+    options?: { signal?: AbortSignal }
+  ): Promise<KnowledgeBankResponse> {
+    const response = await sdk.getKnowledgeBank({
+      client: this.client,
+      path: { bank_id: bankId },
+      signal: options?.signal,
+    });
+
+    return this.validateResponse(response, "getKnowledgeBank");
+  }
+
+  /**
+   * List knowledge banks.
+   */
+  async listKnowledgeBanks(options?: {
+    /** Part of the bank id, case-insensitive */
+    q?: string;
+    limit?: number;
+    offset?: number;
+    signal?: AbortSignal;
+  }): Promise<KnowledgeBankListResponse> {
+    const response = await sdk.listKnowledgeBanks({
+      client: this.client,
+      query: { q: options?.q, limit: options?.limit, offset: options?.offset },
+      signal: options?.signal,
+    });
+
+    return this.validateResponse(response, "listKnowledgeBanks");
+  }
+
+  /**
+   * Delete a knowledge bank and every document in it.
+   */
+  async deleteKnowledgeBank(
+    bankId: string,
+    options?: { signal?: AbortSignal }
+  ): Promise<KnowledgeDeletedResponse> {
+    const response = await sdk.deleteKnowledgeBank({
+      client: this.client,
+      path: { bank_id: bankId },
+      signal: options?.signal,
+    });
+
+    return this.validateResponse(response, "deleteKnowledgeBank");
+  }
+
+  /**
+   * Ingest text documents into a knowledge bank. Each item becomes one document; re-ingesting a
+   * document id replaces it. Returns once every document is searchable, unless `ingestAsync`
+   * queues them and returns their operations at once.
+   */
+  async ingestKnowledgeTexts(
+    bankId: string,
+    items: KnowledgeIngestTextItem[],
+    options?: { ingestAsync?: boolean; signal?: AbortSignal }
+  ): Promise<KnowledgeIngestResponse> {
+    const response = await sdk.ingestKnowledgeTexts({
+      client: this.client,
+      path: { bank_id: bankId },
+      body: { items, async: options?.ingestAsync },
+      signal: options?.signal,
+    });
+
+    return this.validateResponse(response, "ingestKnowledgeTexts");
+  }
+
+  /**
+   * Upload files (PDF, images, audio, video, text, Office) into a knowledge bank. Each file becomes
+   * one document, split and embedded in the background: poll the document's status (or the
+   * returned operation) to know when it is searchable.
+   */
+  async ingestKnowledgeFiles(
+    bankId: string,
+    files: Array<File | Blob>,
+    options?: {
+      /** Per-file options, one per file when given. */
+      filesOptions?: Array<{ document_id?: string; tags?: string[]; strategy?: string }>;
+      signal?: AbortSignal;
+    }
+  ): Promise<KnowledgeIngestResponse> {
+    const filesOptions = options?.filesOptions;
+    if (filesOptions && filesOptions.length !== files.length) {
+      throw new HindsightError(
+        "ingestKnowledgeFiles failed: filesOptions must have one entry per file"
+      );
+    }
+    const response = await sdk.ingestKnowledgeFiles({
+      client: this.client,
+      path: { bank_id: bankId },
+      body: {
+        files,
+        ...(filesOptions?.length ? { request: JSON.stringify({ files: filesOptions }) } : {}),
+      },
+      signal: options?.signal,
+    });
+
+    return this.validateResponse(response, "ingestKnowledgeFiles");
+  }
+
+  /**
+   * Search a knowledge bank. Give at least one of `query`, `queryImage`, `queryVideo`. Hits come
+   * best first, each text hit with the passages around it joined into its `text`.
+   */
+  async searchKnowledgeBank(
+    bankId: string,
+    options: {
+      query?: string;
+      /** Image to search by, as a data URL or base64 */
+      queryImage?: string;
+      /** Video to search by, as a data URL or base64 */
+      queryVideo?: string;
+      /** How deep the search ranks before `maxTokens` picks from it. Default: 'mid' */
+      budget?: Budget;
+      /** What the results may weigh in all, in tokens of their text. Default: 4096 */
+      maxTokens?: number;
+      tags?: string[];
+      /** How to match tags: 'any' (default), 'all', 'any_strict', 'all_strict', 'exact' */
+      tagsMatch?: "any" | "all" | "any_strict" | "all_strict" | "exact";
+      /** Compound boolean tag filter, same shape as recall's `tagGroups` */
+      tagGroups?: Array<TagGroupLeaf | TagGroupAndInput | TagGroupOrInput | TagGroupNotInput>;
+      documentIds?: string[];
+      mediaTypes?: Array<"document" | "image" | "audio" | "video" | "text">;
+      /** Rerank with the cross-encoder; omitted uses the bank's setting */
+      enableReranking?: boolean;
+      /** Also return how the search ranked and what the token budget kept */
+      trace?: boolean;
+      signal?: AbortSignal;
+    }
+  ): Promise<KnowledgeSearchResponse> {
+    const response = await sdk.searchKnowledgeBank({
+      client: this.client,
+      path: { bank_id: bankId },
+      body: {
+        query: options.query,
+        query_image: options.queryImage,
+        query_video: options.queryVideo,
+        budget: options.budget,
+        max_tokens: options.maxTokens,
+        tags: options.tags,
+        tags_match: options.tagsMatch,
+        tag_groups: options.tagGroups,
+        document_ids: options.documentIds,
+        media_types: options.mediaTypes,
+        enable_reranking: options.enableReranking,
+        trace: options.trace,
+      },
+      signal: options.signal,
+    });
+
+    return this.validateResponse(response, "searchKnowledgeBank");
+  }
+
+  /**
+   * List a knowledge bank's documents.
+   */
+  async listKnowledgeDocuments(
+    bankId: string,
+    options?: {
+      /** Substring of the document id or filename */
+      q?: string;
+      status?: string;
+      mediaType?: string;
+      tags?: string[];
+      limit?: number;
+      offset?: number;
+      signal?: AbortSignal;
+    }
+  ): Promise<KnowledgeDocumentListResponse> {
+    const response = await sdk.listKnowledgeDocuments({
+      client: this.client,
+      path: { bank_id: bankId },
+      query: {
+        q: options?.q,
+        status: options?.status,
+        media_type: options?.mediaType,
+        tags: options?.tags,
+        limit: options?.limit,
+        offset: options?.offset,
+      },
+      signal: options?.signal,
+    });
+
+    return this.validateResponse(response, "listKnowledgeDocuments");
+  }
+
+  /**
+   * Get one knowledge document with its status (`ready` once it is searchable).
+   */
+  async getKnowledgeDocument(
+    bankId: string,
+    documentId: string,
+    options?: { signal?: AbortSignal }
+  ): Promise<KnowledgeDocumentDetailResponse> {
+    const response = await sdk.getKnowledgeDocument({
+      client: this.client,
+      path: { bank_id: bankId, document_id: documentId },
+      signal: options?.signal,
+    });
+
+    return this.validateResponse(response, "getKnowledgeDocument");
+  }
+
+  /**
+   * Delete one knowledge document.
+   */
+  async deleteKnowledgeDocument(
+    bankId: string,
+    documentId: string,
+    options?: { signal?: AbortSignal }
+  ): Promise<KnowledgeDeletedResponse> {
+    const response = await sdk.deleteKnowledgeDocument({
+      client: this.client,
+      path: { bank_id: bankId, document_id: documentId },
+      signal: options?.signal,
+    });
+
+    return this.validateResponse(response, "deleteKnowledgeDocument");
+  }
+
+  /**
+   * List the tags on a knowledge bank's documents.
+   */
+  async listKnowledgeBankTags(
+    bankId: string,
+    options?: {
+      /** Wildcard pattern to filter tags (e.g. 'team:*'), case-insensitive */
+      q?: string;
+      limit?: number;
+      offset?: number;
+      signal?: AbortSignal;
+    }
+  ): Promise<KnowledgeTagsResponse> {
+    const response = await sdk.listKnowledgeBankTags({
+      client: this.client,
+      path: { bank_id: bankId },
+      query: { q: options?.q, limit: options?.limit, offset: options?.offset },
+      signal: options?.signal,
+    });
+
+    return this.validateResponse(response, "listKnowledgeBankTags");
+  }
+
+  /**
+   * Get a knowledge bank's settings: the resolved `config` and the bank's `overrides`.
+   */
+  async getKnowledgeBankConfig(
+    bankId: string,
+    options?: { signal?: AbortSignal }
+  ): Promise<KnowledgeBankConfigResponse> {
+    const response = await sdk.getKnowledgeBankConfig({
+      client: this.client,
+      path: { bank_id: bankId },
+      signal: options?.signal,
+    });
+
+    return this.validateResponse(response, "getKnowledgeBankConfig");
+  }
+
+  /**
+   * Override a knowledge bank's settings, named as in `config` (e.g. `{ text_passage_tokens: 256 }`);
+   * a null value clears that override. A change applies to files ingested after it.
+   */
+  async updateKnowledgeBankConfig(
+    bankId: string,
+    updates: Record<string, unknown>,
+    options?: { signal?: AbortSignal }
+  ): Promise<KnowledgeBankConfigResponse> {
+    const response = await sdk.updateKnowledgeBankConfig({
+      client: this.client,
+      path: { bank_id: bankId },
+      body: { updates },
+      signal: options?.signal,
+    });
+
+    return this.validateResponse(response, "updateKnowledgeBankConfig");
+  }
+
+  /**
+   * Drop every override of a knowledge bank's settings, going back to the server's.
+   */
+  async resetKnowledgeBankConfig(
+    bankId: string,
+    options?: { signal?: AbortSignal }
+  ): Promise<KnowledgeBankConfigResponse> {
+    const response = await sdk.resetKnowledgeBankConfig({
+      client: this.client,
+      path: { bank_id: bankId },
+      signal: options?.signal,
+    });
+
+    return this.validateResponse(response, "resetKnowledgeBankConfig");
+  }
+
+  // Deprecated names from when pages were called "knowledge pages". Remove in 2.x.
+
+  /** @deprecated Use {@link HindsightClient.getPageTree}. Removed in 2.x. */
+  getKnowledgeBaseTree(
+    ...args: Parameters<HindsightClient["getPageTree"]>
+  ): ReturnType<HindsightClient["getPageTree"]> {
+    return this.getPageTree(...args);
+  }
+
+  /** @deprecated Use {@link HindsightClient.createPageFolder}. Removed in 2.x. */
+  createKnowledgeFolder(
+    ...args: Parameters<HindsightClient["createPageFolder"]>
+  ): ReturnType<HindsightClient["createPageFolder"]> {
+    return this.createPageFolder(...args);
+  }
+
+  /** @deprecated Use {@link HindsightClient.createPage}. Removed in 2.x. */
+  createKnowledgePage(
+    ...args: Parameters<HindsightClient["createPage"]>
+  ): ReturnType<HindsightClient["createPage"]> {
+    return this.createPage(...args);
+  }
+
+  /** @deprecated Use {@link HindsightClient.getPage}. Removed in 2.x. */
+  getKnowledgePage(
+    ...args: Parameters<HindsightClient["getPage"]>
+  ): ReturnType<HindsightClient["getPage"]> {
+    return this.getPage(...args);
+  }
+
+  /** @deprecated Use {@link HindsightClient.searchPages}. Removed in 2.x. */
+  searchKnowledgeBase(
+    ...args: Parameters<HindsightClient["searchPages"]>
+  ): ReturnType<HindsightClient["searchPages"]> {
+    return this.searchPages(...args);
+  }
+
+  /** @deprecated Use {@link HindsightClient.updatePageNode}. Removed in 2.x. */
+  updateKnowledgeNode(
+    ...args: Parameters<HindsightClient["updatePageNode"]>
+  ): ReturnType<HindsightClient["updatePageNode"]> {
+    return this.updatePageNode(...args);
+  }
+
+  /** @deprecated Use {@link HindsightClient.deletePageNode}. Removed in 2.x. */
+  deleteKnowledgeNode(
+    ...args: Parameters<HindsightClient["deletePageNode"]>
+  ): ReturnType<HindsightClient["deletePageNode"]> {
+    return this.deletePageNode(...args);
+  }
+
+  /** @deprecated Use {@link HindsightClient.exportPages}. Removed in 2.x. */
+  exportKnowledgeBase(
+    ...args: Parameters<HindsightClient["exportPages"]>
+  ): ReturnType<HindsightClient["exportPages"]> {
+    return this.exportPages(...args);
   }
 
   /**
@@ -1695,13 +2239,41 @@ export class HindsightClient {
   }
 
   /**
+   * What each change did to a document's facts and observations, newest first. Rebuilt from the
+   * bank's operations: `limit`/`offset` count operations, and changes that ran without one (a
+   * synchronous retain) are not listed. Returns null if the document is outside the caller's scope.
+   */
+  async getDocumentHistory(
+    bankId: string,
+    documentId: string,
+    options?: { limit?: number; offset?: number; signal?: AbortSignal }
+  ): Promise<DocumentHistoryResponse | null> {
+    const response = await sdk.getDocumentHistory({
+      client: this.client,
+      path: { bank_id: bankId, document_id: documentId },
+      query: { limit: options?.limit, offset: options?.offset },
+      signal: options?.signal,
+    });
+
+    if ((response as any).response?.status === 404) {
+      return null;
+    }
+
+    return this.validateResponse(response, "getDocumentHistory");
+  }
+
+  /**
    * List documents in a bank.
    */
   async listDocuments(
     bankId: string,
     options?: {
+      /** Case-insensitive substring match on document ID or text (unindexed; for browsing). */
+      q?: string;
       limit?: number;
       offset?: number;
+      /** The previous page's `next_cursor`: resumes right after it (same filters, no `offset`). */
+      cursor?: string;
       /** Time axis to filter and order by; `updated_at` is the default ordering. */
       timeField?: "created_at" | "updated_at";
       /** ISO-8601, inclusive. */
@@ -1709,17 +2281,22 @@ export class HindsightClient {
       /** ISO-8601, exclusive. */
       endDate?: string;
       signal?: AbortSignal;
-    }
+      // The tag filter reuses the page one, but here the server default `tagsMatch` is
+      // "any_strict" (untagged documents are left out); `tagGroups` is not combined with `tags`.
+    } & PageTagFilterOptions
   ): Promise<ListDocumentsResponse> {
     const response = await sdk.listDocuments({
       client: this.client,
       path: { bank_id: bankId },
       query: {
+        q: options?.q,
         limit: options?.limit,
         offset: options?.offset,
+        cursor: options?.cursor,
         time_field: options?.timeField,
         start_date: options?.startDate,
         end_date: options?.endDate,
+        ...pageTagQuery(options),
       },
       signal: options?.signal,
     });
@@ -1746,17 +2323,29 @@ export class HindsightClient {
   }
 
   /**
-   * Update a document's mutable fields.
+   * Update a document's mutable fields. `tags` replaces the whole set; `addTags` /
+   * `removeTags` change only the tags they name (removals first) and can't be combined with it.
    */
   async updateDocument(
     bankId: string,
     documentId: string,
-    options: { tags?: string[]; signal?: AbortSignal }
+    options: {
+      tags?: string[];
+      addTags?: string[];
+      removeTags?: string[];
+      observationScopes?: UpdateDocumentRequest["observation_scopes"];
+      signal?: AbortSignal;
+    }
   ): Promise<UpdateDocumentResponse> {
     const response = await sdk.updateDocument({
       client: this.client,
       path: { bank_id: bankId, document_id: documentId },
-      body: { tags: options.tags },
+      body: {
+        tags: options.tags,
+        add_tags: options.addTags,
+        remove_tags: options.removeTags,
+        observation_scopes: options.observationScopes,
+      },
       signal: options.signal,
     });
 
@@ -1811,7 +2400,7 @@ export class HindsightClient {
    * and everything backing them (documents, facts, observations, attachments and
    * their bytes, the curation archive, the operations log and the maintenance
    * queues); `includeBankConfig` the bank's own config, mental models and their
-   * history, knowledge pages, directives and webhooks; `includeHistory` the audit
+   * history, pages, directives and webhooks; `includeHistory` the audit
    * and LLM-request logs. Embeddings never travel — the importing instance
    * regenerates them, which is what makes an archive portable.
    *
@@ -1944,13 +2533,33 @@ export class HindsightClient {
     const pollInterval = options?.pollIntervalMs ?? 2000;
     const timeout = options?.timeoutMs ?? 300000;
     const deadline = Date.now() + timeout;
+    const timedOut = () =>
+      new HindsightError(`Export operation ${operationId} did not complete within ${timeout}ms`);
     let resultMetadata: Record<string, unknown> | null | undefined;
     for (;;) {
-      const statusResponse = await sdk.getOperationStatus({
-        client: this.client,
-        path: { bank_id: bankId, operation_id: operationId },
-        signal: options?.signal,
+      // The deadline bounds the in-flight status request and the sleep too, so
+      // a slow poll or a long pollIntervalMs can't overrun it.
+      const remaining = deadline - Date.now();
+      if (remaining <= 0) {
+        throw timedOut();
+      }
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const expired = new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(timedOut()), remaining);
       });
+      let statusResponse;
+      try {
+        statusResponse = await Promise.race([
+          sdk.getOperationStatus({
+            client: this.client,
+            path: { bank_id: bankId, operation_id: operationId },
+            signal: options?.signal,
+          }),
+          expired,
+        ]);
+      } finally {
+        clearTimeout(timer);
+      }
       const status = this.validateResponse(statusResponse, "getOperationStatus");
       if (status.status === "completed") {
         resultMetadata = status.result_metadata;
@@ -1961,10 +2570,12 @@ export class HindsightClient {
           `Export operation ${operationId} ${status.status}: ${status.error_message ?? ""}`
         );
       }
-      if (Date.now() >= deadline) {
-        throw new HindsightError(
-          `Export operation ${operationId} did not complete within ${timeout}ms`
-        );
+      // Sleeping out a budget that can't fit another poll just burns the
+      // remainder, and on a coarse clock it can leave enough slack for a second
+      // poll the caller didn't ask for (the Python wrapper hit exactly that on
+      // Windows, whose timers wake up to ~16ms early).
+      if (deadline - Date.now() <= pollInterval) {
+        throw timedOut();
       }
       await new Promise((resolve) => setTimeout(resolve, pollInterval));
     }
@@ -2055,6 +2666,8 @@ export type {
   ReflectRequest,
   ReflectResponse,
   FileRetainResponse,
+  GetMemoryUnitsResponse,
+  MemoryUnitResponse,
   ListMemoryUnitsResponse,
   BankProfileResponse,
   BankConfigResponse,
@@ -2070,23 +2683,26 @@ export type {
   TagGroupOrInput,
   TagGroupNotInput,
   MinScores,
+  RerankOptions,
   TemporalWindow,
   AsyncOperationSubmitResponse,
-  CreateKnowledgePageResponse,
+  CreatePageResponse,
   CreateMentalModelResponse,
   DirectiveListResponse,
   DirectiveResponse,
+  DocumentHistoryResponse,
   DocumentResponse,
   DryRunExtractRequest,
   DryRunExtractionResult,
   ExtractedFact,
   ExtractedFactAttachment,
   ExtractionChunk,
-  KnowledgeNode,
-  KnowledgePageBundleResponse,
-  KnowledgePageResponse,
-  KnowledgePageSearchResponse,
-  KnowledgeTreeResponse,
+  PageNode,
+  PageBundleResponse,
+  PageResponse,
+  PageSearchResponse,
+  MentalModelSearchResponse,
+  PageTreeResponse,
   LabelGroupInput,
   ListDocumentsResponse,
   MentalModelListResponse,
@@ -2096,6 +2712,45 @@ export type {
   UpdateDocumentResponse,
   VersionResponse,
 };
+
+export type {
+  KnowledgeBankConfigResponse,
+  KnowledgeBankListResponse,
+  KnowledgeBankOverrides,
+  KnowledgeBankResponse,
+  KnowledgeBankSettings,
+  KnowledgeDeletedResponse,
+  KnowledgeDocumentDetailResponse,
+  KnowledgeDocumentListResponse,
+  KnowledgeDocumentResponse,
+  KnowledgeIngestRequest,
+  KnowledgeIngestResponse,
+  KnowledgeIngestTextItem,
+  KnowledgePassageResponse,
+  KnowledgeSearchRequest,
+  KnowledgeSearchResponse,
+  KnowledgeSearchResult,
+  KnowledgeSearchTrace,
+  KnowledgeSearchTraceHit,
+  KnowledgeTagsResponse,
+  KnowledgeTimeseriesBucket,
+  KnowledgeTimeseriesResponse,
+  KnowledgeTraceBudgetStep,
+} from "../generated/types.gen";
+
+// Deprecated type names from when pages were called "knowledge pages". Remove in 2.x.
+/** @deprecated Use {@link PageNode}. */
+export type KnowledgeNode = PageNode;
+/** @deprecated Use {@link PageTreeResponse}. */
+export type KnowledgeTreeResponse = PageTreeResponse;
+/** @deprecated Use {@link CreatePageResponse}. */
+export type CreateKnowledgePageResponse = CreatePageResponse;
+/** @deprecated Use {@link PageResponse}. */
+export type KnowledgePageResponse = PageResponse;
+/** @deprecated Use {@link PageBundleResponse}. */
+export type KnowledgePageBundleResponse = PageBundleResponse;
+/** @deprecated Use {@link PageSearchResponse}. */
+export type KnowledgePageSearchResponse = PageSearchResponse;
 
 // Also export low-level SDK functions for advanced usage
 export * as sdk from "../generated/sdk.gen";

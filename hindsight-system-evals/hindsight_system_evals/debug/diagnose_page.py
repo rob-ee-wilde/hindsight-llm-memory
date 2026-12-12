@@ -1,4 +1,4 @@
-"""Where does a wrong knowledge page come from: the synthesis, or the edit?
+"""Where does a wrong page come from: the synthesis, or the edit?
 
 A page that is right after wave 1 and wrong after wave 2 has two candidate
 causes, and they need opposite fixes:
@@ -40,17 +40,21 @@ from hindsight_system_evals.pages import create_page, facts, prepare_bank, quest
 from hindsight_system_evals.server import start_eval_server
 from hindsight_system_evals.waiting import wait_until_settled
 
+
 def _excerpt(text: str, limit: int = 400) -> str:
     flat = " ".join((text or "").split())
     return flat[:limit] + ("…" if len(flat) > limit else "")
 
 
 async def _traces(url: str, bank_id: str) -> LLMRequestListResponse:
-    # Every call, not a scope filter: the refresh's reflect runs under several
+    # Every LLM call, not a scope filter: the refresh's reflect runs under several
     # scopes (tool calls, final synthesis), and the one that misled the model is
-    # not always the one you would guess.
+    # not always the one you would guess. Embedding/rerank/decision rows carry no
+    # prompt, so they are left out rather than crowding the 500-row page.
     async with httpx.AsyncClient(base_url=url, timeout=60) as http:
-        response = await http.get(f"/v1/default/banks/{bank_id}/llm-requests", params={"limit": 500})
+        response = await http.get(
+            f"/v1/default/banks/{bank_id}/llm-requests", params={"limit": 500, "call_type": "llm"}
+        )
         response.raise_for_status()
         return LLMRequestListResponse.from_dict(response.json())
 

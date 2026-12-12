@@ -13,6 +13,8 @@ document looks like so the later stories have something to contradict.
 
 from __future__ import annotations
 
+import json
+
 import pytest
 
 from hindsight_system_tests.payloads import consolidation, extracted, fact
@@ -87,3 +89,77 @@ async def test_every_fact_points_back_at_the_document_it_came_from(client, bank_
     for item in memories.items:
         assert item.document_id == DOCUMENT_ID
         assert item.chunk_id == f"{bank_with_document}_{DOCUMENT_ID}_0"
+
+
+async def test_the_listing_search_matches_the_text_and_says_where(client, bank_with_document):
+    """`q` searches the document text as well as the id, and each row names the
+    fields that matched — the control plane highlights those cells (#5214)."""
+    by_text = await client.documents.list_documents(bank_with_document, q="CELLO")
+    assert by_text.total == 1
+    # Under the match cap the count is exact, and the client says so.
+    assert by_text.total_is_estimate is False
+    assert [(d.id, d.matched_fields) for d in by_text.items] == [(DOCUMENT_ID, ["original_text"])]
+
+    by_id = await client.documents.list_documents(bank_with_document, q="profile-")
+    assert [(d.id, d.matched_fields) for d in by_id.items] == [(DOCUMENT_ID, ["id"])]
+
+    by_both = await client.documents.list_documents(bank_with_document, q="alice")
+    assert [(d.id, d.matched_fields) for d in by_both.items] == [(DOCUMENT_ID, ["id", "original_text"])]
+
+    nothing = await client.documents.list_documents(bank_with_document, q="violin")
+    assert nothing.total == 0
+    assert nothing.items == []
+
+    unsearched = await client.documents.list_documents(bank_with_document)
+    assert unsearched.items[0].matched_fields == []
+    assert unsearched.total_is_estimate is False
+
+
+async def test_a_cursor_walk_reads_every_document_once_with_the_first_total(client, llm, bank_id, settled):
+    """Following `next_cursor` page to page reads the whole bank in listing order (#7184).
+
+    That is how the CLI and the coding-agents sync read every document: an `offset` walk made the
+    server re-sort and re-count the bank on every page. Pages after the first carry its `total`.
+    """
+    llm.on_step("extract_facts").returns(extracted(fact("A note was written", who="Alice", entities=["Alice"])))
+    llm.on_step("consolidate").returns(consolidation())
+    for i in range(3):
+        await client.aretain(bank_id=bank_id, content=f"Note {i}.", document_id=f"note-{i}")
+    await settled(bank_id)
+
+    listing = await client.documents.list_documents(bank_id, limit=10)
+    pages = [await client.documents.list_documents(bank_id, limit=1)]
+    while pages[-1].next_cursor:
+        pages.append(await client.documents.list_documents(bank_id, limit=1, cursor=pages[-1].next_cursor))
+
+    assert [d.id for page in pages for d in page.items] == [d.id for d in listing.items]
+    assert sorted(d.id for d in listing.items) == ["note-0", "note-1", "note-2"]
+    assert [page.total for page in pages] == [3] * len(pages)
+
+
+async def test_the_listing_takes_the_same_tag_tree_as_recall(client, llm, bank_id, settled):
+    """One list call answers "reviewed OR mine, AND topic a OR b" (#6654).
+
+    A service that shares a bank across readers used to split that rule into one call per OR
+    branch and filter categories itself, reading rows the reader could never see.
+    """
+    llm.on_step("extract_facts").returns(extracted(fact("A note was written", who="Alice", entities=["Alice"])))
+    llm.on_step("consolidate").returns(consolidation())
+    documents = {
+        "reviewed-a": ["reviewed", "user:x", "topic:a"],
+        "mine-b": ["user:me", "topic:b"],
+        "reviewed-c": ["reviewed", "topic:c"],
+        "other-a": ["user:x", "topic:a"],
+    }
+    for document_id, tags in documents.items():
+        await client.aretain(bank_id=bank_id, content=f"Note {document_id}.", document_id=document_id, tags=tags)
+    await settled(bank_id)
+
+    groups = [
+        {"tags": ["reviewed", "user:me"], "match": "any_strict"},
+        {"tags": ["topic:a", "topic:b"], "match": "any_strict"},
+    ]
+    listing = await client.documents.list_documents(bank_id, tag_groups=json.dumps(groups), time_field="created_at")
+
+    assert sorted(d.id for d in listing.items) == ["mine-b", "reviewed-a"]
+    assert listing.total == 2

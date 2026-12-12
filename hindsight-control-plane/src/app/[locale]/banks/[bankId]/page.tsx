@@ -9,16 +9,16 @@ import { Sidebar } from "@/components/sidebar";
 import { DataView } from "@/components/data-view";
 import { DocumentsView } from "@/components/documents-view";
 import { EntitiesView } from "@/components/entities-view";
-import { KnowledgeBaseView } from "@/components/knowledge-base-view";
+import { PagesView } from "@/components/pages-view";
 import { HomeView } from "@/components/home-view";
 import { ThinkView } from "@/components/think-view";
 import { SearchDebugView } from "@/components/search-debug-view";
-import { BankProfileView } from "@/components/bank-profile-view";
 import { BankConfigView } from "@/components/bank-config-view";
 import { MemoryDefenseSection } from "@/components/memory-defense-section";
-import { BankStatsView } from "@/components/bank-stats-view";
+import { BankStatsView, BankOperationsSummary } from "@/components/bank-stats-view";
 import { BankOperationsView } from "@/components/bank-operations-view";
 import { MentalModelsView } from "@/components/mental-models-view";
+import { ObservationTreeView } from "@/components/observation-tree-view";
 import { WebhooksView } from "@/components/webhooks-view";
 import { AuditLogsView } from "@/components/audit-logs-view";
 import { LLMRequestsView } from "@/components/llm-requests-view";
@@ -28,6 +28,7 @@ import { useBank } from "@/lib/bank-context";
 import { bankRoute } from "@/lib/bank-url";
 import { client } from "@/lib/api";
 import { Button } from "@/components/ui/button";
+import { UnderlineTabs } from "@/components/ui/underline-tabs";
 import {
   DropdownMenu,
   DropdownMenuContent,
@@ -56,16 +57,8 @@ import {
 import { Input } from "@/components/ui/input";
 import { Checkbox } from "@/components/ui/checkbox";
 import { Label } from "@/components/ui/label";
-import {
-  Brain,
-  Copy,
-  Download,
-  Trash2,
-  MoreVertical,
-  Pencil,
-  RotateCcw,
-  Activity,
-} from "lucide-react";
+import { Copy, Download, Trash2, MoreVertical, RotateCcw } from "lucide-react";
+import { FEATURE_ICONS } from "@/lib/feature-icons";
 import { Spinner } from "@/components/ui/spinner";
 import { LlmHealthDialog } from "@/components/llm-health-dialog";
 
@@ -76,17 +69,29 @@ type NavItem =
   | "data"
   | "documents"
   | "entities"
-  | "knowledge"
+  | "pages"
   | "profile";
 type DataSubTab = "world" | "experience" | "observations";
-type KnowledgeTab = "pages" | "models";
+type PagesTab = "pages" | "models" | "tree";
 type BankConfigTab =
   | "general"
+  | "operations"
   | "memory-defense"
   | "configuration"
   | "webhooks"
   | "audit-logs"
   | "llm-requests";
+
+const LAST_DATA_SUB_TAB_KEY = "hindsight.memories.subTab";
+
+function readLastDataSubTab(): DataSubTab | null {
+  try {
+    const v = localStorage.getItem(LAST_DATA_SUB_TAB_KEY);
+    return v === "world" || v === "experience" || v === "observations" ? v : null;
+  } catch {
+    return null;
+  }
+}
 
 export default function BankPage() {
   const params = useParams();
@@ -97,9 +102,21 @@ export default function BankPage() {
   const { features } = useFeatures();
   const { currentBank: bankId, setCurrentBank, loadBanks } = useBank();
 
-  const view = (searchParams.get("view") || "home") as NavItem;
-  const subTab = (searchParams.get("subTab") || "world") as DataSubTab;
-  const knowledgeTab = (searchParams.get("knowledgeTab") || "pages") as KnowledgeTab;
+  // "knowledge" / knowledgeTab are the tab's old names, still in bookmarked links.
+  const rawView = searchParams.get("view") || "home";
+  const view = (rawView === "knowledge" ? "pages" : rawView) as NavItem;
+  // Memories reopens on the sub-tab the user last picked, not always World —
+  // unless the URL names one, so a shared link still wins. `undefined` until
+  // storage has been read after mount (it can't be read during server render),
+  // and the tab body waits for it so World isn't loaded only to be thrown away.
+  const urlSubTab = searchParams.get("subTab") as DataSubTab | null;
+  const [lastSubTab, setLastSubTab] = useState<DataSubTab | null | undefined>(undefined);
+  useEffect(() => setLastSubTab(readLastDataSubTab()), []);
+  const subTab: DataSubTab = urlSubTab || lastSubTab || "world";
+  const subTabReady = urlSubTab !== null || lastSubTab !== undefined;
+  const pagesTab = (searchParams.get("pagesTab") ||
+    searchParams.get("knowledgeTab") ||
+    "pages") as PagesTab;
   const bankConfigTab = (searchParams.get("bankConfigTab") || "general") as BankConfigTab;
   const bankConfigEnabled = features?.bank_config_api ?? false;
   const llmTraceEnabled = features?.llm_trace ?? false;
@@ -144,6 +161,10 @@ export default function BankPage() {
   }, [bankId, bankConfigEnabled]);
   const auditLogEnabled = bankAuditLogEnabled ?? features?.audit_log ?? false;
   const observationsEnabled = bankObservationsEnabled ?? features?.observations ?? false;
+  // The fact types behind the Memories tabs, so each tab can warm the others.
+  const memoryTabTypes: ("world" | "experience" | "observation")[] = observationsEnabled
+    ? ["world", "experience", "observation"]
+    : ["world", "experience"];
 
   // Bank actions state
   const [showLlmHealthDialog, setShowLlmHealthDialog] = useState(false);
@@ -172,12 +193,19 @@ export default function BankPage() {
 
   const handleDataSubTabChange = (newSubTab: DataSubTab) => {
     if (!bankId) return;
-    router.push(bankRoute(bankId, `?view=data&subTab=${newSubTab}`));
+    try {
+      localStorage.setItem(LAST_DATA_SUB_TAB_KEY, newSubTab);
+    } catch {
+      // Storage blocked: the tab just won't be remembered.
+    }
+    // The native history API updates useSearchParams without a router round
+    // trip, so the tab switches on the click instead of after a navigation.
+    window.history.pushState(null, "", `?view=data&subTab=${newSubTab}`);
   };
 
-  const handleKnowledgeTabChange = (tab: KnowledgeTab) => {
+  const handlePagesTabChange = (tab: PagesTab) => {
     if (!bankId) return;
-    router.push(bankRoute(bankId, `?view=knowledge&knowledgeTab=${tab}`));
+    router.push(bankRoute(bankId, `?view=pages&pagesTab=${tab}`));
   };
 
   const handleBankConfigTabChange = (newTab: BankConfigTab) => {
@@ -300,10 +328,11 @@ export default function BankPage() {
   };
 
   return (
-    // Pinned to the viewport (h-screen, not min-h-screen) so `main` below is
+    // Pinned to the viewport (h-dvh, not min-h-screen) so `main` below is
     // the only scroll container: with min-h-screen the page itself grew past
-    // the viewport and scrolled the header and sidebar out of view.
-    <div className="h-screen overflow-hidden bg-background flex flex-col">
+    // the viewport and scrolled the header and sidebar out of view. dvh, not
+    // vh: on iOS 100vh runs under Safari's URL bar and hides the bottom.
+    <div className="h-dvh overflow-hidden bg-background flex flex-col">
       <div className="shrink-0">
         <BankSelector />
       </div>
@@ -312,7 +341,7 @@ export default function BankPage() {
         <Sidebar currentTab={view} onTabChange={handleTabChange} />
 
         <main className="flex-1 min-w-0 overflow-y-auto">
-          <div className="p-6">
+          <div className="p-4 sm:p-6 pb-[max(1rem,env(safe-area-inset-bottom))]">
             {/* Content width staircase. Without a cap the views ran the full
                 width of the window, which on a 16" display left body text and
                 table rows spanning ~1700px. The Kit specifies a flat 1024px;
@@ -377,7 +406,7 @@ export default function BankPage() {
                         </DropdownMenuItem>
                         {llmHealthEnabled && (
                           <DropdownMenuItem onClick={() => setShowLlmHealthDialog(true)}>
-                            <Activity className="w-4 h-4 mr-2" />
+                            <FEATURE_ICONS.health className="w-4 h-4 mr-2" />
                             {t("health")}
                           </DropdownMenuItem>
                         )}
@@ -392,7 +421,7 @@ export default function BankPage() {
                           {isConsolidating ? (
                             <Spinner size="sm" className="mr-2" />
                           ) : (
-                            <Brain className="w-4 h-4 mr-2" />
+                            <FEATURE_ICONS.consolidation className="w-4 h-4 mr-2" />
                           )}
                           {isConsolidating ? t("consolidating") : t("runConsolidation")}
                           {!observationsEnabled && (
@@ -455,116 +484,54 @@ export default function BankPage() {
                     </DropdownMenu>
                   </div>
 
-                  {/* Sub-tabs */}
-                  <div className="mb-6 border-b border-border">
-                    <div className="flex gap-1">
-                      <button
-                        onClick={() => handleBankConfigTabChange("general")}
-                        className={`px-6 py-3 font-semibold text-sm transition-all relative ${
-                          bankConfigTab === "general"
-                            ? "text-primary"
-                            : "text-muted-foreground hover:text-foreground"
-                        }`}
-                      >
-                        {t("general")}
-                        {bankConfigTab === "general" && (
-                          <div className="absolute bottom-0 left-0 right-0 h-0.5 bg-primary-gradient" />
-                        )}
-                      </button>
-                      {bankConfigEnabled && (
-                        <button
-                          onClick={() => handleBankConfigTabChange("memory-defense")}
-                          className={`px-6 py-3 font-semibold text-sm transition-all relative ${
-                            bankConfigTab === "memory-defense"
-                              ? "text-primary"
-                              : "text-muted-foreground hover:text-foreground"
-                          }`}
-                        >
-                          {t("memoryDefense")}
-                          {bankConfigTab === "memory-defense" && (
-                            <div className="absolute bottom-0 left-0 right-0 h-0.5 bg-primary-gradient" />
-                          )}
-                        </button>
-                      )}
-                      {bankConfigEnabled && (
-                        <button
-                          onClick={() => handleBankConfigTabChange("configuration")}
-                          className={`px-6 py-3 font-semibold text-sm transition-all relative ${
-                            bankConfigTab === "configuration"
-                              ? "text-primary"
-                              : "text-muted-foreground hover:text-foreground"
-                          }`}
-                        >
-                          {t("configuration")}
-                          {bankConfigTab === "configuration" && (
-                            <div className="absolute bottom-0 left-0 right-0 h-0.5 bg-primary-gradient" />
-                          )}
-                        </button>
-                      )}
-                      <button
-                        onClick={() => handleBankConfigTabChange("webhooks")}
-                        className={`px-6 py-3 font-semibold text-sm transition-all relative ${
-                          bankConfigTab === "webhooks"
-                            ? "text-primary"
-                            : "text-muted-foreground hover:text-foreground"
-                        }`}
-                      >
-                        {t("webhooks")}
-                        {bankConfigTab === "webhooks" && (
-                          <div className="absolute bottom-0 left-0 right-0 h-0.5 bg-primary-gradient" />
-                        )}
-                      </button>
-                      <button
-                        onClick={() => handleBankConfigTabChange("audit-logs")}
-                        className={`px-6 py-3 font-semibold text-sm transition-all relative ${
-                          bankConfigTab === "audit-logs"
-                            ? "text-primary"
-                            : "text-muted-foreground hover:text-foreground"
-                        }`}
-                      >
-                        {t("auditLogs")}
-                        {!auditLogEnabled && (
-                          <span className="ml-2 text-xs px-1.5 py-0.5 rounded bg-muted text-muted-foreground">
-                            Off
-                          </span>
-                        )}
-                        {bankConfigTab === "audit-logs" && (
-                          <div className="absolute bottom-0 left-0 right-0 h-0.5 bg-primary-gradient" />
-                        )}
-                      </button>
-                      <button
-                        onClick={() => handleBankConfigTabChange("llm-requests")}
-                        className={`px-6 py-3 font-semibold text-sm transition-all relative ${
-                          bankConfigTab === "llm-requests"
-                            ? "text-primary"
-                            : "text-muted-foreground hover:text-foreground"
-                        }`}
-                      >
-                        {t("llmRequests")}
-                        {!llmTraceEnabled && (
-                          <span className="ml-2 text-xs px-1.5 py-0.5 rounded bg-muted text-muted-foreground">
-                            Off
-                          </span>
-                        )}
-                        {bankConfigTab === "llm-requests" && (
-                          <div className="absolute bottom-0 left-0 right-0 h-0.5 bg-primary-gradient" />
-                        )}
-                      </button>
-                    </div>
-                  </div>
+                  <UnderlineTabs
+                    value={bankConfigTab}
+                    onChange={handleBankConfigTabChange}
+                    tabs={[
+                      { id: "general", label: t("general"), icon: FEATURE_ICONS.general },
+                      { id: "operations", label: t("operations"), icon: FEATURE_ICONS.operations },
+                      ...(bankConfigEnabled
+                        ? [
+                            {
+                              id: "memory-defense" as const,
+                              label: t("memoryDefense"),
+                              icon: FEATURE_ICONS.memoryDefense,
+                            },
+                            {
+                              id: "configuration" as const,
+                              label: t("configuration"),
+                              icon: FEATURE_ICONS.configuration,
+                            },
+                          ]
+                        : []),
+                      { id: "webhooks", label: t("webhooks"), icon: FEATURE_ICONS.webhooks },
+                      {
+                        id: "audit-logs",
+                        label: t("auditLogs"),
+                        icon: FEATURE_ICONS.auditLogs,
+                        off: !auditLogEnabled,
+                      },
+                      {
+                        id: "llm-requests",
+                        label: t("llmRequests"),
+                        icon: FEATURE_ICONS.llmRequests,
+                        off: !llmTraceEnabled,
+                      },
+                    ]}
+                  />
 
                   {/* Tab content */}
                   <div>
                     {bankConfigTab === "general" && (
                       <div>
-                        <p className="text-sm text-muted-foreground mb-4">
-                          {t("overviewAndOperations")}
-                        </p>
-                        <div className="space-y-6">
-                          <BankStatsView />
-                          <BankOperationsView />
-                          <BankProfileView hideReflectFields />
-                        </div>
+                        <p className="text-sm text-muted-foreground mb-4">{t("overview")}</p>
+                        <BankStatsView />
+                      </div>
+                    )}
+                    {bankConfigTab === "operations" && bankId && (
+                      <div className="space-y-6">
+                        <BankOperationsSummary bankId={bankId} />
+                        <BankOperationsView />
                       </div>
                     )}
                     {bankConfigTab === "memory-defense" && bankConfigEnabled && bankId && (
@@ -653,79 +620,58 @@ export default function BankPage() {
                   <h1 className="text-3xl font-bold mb-2 text-foreground">{t("memories")}</h1>
                   <p className="text-muted-foreground mb-6">{t("memoriesDescription")}</p>
 
-                  <div className="mb-6 border-b border-border">
-                    <div className="flex gap-1">
-                      <button
-                        onClick={() => handleDataSubTabChange("world")}
-                        className={`px-6 py-3 font-semibold text-sm transition-all relative ${
-                          subTab === "world"
-                            ? "text-primary"
-                            : "text-muted-foreground hover:text-foreground"
-                        }`}
-                      >
-                        {t("worldFacts")}
-                        {subTab === "world" && (
-                          <div className="absolute bottom-0 left-0 right-0 h-0.5 bg-primary-gradient" />
-                        )}
-                      </button>
-                      <button
-                        onClick={() => handleDataSubTabChange("experience")}
-                        className={`px-6 py-3 font-semibold text-sm transition-all relative ${
-                          subTab === "experience"
-                            ? "text-primary"
-                            : "text-muted-foreground hover:text-foreground"
-                        }`}
-                      >
-                        {t("experience")}
-                        {subTab === "experience" && (
-                          <div className="absolute bottom-0 left-0 right-0 h-0.5 bg-primary-gradient" />
-                        )}
-                      </button>
-                      <button
-                        onClick={() => handleDataSubTabChange("observations")}
-                        className={`px-6 py-3 font-semibold text-sm transition-all relative ${
-                          subTab === "observations"
-                            ? "text-primary"
-                            : "text-muted-foreground hover:text-foreground"
-                        }`}
-                      >
-                        {t("observations")}
-                        {!observationsEnabled && (
-                          <span className="ml-2 text-xs px-1.5 py-0.5 rounded bg-muted text-muted-foreground">
-                            Off
-                          </span>
-                        )}
-                        {subTab === "observations" && (
-                          <div className="absolute bottom-0 left-0 right-0 h-0.5 bg-primary-gradient" />
-                        )}
-                      </button>
-                    </div>
-                  </div>
+                  <UnderlineTabs
+                    value={subTab}
+                    onChange={handleDataSubTabChange}
+                    tabs={[
+                      { id: "world", label: t("worldFacts"), icon: FEATURE_ICONS.worldFacts },
+                      { id: "experience", label: t("experience"), icon: FEATURE_ICONS.experience },
+                      {
+                        id: "observations",
+                        label: t("observations"),
+                        icon: FEATURE_ICONS.observations,
+                        off: !observationsEnabled,
+                      },
+                    ]}
+                  />
 
                   <div>
-                    {subTab === "world" && (
+                    {subTabReady && subTab === "world" && (
                       <div>
                         <p className="text-sm text-muted-foreground mb-4">
                           {t("worldFactsDescription")}
                         </p>
-                        <DataView key="world" factType="world" />
+                        <DataView
+                          key="world"
+                          factType="world"
+                          prefetchTypes={memoryTabTypes.filter((ft) => ft !== "world")}
+                        />
                       </div>
                     )}
-                    {subTab === "experience" && (
+                    {subTabReady && subTab === "experience" && (
                       <div>
                         <p className="text-sm text-muted-foreground mb-4">
                           {t("experienceDescription")}
                         </p>
-                        <DataView key="experience" factType="experience" />
+                        <DataView
+                          key="experience"
+                          factType="experience"
+                          prefetchTypes={memoryTabTypes.filter((ft) => ft !== "experience")}
+                        />
                       </div>
                     )}
-                    {subTab === "observations" &&
+                    {subTabReady &&
+                      subTab === "observations" &&
                       (observationsEnabled ? (
                         <div>
                           <p className="text-sm text-muted-foreground mb-4">
                             {t("observationsDescription")}
                           </p>
-                          <DataView key="observations" factType="observation" />
+                          <DataView
+                            key="observations"
+                            factType="observation"
+                            prefetchTypes={memoryTabTypes.filter((ft) => ft !== "observation")}
+                          />
                         </div>
                       ) : (
                         <FeatureNotEnabled
@@ -760,54 +706,46 @@ export default function BankPage() {
                 </div>
               )}
 
-              {/* Knowledge Tab — Pages (knowledge base) + Mental Models sub-tabs. */}
-              {view === "knowledge" && (
+              {/* Pages tab — Pages + Mental Models sub-tabs. */}
+              {view === "pages" && (
                 <div>
-                  <h1 className="text-3xl font-bold mb-2 text-foreground">{t("knowledge")}</h1>
-                  <p className="text-muted-foreground mb-4">{t("knowledgeDescription")}</p>
+                  <h1 className="text-3xl font-bold mb-2 text-foreground">{t("pages")}</h1>
+                  <p className="text-muted-foreground mb-4">{t("pagesDescription")}</p>
 
-                  <div className="mb-4 border-b border-border">
-                    <div className="flex gap-1">
-                      <button
-                        onClick={() => handleKnowledgeTabChange("pages")}
-                        className={`px-6 py-3 font-semibold text-sm transition-all relative ${
-                          knowledgeTab === "pages"
-                            ? "text-primary"
-                            : "text-muted-foreground hover:text-foreground"
-                        }`}
-                      >
-                        {t("pages")}
-                        {knowledgeTab === "pages" && (
-                          <div className="absolute bottom-0 left-0 right-0 h-0.5 bg-primary-gradient" />
-                        )}
-                      </button>
-                      <button
-                        onClick={() => handleKnowledgeTabChange("models")}
-                        className={`px-6 py-3 font-semibold text-sm transition-all relative ${
-                          knowledgeTab === "models"
-                            ? "text-primary"
-                            : "text-muted-foreground hover:text-foreground"
-                        }`}
-                      >
-                        {t("mentalModels")}
-                        {knowledgeTab === "models" && (
-                          <div className="absolute bottom-0 left-0 right-0 h-0.5 bg-primary-gradient" />
-                        )}
-                      </button>
-                    </div>
-                  </div>
+                  <UnderlineTabs
+                    className="mb-4"
+                    value={pagesTab}
+                    onChange={handlePagesTabChange}
+                    tabs={[
+                      { id: "pages", label: t("pages"), icon: FEATURE_ICONS.pages },
+                      { id: "models", label: t("mentalModels"), icon: FEATURE_ICONS.mentalModels },
+                      {
+                        id: "tree",
+                        label: t("observationTree"),
+                        icon: FEATURE_ICONS.observationTree,
+                      },
+                    ]}
+                  />
 
                   {/* Keyed by bank so switching banks remounts the view: every
                       bank-scoped piece of state (tree, open tabs, selected page and
                       its backing mental model) is dropped in one go, instead of
                       effects re-running against a half-cleared previous bank. */}
-                  {knowledgeTab === "pages" && <KnowledgeBaseView key={bankId ?? "no-bank"} />}
-                  {knowledgeTab === "models" && (
+                  {pagesTab === "pages" && <PagesView key={bankId ?? "no-bank"} />}
+                  {pagesTab === "models" && (
                     <div>
                       <p className="text-sm text-muted-foreground mb-4">
                         {t("mentalModelsDescription")}
                       </p>
                       <MentalModelsView key="mental-models" />
+                    </div>
+                  )}
+                  {pagesTab === "tree" && (
+                    <div>
+                      <p className="text-sm text-muted-foreground mb-4">
+                        {t("observationTreeDescription")}
+                      </p>
+                      <ObservationTreeView key={bankId ?? "no-bank"} />
                     </div>
                   )}
                 </div>

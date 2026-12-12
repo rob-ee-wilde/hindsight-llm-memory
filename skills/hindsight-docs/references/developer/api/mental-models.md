@@ -117,7 +117,7 @@ fmt.Printf("Operation ID: %s\n", result.GetOperationId())
 |-----------|------|----------|-------------|
 | `name` | string | Yes | Human-readable name for the mental model |
 | `source_query` | string | Yes | The query to run to generate content |
-| `id` | string | No | Custom ID for the mental model (alphanumeric lowercase with hyphens). Auto-generated if omitted. |
+| `id` | string | No | Custom ID for the mental model (same rules as a bank id: at most 192 bytes of UTF-8, no '/' and no control characters). Auto-generated if omitted. |
 | `tags` | list | No | Tags that scope the model during reflect **and** filter source memories during refresh. Defaults to `all_strict` matching, so only memories carrying every listed tag are read. See [Tags and Visibility](#tags-and-visibility). |
 | `max_tokens` | int | No | Maximum tokens for the mental model content |
 | `trigger` | object | No | Trigger settings (see [Automatic Refresh](#automatic-refresh)) |
@@ -197,6 +197,7 @@ Mental models can be configured to **automatically refresh** when observations a
 | `mode` | `"full"` \| `"delta"` | `"full"` | Refresh strategy. See [Refresh Mode](#refresh-mode) below. |
 | `refresh_after_consolidation` | bool | false | Automatically refresh after observations consolidation |
 | `refresh_cron` | string \| null | null | UTC 5-field cron expression for scheduled refreshes, such as `"0 3 * * *"` for daily at 03:00 UTC |
+| `full_refresh_cron` | string \| null | null | UTC 5-field cron expression for a scheduled **full** refresh of a delta model, such as `"0 3 * * 0"` for Sundays at 03:00 UTC. Works alongside either trigger above. See [Scheduled Full Refresh](#scheduled-full-refresh). |
 | `min_refresh_interval_seconds` | int \| null | null | Minimum seconds between two *automatic* refreshes of this model. See [Rate-limiting automatic refreshes](#rate-limiting-automatic-refreshes) below. `null` uses the bank/global default. |
 | `tags_match` | string \| null | null | How the model's `tags` filter source memories during refresh: `any`, `all`, `any_strict`, `all_strict`, or `exact`. When `null`, a **tagged** model defaults to `all_strict` (a memory must carry every one of the model's tags). Set `"any"` to match memories carrying *any* of the tags — see [Tags and Visibility](#tags-and-visibility). |
 | `tag_groups` | list \| null | null | Advanced boolean tag expressions that override flat `tags`/`tags_match` entirely. See the [Recall tags reference](./recall.md#tags). |
@@ -216,9 +217,11 @@ When `refresh_after_consolidation` is enabled, the mental model will be re-gener
 
 When `refresh_cron` is set, Hindsight checks the schedule on the server's mental-model refresh tick and refreshes the model only if memories in its scope have changed since the last refresh. `refresh_cron` and `refresh_after_consolidation` are mutually exclusive, so a model refreshes either after consolidation or on a fixed UTC schedule, not both.
 
-`last_refresh_failed_at` on the model (and on a page in the knowledge tree) carries when that happened, so a list view can show which models have stopped refreshing themselves without reading each one's history.
+`last_refresh_failed_at` on the model (and on a page in the page tree) carries when that happened, so a list view can show which models have stopped refreshing themselves without reading each one's history.
 
-**A failed refresh pauses the automatic ones.** A failed refresh is retried by the worker (`HINDSIGHT_API_WORKER_MAX_RETRIES`, 3 by default) and then stops. Neither `refresh_after_consolidation` nor `refresh_cron` queues that model again until a refresh succeeds, so a refresh that cannot work (a prompt too large for the model, an empty account, a delta that will not apply) costs a few attempts instead of an LLM bill every tick. The failure shows in the model's [history](#history). Fix the cause and refresh the model yourself: a successful refresh resumes the automatic ones. A refresh cut off by `HINDSIGHT_API_REFLECT_WALL_TIMEOUT`, which bounds a whole refresh the same way it bounds a reflect, counts as a failure too.
+**A failed refresh pauses the automatic ones.** A failed refresh is retried by the worker (`HINDSIGHT_API_WORKER_MAX_RETRIES`, 3 by default) and then stops. None of `refresh_after_consolidation`, `refresh_cron` or `full_refresh_cron` queues that model again until a refresh succeeds, so a refresh that cannot work (a prompt too large for the model, an empty account, a delta that will not apply) costs a few attempts instead of an LLM bill every tick. The failure shows in the model's [history](#history). Fix the cause and refresh the model yourself: a successful refresh resumes the automatic ones. A refresh cut off by `HINDSIGHT_API_REFLECT_WALL_TIMEOUT`, which bounds a whole refresh the same way it bounds a reflect, counts as a failure too. A provider that is only rate-limited or down (HTTP 429 or a 5xx) does not pause: the next automatic trigger runs the model again.
+
+To catch a paused model without opening it, watch `paused_mental_models` on bank stats (`GET /v1/default/banks/{bank_id}/stats`): it counts the models in the bank that are paused right now, so an alert on it being above 0 tells you a page has stopped updating.
 
 ### Rate-limiting automatic refreshes
 
@@ -244,8 +247,8 @@ queued refresh — so a burst of twenty retains costs one refresh, and that refr
 reads everything the twenty retains added. The only thing you trade away is immediacy: the
 model can lag its memories by up to the interval.
 
-The floor applies to both automatic triggers (`refresh_after_consolidation` and
-`refresh_cron`). It never applies to a refresh you ask for — the refresh endpoint, the MCP
+The floor applies to every automatic trigger (`refresh_after_consolidation`,
+`refresh_cron` and `full_refresh_cron`). It never applies to a refresh you ask for — the refresh endpoint, the MCP
 tool, and the control plane's refresh button all run immediately, and additionally release a
 parked refresh if one is waiting.
 
@@ -280,6 +283,7 @@ Key behaviours:
 
 - **Extracted from the final document.** The structured output is parsed from the content that is actually stored — so in `delta` mode it reflects the whole merged document, not just the facts that changed in that refresh.
 - **Fails loudly.** If a `response_schema` is configured but the structured extraction cannot be produced, the refresh **fails** rather than silently persisting content with no structured view. The model's previous content and `structured_output` are preserved, and the refresh can be retried.
+- **An emptied page has none.** When every fact a page cited is gone and nothing in its scope is left to read, the refresh empties the page and clears its `structured_output` — there is nothing left to extract, and keeping the old one would keep stating what was deleted.
 - **Invalid schemas are rejected** at request time: the schema must be an object with at least one property, and each property's `type` must be one of `string`, `number`, `integer`, `boolean`, `array`, or `object`.
 
 See [Reflect → `response_schema`](./reflect.md#response_schema) for how the same schema works on the `reflect` endpoint. The `structured_output` value appears on the model's `reflect_response` (see [Response Fields](#response-fields)).
@@ -290,7 +294,7 @@ Both automatic triggers run the same check before spending an LLM call: **is the
 
 **Untagged writes never make a tagged model stale.** Under `tags_match: "any"` or `"all"` a refresh also *reads* untagged memories, but staleness only counts writes that carry the model's tags. Otherwise, on a bank that mixes tagged and untagged writes, every such model would read stale after nearly every write (#4857). The same goes for `tag_groups` leaves using those modes; a group that selects untagged memories explicitly (an `exact` leaf with no tags, or a `not`) still counts them. A model with no tags has the whole bank as its scope, so any write marks it stale.
 
-Every `is_stale` you can read is computed by that same rule: the flag on a single mental-model read, the one on the list, the one surfaced to the reflect agent, and the per-page flag on the [knowledge-base tree](./knowledge-pages.md). A model flagged stale is one a refresh would actually rewrite.
+Every `is_stale` you can read is computed by that same rule: the flag on a single mental-model read, the one on the list, the one surfaced to the reflect agent, and the per-page flag on the [page tree](./pages.md). A model flagged stale is one a refresh would actually rewrite.
 
 Listing does not cost one query per model — the whole page is answered together — so you do not have to approximate. If you are already holding `last_memory_write_at` from the bank stats endpoint, a model whose `last_memory_seen_at` is at or after it is provably up to date without asking at all: nothing in the bank changed, so nothing in that model's scope did.
 
@@ -304,7 +308,7 @@ Listing does not cost one query per model — the whole page is answered togethe
 - **Only what's new, in `delta` mode.** A delta refresh scopes its retrieval to memories created since the last refresh, so the LLM reads genuinely new information rather than re-reading the whole bank.
 - **Cumulative grounding.** Even in delta mode, `reflect_response.based_on` accumulates: the facts from this refresh are merged with everything previous refreshes relied on, deduplicated by id. The document rests on all of them, not just the latest slice.
 - **Nothing, if nothing is relevant.** A refresh that finds no topic-relevant memories leaves the content alone and only advances the watermark, so the same empty window stops re-triggering.
-- **No LLM call at all, if there is nothing to read.** Before the agentic loop starts, a refresh checks whether anything is in reach under this model's own settings: an in-scope memory (`tags`/`tags_match`, `tag_groups` and `fact_types` all narrow it) inside the window it would read — the whole bank in `full` mode, everything since `last_memory_seen_at` in `delta` mode — or a sibling mental model, unless `exclude_mental_models` closed that door. When there is nothing, the refresh completes immediately, leaves the document untouched, and spends nothing. This is the common case on a bank that was just created: its pages are refreshed the moment they exist, before anything has been retained.
+- **No LLM call at all, if there is nothing to read.** Before the agentic loop starts, a refresh checks whether anything is in reach under this model's own settings: an in-scope memory (`tags`/`tags_match`, `tag_groups` and `fact_types` all narrow it) inside the window it would read — the whole bank in `full` mode, everything since `last_memory_seen_at` in `delta` mode — or a sibling mental model this refresh could read (same tags, not in `exclude_mental_model_ids`), unless `exclude_mental_models` closed that door. Sibling models alone only count for a document that has nothing to lose — an empty one, or one no refresh has ever written with memories in scope: a document built from memories is never rewritten from sibling models once its own memory scope comes up empty. When there is nothing, the refresh completes immediately, leaves the document untouched, and spends nothing. This is the common case on a bank that was just created: its pages are refreshed the moment they exist, before anything has been retained.
 - **A failed retrieval is not an empty one.** If a retrieval step raises — the database, the embedder or the reranker is unavailable — the refresh **fails** instead of writing what the model came up with without it. Content, `structured_output` and the watermark are all left untouched, so the retry reads the same window again. This is the distinction that matters: "we looked and there is nothing on this topic" is an answer and gets written; "we could not look" is a failure and gets preserved. Without it, a broken retriever silently replaced a document built over months with a generic "I don't have information about that".
 
 ### Refresh Mode
@@ -353,6 +357,8 @@ Delta mode falls back to a full regeneration automatically in two cases:
 2. The `source_query` has changed since the last refresh (the topic has shifted; the existing structure may no longer apply).
 
 **A delta refresh never replaces the document with a partial one.** Because delta retrieval only reads memories newer than the last refresh, an answer written from that window covers just the recent slice of the topic — it is material for editing the document, not a replacement for it. So when the edits can't be made at all — the provider call fails, the response can't be read, or every single operation is rejected — the existing content stays exactly as it is and the refresh **fails** instead of completing. Nothing is lost, the refresh's time window is not advanced, and a retry sees the same memories again. The same holds for an empty answer: a populated document is never overwritten with an empty one. A delta refresh is never turned into a full rewrite behind your back: if a model's delta refreshes keep failing, switch its `mode` to `full`.
+
+**With a decision model, a delta refresh can skip reflect.** When a [decision model](../decision-models.md) is set up for reflect, a delta refresh asks it which memories added since the last refresh could change the document, and sends only those to the LLM that writes the operations — none of them means no LLM call. See [Pages](../pages.md#decision-model-refresh) for limits and fallbacks.
 
 | Use Case | Recommended Mode | Why |
 |----------|-----------------|-----|
@@ -418,6 +424,41 @@ result2, _, _ := client.MentalModelsAPI.CreateMentalModel(ctx, mmBankID).
 fmt.Printf("Operation ID: %s\n", result2.GetOperationId())
 ```
 
+### Scheduled Full Refresh
+
+A `delta` model keeps unchanged sections byte-for-byte, which is the point — but over months
+of small edits a document can drift from what a fresh write would say: wording shaped by
+increments, sections that are hard to retire. `full_refresh_cron` adds a second, independent
+schedule on which the model is refreshed in **full** mode, while every other refresh stays
+`delta`:
+
+```json
+{
+  "trigger": {
+    "mode": "delta",
+    "refresh_after_consolidation": true,
+    "min_refresh_interval_seconds": 21600,
+    "full_refresh_cron": "0 3 * * 0"
+  }
+}
+```
+
+This model is edited in place after each consolidation (at most every 6 hours), and rewritten
+from scratch every Sunday at 03:00 UTC. Afterwards it carries on in `delta` mode — the
+schedule never changes `mode`.
+
+- **Independent of the other triggers.** It combines with `refresh_after_consolidation` or
+  with `refresh_cron`. If both crons are due on the same check, one refresh runs, in full mode.
+- **Its own clock.** It comes due against `last_full_refreshed_at`, not `last_refreshed_at`,
+  so frequent delta refreshes never push it back.
+- **Skipped when there is nothing to fix.** If no refresh ran since the last full one, the
+  tick is skipped. Unlike `refresh_cron` it is not gated on new memories: drift left by past
+  edits is still there on a quiet bank.
+- **Same safety as any automatic refresh.** It honours `min_refresh_interval_seconds`, pauses
+  while the last refresh failed, and a full refresh that fails keeps the current content.
+
+To run one full refresh now, send `{"mode": "full"}` to the [refresh endpoint](#refresh-a-mental-model).
+
 ### When to Use Automatic Refresh
 
 | Use Case | Automatic Refresh | Why |
@@ -475,6 +516,64 @@ for _, mm := range mentalModels.GetItems() {
 	fmt.Printf("- %s: %s\n", mm.GetName(), mm.GetSourceQuery())
 }
 ```
+
+A [page](./pages.md) keeps its content in a mental model, so the list includes the models behind pages too. Each item carries `is_page` to tell them apart, and `exclude_pages=true` lists standalone mental models only (both the items and `total`).
+
+---
+
+## Search Mental Models
+
+The same hybrid search as [page search](./pages.md#search-pages), over every mental model in the bank: a full-text (BM25) match and a vector-similarity match, fused with Reciprocal Rank Fusion, with no reranking step. It covers standalone mental models and the ones behind pages, and each hit is keyed by the mental model's id.
+
+### Python
+
+```python
+# Hybrid search (full-text + vector) over every mental model, the ones behind pages included
+results = client.search_mental_models(BANK_ID, q="team communication", limit=5)
+
+for hit in results.results:
+    print(f"{hit.score:.3f}  {hit.name}: {hit.snippet}")
+```
+
+### Node.js
+
+```javascript
+// Hybrid search (full-text + vector) over every mental model, the ones behind pages included
+const results = await client.searchMentalModels(BANK_ID, 'team communication', { limit: 5 });
+
+for (const hit of results.results) {
+    console.log(`${hit.score.toFixed(3)}  ${hit.name}: ${hit.snippet}`);
+}
+```
+
+### CLI
+
+```bash
+# Hybrid search (full-text + vector) over every mental model, the ones behind pages included
+hindsight mental-model search "$BANK_ID" "team communication" --limit 5
+```
+
+### Go
+
+```go
+// Hybrid search (full-text + vector) over every mental model, the ones behind pages included
+results, _, _ := client.MentalModelsAPI.SearchMentalModels(ctx, mmBankID).
+	Q("team communication").Limit(5).Execute()
+
+for _, hit := range results.Results {
+	fmt.Printf("%.3f  %s: %s\n", hit.Score, hit.Name, hit.Snippet)
+}
+```
+
+| Parameter | Type | Default | Description |
+|---|---|---|---|
+| `q` | string | — | Required. Search query (min length 1). |
+| `limit` | int | `10` | Maximum results, 1–50. |
+| `tags` | string[] | — | Only mental models carrying these tags, matched per `tags_match`. |
+| `tags_match` | string | `any` | `any`, `all`, `any_strict`, `all_strict`, or `exact`. |
+| `tag_groups` | string | — | JSON-encoded compound filter, same shape as recall's `tag_groups`. |
+
+Each result has `id`, `name`, `source_query`, `snippet`, `score` (0..1, a rank score comparable only within one result set) and `updated_at`.
 
 ---
 
@@ -612,6 +711,7 @@ The List endpoint previously defaulted to `full`. A caller that omits `detail` a
 | `tags` | list | metadata | Tags for filtering |
 | `last_refreshed_at` | string | metadata | When a refresh last finished — wall-clock. Advances on every completed refresh, including one that found nothing new. Answers "have I already refreshed this?" |
 | `last_memory_seen_at` | string | metadata | The newest in-scope memory the last refresh saw. Answers "is this behind the data?" — compare against `last_memory_write_at` from the stats endpoint |
+| `last_full_refreshed_at` | string \| null | metadata | When a refresh last ran in full mode — asked for, scheduled, or a delta that fell back to full. `full_refresh_cron` comes due against this |
 | `created_at` | string | metadata | When the mental model was created |
 | `source_query` | string | content | The query used to generate content |
 | `content` | string | content | The generated mental model text |
@@ -667,12 +767,60 @@ Refreshing is useful when:
 - Observations have been updated
 - You want to ensure the mental model reflects current knowledge
 
+**Full refresh on demand.** Send `{"mode": "full"}` as the body to rewrite the content from
+scratch this once, whatever the model's `mode`. The model keeps its mode — a `delta` model
+goes back to editing in place on its next refresh. Use it to clear the drift a `delta` model
+builds up over many edits; to do it on a schedule, set
+[`full_refresh_cron`](#scheduled-full-refresh).
+
+### Python
+
+```python
+# Rewrite the content from scratch this once; the model keeps its mode
+result = client.refresh_mental_model(
+    bank_id=BANK_ID,
+    mental_model_id=mental_model_id,
+    mode="full",
+)
+
+print(f"Full refresh operation ID: {result.operation_id}")
+```
+
+### Node.js
+
+```javascript
+// Rewrite the content from scratch this once; the model keeps its mode
+const fullResult = await client.refreshMentalModel(BANK_ID, mentalModelId, { mode: "full" });
+
+console.log(`Full refresh operation ID: ${fullResult.operation_id}`);
+```
+
+### CLI
+
+```bash
+# Rewrite the content from scratch this once; the model keeps its mode
+hindsight mental-model refresh "$BANK_ID" "$MENTAL_MODEL_ID" --full
+```
+
+### Go
+
+```go
+// Rewrite the content from scratch this once; the model keeps its mode
+fullReq := hindsight.NewRefreshMentalModelRequest()
+fullReq.SetMode("full")
+fullResult, _, _ := client.MentalModelsAPI.RefreshMentalModel(ctx, mmBankID, mentalModelID).
+	RefreshMentalModelRequest(*fullReq).Execute()
+
+fmt.Printf("Full refresh operation ID: %s\n", fullResult.GetOperationId())
+```
+
 **Refreshes coalesce.** A model has at most one refresh waiting at a time: if one is
 already queued and has not started yet, this call returns *that* operation instead of
 queueing an identical second one — the queued refresh reads the model as it stands when
 it runs, so it already covers what you just asked for. Poll the returned `operation_id`
 as usual. A refresh that is already *running* is not reused: it may have read the model
-before your latest change, so a new operation is queued behind it.
+before your latest change, so a new operation is queued behind it. A full refresh that joins
+a queued plain one turns that one into a full refresh.
 
 **And they run one at a time.** A model's refreshes never overlap: the operation queued
 behind a running one starts when that one finishes, so the model is written by one refresh
@@ -743,7 +891,7 @@ The response answers the questions the stored document can't:
 | Field | What it tells you |
 |-------|-------------------|
 | `requested_mode` / `effective_mode` | Whether the refresh ran in the mode you configured |
-| `mode_fallback_reason` | Why the delta edits weren't applied: `no_baseline_content`, `source_query_changed`, `structured_doc_unreadable`, `delta_ops_failed`, or `delta_ops_all_skipped` (every operation was rejected) |
+| `mode_fallback_reason` | Why the delta edits weren't applied: `no_baseline_content`, `source_query_changed`, `structured_doc_unreadable`, `delta_ops_failed`, `delta_ops_all_skipped` (every operation was rejected), or `grounding_gone` (every fact the page cited is gone, so it was rebuilt from scratch) |
 | `scope` | The tags, match mode, and fact types that actually filtered memories — not the ones stored on the model |
 | `window` | The `created_after`/`created_before` bounds read, and the watermark that would be persisted |
 | `facts.retrieved` vs `facts.used` | How much retrieval returned versus how much the reflect agent judged relevant |
@@ -766,7 +914,7 @@ and takes the same time. It is validated and billed like a refresh.
 ### Keep traces: record every refresh as it happens
 
 A dry run only explains a refresh you run yourself. Refreshes driven by
-`refresh_after_consolidation` or `refresh_cron` happen with nobody watching, and by
+`refresh_after_consolidation`, `refresh_cron` or `full_refresh_cron` happen with nobody watching, and by
 the time you notice a bad document, the run that produced it is gone.
 
 Setting `trigger.keep_trace` records the same reasoning on every refresh of that
@@ -833,8 +981,8 @@ somewhere else.
 | Field | Contents |
 |-------|----------|
 | `effective_mode` | Whether the run ended up `full` or `delta` |
-| `mode_fallback_reason` | Why delta was requested but not applied — `no_baseline_content`, `source_query_changed`, `structured_doc_unreadable`, `delta_ops_failed`, `delta_ops_all_skipped` |
-| `outcome` | `content_written`, `content_preserved_no_new_facts`, `refresh_failed_empty_candidate`, or `refresh_failed_delta_not_applied` (the edits didn't apply, so the document was kept and the refresh failed). The operation record adds two the executor cannot produce, because they happen outside a run: `refresh_failed_structured_output` and `refresh_failed_error` (a retrieval tool raised, the agent produced no answer, or something unforeseen escaped the refresh) |
+| `mode_fallback_reason` | Why delta was requested but not applied — `no_baseline_content`, `source_query_changed`, `structured_doc_unreadable`, `delta_ops_failed`, `delta_ops_all_skipped`, `grounding_gone` |
+| `outcome` | `content_written`, `content_preserved_no_new_facts`, `refresh_failed_empty_candidate`, or `refresh_failed_delta_not_applied` (the edits didn't apply, so the document was kept and the refresh failed). The operation record adds three the executor cannot produce, because they happen outside a run: `refresh_failed_structured_output`, `refresh_failed_candidate_rejected` (an [operation validator](../extensions.md) rejected the new document) and `refresh_failed_error` (a retrieval tool raised, the agent produced no answer, or something unforeseen escaped the refresh) |
 | `tool_calls[]` | Per call: `tool`, the agent's `reason`, the full `input`, `result_count`, `duration_ms`, and the `iteration` it belongs to |
 | `llm_calls[]` | Per call: `scope` (`agent_1`, `agent_2`, …, `final`) and `duration_ms` |
 | `delta_operations` | The operations emitted in delta mode, `applied` and `skipped` |
@@ -922,7 +1070,9 @@ The clear operation is synchronous and resets the content to an empty string. Th
 
 > **💡 Tip**
 >
-For long-lived delta-mode mental models, consider scheduling a periodic clear + refresh (e.g. every 48 hours) to keep the content accurate while still benefiting from incremental delta updates in between.
+To clear a delta model's drift, prefer a [full refresh](#refresh-a-mental-model) (`{"mode": "full"}`), or set
+[`full_refresh_cron`](#scheduled-full-refresh) to do it on a schedule. Unlike clearing first,
+a full refresh that fails leaves the current content in place.
 ---
 
 ## Update a Mental Model
@@ -1200,7 +1350,7 @@ The endpoint returns a list of history entries, most recent first:
 | `changed_at` | string | ISO 8601 timestamp of when the change occurred |
 | `kind` | `"refresh_failed"` \| absent | Present only on a **failure record** — a refresh that refused to write. Absent on version snapshots |
 | `outcome` | string \| absent | On a failure record: the operation outcome, e.g. `refresh_failed_error` |
-| `failure_reason` | string \| absent | On a failure record: why it refused — `retrieval_failed`, `no_answer`, `unexpected_error`, `empty_candidate`, `structured_doc_unreadable`, `delta_ops_failed`, `delta_ops_all_skipped`, `delta_not_applied`, `structured_output_failed` |
+| `failure_reason` | string \| absent | On a failure record: why it refused — `retrieval_failed`, `no_answer`, `unexpected_error`, `empty_candidate`, `structured_doc_unreadable`, `delta_ops_failed`, `delta_ops_all_skipped`, `delta_not_applied`, `structured_output_failed`, `candidate_rejected` |
 | `error_message` | string \| absent | On a failure record: the exception, as the operation reports it |
 
 Each version entry captures the **content before the change** and when it happened. The current content is returned by the standard [Get a Mental Model](#get-a-mental-model) endpoint.

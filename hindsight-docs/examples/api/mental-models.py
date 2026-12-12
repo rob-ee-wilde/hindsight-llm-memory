@@ -98,6 +98,14 @@ for mental_model in mental_models.items:
     print(f"- {mental_model.name}: {mental_model.source_query}")
 # [/docs:list-mental-models]
 
+# [docs:search-mental-models]
+# Hybrid search (full-text + vector) over every mental model, the ones behind pages included
+results = client.search_mental_models(BANK_ID, q="team communication", limit=5)
+
+for hit in results.results:
+    print(f"{hit.score:.3f}  {hit.name}: {hit.snippet}")
+# [/docs:search-mental-models]
+
 # Get the mental model ID for subsequent examples
 mental_model_id = mental_models.items[0].id if mental_models.items else None
 
@@ -124,6 +132,17 @@ if mental_model_id:
 
     print(f"Refresh operation ID: {result.operation_id}")
     # [/docs:refresh-mental-model]
+
+    # [docs:full-refresh-mental-model]
+    # Rewrite the content from scratch this once; the model keeps its mode
+    result = client.refresh_mental_model(
+        bank_id=BANK_ID,
+        mental_model_id=mental_model_id,
+        mode="full",
+    )
+
+    print(f"Full refresh operation ID: {result.operation_id}")
+    # [/docs:full-refresh-mental-model]
 
 
     # [docs:clear-mental-model]

@@ -313,7 +313,7 @@ def test_reflect_agent_loop_directive_replaces_source_language_rule():
 
     assert _TOOLS_LANGUAGE_RULE not in system_prompt
     assert output_language_directive("Korean") not in system_prompt, "the directive belongs on the user message"
-    assert user_prompt == "질문" + output_language_directive("Korean")
+    assert user_prompt.endswith("\n\n질문" + output_language_directive("Korean"))
 
 
 def test_reflect_agent_loop_unset_requires_source_language():
@@ -327,7 +327,7 @@ def test_reflect_agent_loop_unset_requires_source_language():
 
     assert _TOOLS_LANGUAGE_RULE in system_prompt
     assert "Respond exclusively in" not in system_prompt
-    assert build_agent_user_prompt("question", llm_output_language=None) == "question"
+    assert build_agent_user_prompt("question", llm_output_language=None).endswith("\n\nquestion")
 
 
 # ---------------------------------------------------------------------------
@@ -408,6 +408,9 @@ async def test_combined_retrieval_rejects_config_missing_bm25_cap(monkeypatch):
     class FakeDialect:
         max_query_terms: int | None = None
 
+        def build_semantic_arms(self, *, fact_types, **kwargs):
+            return [self.build_semantic_arm(fact_type=ft, **kwargs) for ft in fact_types]
+
         def build_semantic_arm(self, **kwargs):
             return "SELECT 'semantic' AS source"
 
@@ -457,6 +460,9 @@ async def test_selective_terms_flag_gates_the_pg_stats_lookup(monkeypatch, selec
     class FakeDialect:
         received_tokens: list[str] | None = None
 
+        def build_semantic_arms(self, *, fact_types, **kwargs):
+            return [self.build_semantic_arm(fact_type=ft, **kwargs) for ft in fact_types]
+
         def build_semantic_arm(self, **kwargs):
             return "SELECT 'semantic' AS source"
 
@@ -489,6 +495,7 @@ async def test_selective_terms_flag_gates_the_pg_stats_lookup(monkeypatch, selec
         text_search_extension_pg_search_tokenizer="",
         bm25_max_query_terms=16,
         bm25_selective_terms=selective,
+        text_search_extension_native_max_term_doc_freq=1.0,
     )
     monkeypatch.setattr(recall_mod, "get_config", lambda: config)
     monkeypatch.setattr(recall_mod, "create_sql_dialect", lambda backend: fake_dialect)
@@ -509,6 +516,9 @@ async def test_selective_terms_flag_gates_the_pg_stats_lookup(monkeypatch, selec
 @pytest.mark.asyncio
 async def test_combined_retrieval_reuses_raw_semantic_pool_for_graph_seeds(monkeypatch):
     class FakeDialect:
+        def build_semantic_arms(self, *, fact_types, **kwargs):
+            return [self.build_semantic_arm(fact_type=ft, **kwargs) for ft in fact_types]
+
         def build_semantic_arm(self, **kwargs):
             return "SELECT 'semantic' AS source"
 
@@ -543,6 +553,9 @@ async def test_combined_retrieval_reuses_raw_semantic_pool_for_graph_seeds(monke
 @pytest.mark.asyncio
 async def test_combined_retrieval_keeps_graph_query_when_semantic_threshold_is_stricter(monkeypatch):
     class FakeDialect:
+        def build_semantic_arms(self, *, fact_types, **kwargs):
+            return [self.build_semantic_arm(fact_type=ft, **kwargs) for ft in fact_types]
+
         def build_semantic_arm(self, **kwargs):
             return "SELECT 'semantic' AS source"
 

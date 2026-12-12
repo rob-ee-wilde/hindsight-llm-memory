@@ -9,14 +9,10 @@
 import { isAbsolute } from "node:path";
 import { describe, expect, it, vi } from "vitest";
 import type { RuntimeCore } from "../core/runtime";
-import type { ToolSpec } from "../core/knowledge-tools";
+import type { ToolSpec } from "../core/page-tools";
 import { wireOpencode2Runtime } from "./opencode2";
 
 type PromptHook = (input: { sessionID: string; prompt?: { text?: string } }) => Promise<void>;
-type ContextHook = (input: {
-  sessionID: string;
-  system: { type: string; text: string }[];
-}) => Promise<void>;
 type ToolDraft = { add(tool: Record<string, unknown>): void };
 
 /**
@@ -32,14 +28,16 @@ function fakeContext() {
   const skills: Record<string, any>[] = [];
   let subscribeSignal: AbortSignal | undefined;
   const contextCalls: string[] = [];
+  const synthetics: Record<string, unknown>[] = [];
   const pending: unknown[] = [];
   let waiting: (() => void) | undefined;
   return {
     tools,
     skills,
     contextCalls,
+    synthetics,
+    hooks,
     prompt: () => hooks.prompt as PromptHook,
-    context: () => hooks.context as ContextHook,
     /** Deliver events to the adapter's subscription, then let its loop drain. */
     async emit(...events: unknown[]) {
       for (const e of events) {
@@ -62,6 +60,10 @@ function fakeContext() {
         context: async ({ sessionID }: { sessionID: string }) => {
           contextCalls.push(sessionID);
           return [{ type: "user", text: "hi" }];
+        },
+        synthetic: async (input: Record<string, unknown>) => {
+          synthetics.push(input);
+          return { id: "msg_synthetic", type: "synthetic" };
         },
       },
       tool: {
@@ -111,6 +113,7 @@ function fakeCore(overrides: Partial<Record<string, unknown>> = {}) {
     onPrompt: vi.fn(async () => {}),
     getInjection: vi.fn(() => "<hindsight_memories>remember</hindsight_memories>"),
     onSessionIdle: vi.fn(async () => {}),
+    onCompacted: vi.fn(),
     ...overrides,
   };
   return core as unknown as RuntimeCore & typeof core;
@@ -130,21 +133,25 @@ describe("opencode2 adapter", () => {
     expect(typeof fake.tools[0].input?.parse).toBe("function");
   });
 
-  it("registers the packaged companion skill in the host's registry", async () => {
+  it("registers both packaged companion skills in the host's registry", async () => {
     // opencode2 owns no skills DIRECTORY (core/skill-dirs.ts), so the installer has nowhere to drop
     // a copy: without this registration an opencode2-only user gets the tools and no skill (#4352).
     const fake = fakeContext();
     await wireOpencode2Runtime(fakeCore(), fake.ctx);
-    expect(fake.skills).toHaveLength(1);
-    expect(fake.skills[0].id).toBe("hindsight-coding-agent");
-    expect(fake.skills[0].name).toBe("hindsight-coding-agent");
-    expect(fake.skills[0].path).toMatch(/skill[\\/]SKILL\.md$/);
-    // opencode v2 requires an absolute `path`; a draft without one disables the plugin (#4732).
-    expect(isAbsolute(fake.skills[0].path)).toBe(true);
-    expect(fake.skills[0].description).toContain("Hindsight");
-    expect(fake.skills[0].content).toContain("Hindsight Coding-Agent Memory");
-    // Frontmatter is split out, not handed to the host as part of the body.
-    expect(fake.skills[0].content.startsWith("---")).toBe(false);
+    expect(fake.skills.map((s) => s.id)).toEqual([
+      "hindsight-coding-agent",
+      "hindsight-coding-agent-setup",
+    ]);
+    for (const skill of fake.skills) {
+      expect(skill.name).toBe(skill.id);
+      expect(skill.path).toMatch(new RegExp(`skill[\\\\/]${skill.id}[\\\\/]SKILL\\.md$`));
+      // opencode v2 requires an absolute `path`; a draft without one disables the plugin (#4732).
+      expect(isAbsolute(skill.path)).toBe(true);
+      expect(skill.description).toContain("Hindsight");
+      expect(skill.content).toContain("Hindsight Coding-Agent Memory");
+      // Frontmatter is split out, not handed to the host as part of the body.
+      expect(skill.content.startsWith("---")).toBe(false);
+    }
   });
 
   it("keeps the session wired when the host rejects the skill", async () => {
@@ -175,25 +182,41 @@ describe("opencode2 adapter", () => {
     expect(core.onPrompt).toHaveBeenCalledWith("ses_1", "why do we retry?");
   });
 
-  it("pushes this turn's injection into the system prompt, keyed by session", async () => {
+  it("adds this turn's injection as a synthetic message, never to the system prompt", async () => {
+    // The block changes between turns, so a system prompt carrying it broke the provider's prefix
+    // cache (#5914). No `context` hook means nothing of ours can reach the system prompt.
     const fake = fakeContext();
     const core = fakeCore();
     await wireOpencode2Runtime(core, fake.ctx);
-    const system = [{ type: "text", text: "you are opencode" }];
-    await fake.context()({ sessionID: "ses_1", system });
+    await fake.prompt()({ sessionID: "ses_1", prompt: { text: "why do we retry?" } });
     expect(core.getInjection).toHaveBeenCalledWith("ses_1");
-    expect(system).toEqual([
-      { type: "text", text: "you are opencode" },
-      { type: "text", text: "<hindsight_memories>remember</hindsight_memories>" },
+    expect(fake.synthetics).toEqual([
+      {
+        sessionID: "ses_1",
+        text: "<hindsight_memories>remember</hindsight_memories>",
+        description: "Hindsight memory",
+        resume: false,
+      },
     ]);
+    expect(fake.hooks.context).toBeUndefined();
   });
 
-  it("leaves the system prompt untouched when there is nothing to inject", async () => {
+  it("adds no message when there is nothing to inject", async () => {
     const fake = fakeContext();
     await wireOpencode2Runtime(fakeCore({ getInjection: () => undefined }), fake.ctx);
-    const system: { type: string; text: string }[] = [];
-    await fake.context()({ sessionID: "ses_1", system });
-    expect(system).toEqual([]);
+    await fake.prompt()({ sessionID: "ses_1", prompt: { text: "hi" } });
+    expect(fake.synthetics).toEqual([]);
+  });
+
+  it("keeps the prompt going when the host rejects the synthetic message", async () => {
+    const fake = fakeContext();
+    (fake.ctx as unknown as { session: { synthetic: unknown } }).session.synthetic = async () => {
+      throw new Error("no synthetic");
+    };
+    await wireOpencode2Runtime(fakeCore(), fake.ctx);
+    await expect(
+      fake.prompt()({ sessionID: "ses_1", prompt: { text: "hi" } })
+    ).resolves.toBeUndefined();
   });
 
   it("writes back on BOTH idle signals and ignores everything else", async () => {
@@ -213,6 +236,20 @@ describe("opencode2 adapter", () => {
       { type: "session.idle", data: {} } // no session id: skipped, must not throw
     );
     expect(core.onSessionIdle.mock.calls).toEqual([["ses_run"], ["ses_tui"]]);
+  });
+
+  it("resets its own sessions when a compaction ends, and no one else's (#6527)", async () => {
+    const fake = fakeContext();
+    const core = fakeCore();
+    await wireOpencode2Runtime(core, fake.ctx);
+    await fake.prompt()({ sessionID: "ses_mine", prompt: { text: "a" } });
+    await fake.emit(
+      { type: "session.compaction.started", data: { sessionID: "ses_mine" } },
+      { type: "session.compaction.ended", data: { sessionID: "ses_mine" } },
+      { type: "session.compaction.ended", data: { sessionID: "ses_other_project" } }
+    );
+    expect(core.onCompacted.mock.calls).toEqual([["ses_mine"]]);
+    expect(core.onSessionIdle).not.toHaveBeenCalled();
   });
 
   it("never writes back a session another project's plugin instance owns", async () => {
@@ -248,5 +285,64 @@ describe("opencode2 adapter", () => {
     expect(fake.subscribeSignal?.aborted).toBe(false);
     cleanup();
     expect(fake.subscribeSignal?.aborted).toBe(true);
+  });
+});
+
+/**
+ * #6314 end to end: the real RuntimeCore behind the adapter, fed the transcript shape opencode2's
+ * `session.context` returns. After a compaction that route starts at the `compaction` record, so the
+ * session's transcript comes back far shorter than what was already written. Write-back used to stop
+ * there for the life of the plugin, silently, while recall kept working.
+ */
+describe("opencode2 write-back across a compaction (#6314)", () => {
+  it("keeps writing back every turn after the transcript shrinks", async () => {
+    const { RuntimeCore } = await import("../core/runtime");
+    const { resolveConfig } = await import("../core/config");
+    const sent: { mode: string; content: string }[] = [];
+    const client = {
+      bank: "bank-1",
+      supportsAppendRetain: async () => true,
+      listDocumentIds: async () => new Set(["git:seeded"]),
+      listPages: async () => ({ items: [] }),
+      reflect: async () => "",
+      retain: vi.fn(async (content: string, ...rest: unknown[]) => {
+        sent.push({ mode: (rest[4] as { updateMode?: string }).updateMode ?? "replace", content });
+      }),
+    };
+    const core = new RuntimeCore(client as never, "bank-1", resolveConfig({}), "opencode2");
+
+    const user = (text: string) => ({ type: "user", text });
+    const assistant = (text: string) => ({ type: "assistant", content: [{ type: "text", text }] });
+    const long = Array.from({ length: 12 }, (_, i) => (i % 2 ? assistant : user)(`old ${i}`));
+    let messages: unknown[] = long;
+
+    const fake = fakeContext();
+    (fake.ctx as unknown as { session: { context: unknown } }).session.context = async () =>
+      messages;
+    await wireOpencode2Runtime(core, fake.ctx);
+    await fake.prompt()({ sessionID: "ses_long", prompt: { text: "old 0" } });
+    const idle = async () => {
+      await fake.emit({ type: "session.idle", data: { sessionID: "ses_long" } });
+      await core.flush();
+    };
+
+    await idle();
+    expect(sent.map((s) => s.mode)).toEqual(["replace"]);
+
+    // The compaction: the summary record (which the reader drops) and a short tail.
+    messages = [
+      { type: "compaction", summary: "what happened before" },
+      user("old 10"),
+      assistant("old 11"),
+    ];
+    await idle();
+    await idle(); // a repeat idle on the same compacted transcript writes nothing
+    expect(sent.map((s) => s.mode)).toEqual(["replace", "replace"]);
+
+    messages = [...messages, user("after compaction"), assistant("still remembered")];
+    await idle();
+    expect(sent.map((s) => s.mode)).toEqual(["replace", "replace", "append"]);
+    expect(sent[2].content).toContain("after compaction");
+    expect(sent[2].content).toContain("still remembered");
   });
 });

@@ -10,6 +10,7 @@ this behaves like every other extension point. Unset (the normal case) means
 from __future__ import annotations
 
 import logging
+from collections.abc import Awaitable, Callable
 from typing import TYPE_CHECKING
 
 from .base import (
@@ -20,15 +21,20 @@ from .base import (
     DeletePredicate,
     FactRecord,
     FullRecallRequest,
-    KnowledgePageEntry,
-    KnowledgePageMatch,
-    KnowledgePageRef,
+    KnowledgePageEntry,  # deprecated alias, remove in 2.x
+    KnowledgePageMatch,  # deprecated alias, remove in 2.x
+    KnowledgePageRef,  # deprecated alias, remove in 2.x
     MemoriesExtension,
     MemoryPatch,
     MemoryScopeWatermark,
+    PageEntry,
+    PageMatch,
+    PageRef,
     RecallArms,
+    ReflectFreshness,
     ScanPage,
     StoredMemory,
+    WriteBatch,
     build_fact_records,
     build_text_signals,
     document_attachment_filenames,
@@ -47,15 +53,18 @@ _memories: MemoriesExtension | None = None
 def create_memories(context=None) -> MemoriesExtension:
     """Build the configured memories store, or the Postgres default."""
     from ...extensions.loader import load_extension
+    from ...operation_runs import time_store_calls
 
+    # Every call into the store is timed against the operation run in progress (see
+    # operation_runs): that is how a run reports its time in the store, whichever store it is.
     loaded = load_extension("MEMORIES", MemoriesExtension, context=context)
     if loaded is not None:
         logger.info("[memories] store=%s (memory rows do not go to postgres)", loaded.name)
-        return loaded
+        return time_store_calls(loaded)
 
     from .postgres import PostgresMemories
 
-    return PostgresMemories({})
+    return time_store_calls(PostgresMemories({}))
 
 
 def get_memories() -> MemoriesExtension:
@@ -69,6 +78,33 @@ def get_memories() -> MemoriesExtension:
     if _memories is None:
         _memories = create_memories()
     return _memories
+
+
+_bank_gone_check: Callable[[str], Awaitable[None]] | None = None
+
+
+def set_bank_gone_check(check: Callable[[str], Awaitable[None]] | None) -> None:
+    """Install the engine's uncached "is this bank gone?" check. Set by the engine at startup."""
+    global _bank_gone_check
+    _bank_gone_check = check
+
+
+async def raise_if_bank_gone(bank_id: str) -> None:
+    """For a store that owns its storage: call this after a call found no storage for `bank_id`.
+
+    Raises the 404 the engine's existence guard gives when the bank no longer exists, and returns
+    when it does -- the store then re-raises its own error, because a live bank with no storage is
+    a real fault, not a missing bank.
+
+    The guard reads a per-process cache, and a delete invalidates only the process that served it,
+    so another process lets a request for a deleted bank through to the store until its entry
+    expires. A store whose storage the delete already dropped then fails, on whichever call the
+    request makes first. Asking HERE, from the one place that sees every such failure, is what
+    covers every caller at once -- routes, tools and background work alike -- and costs nothing on
+    a call that succeeds. With no engine installed (a bare store in a test) this is a no-op.
+    """
+    if _bank_gone_check is not None:
+        await _bank_gone_check(bank_id)
 
 
 _sql_memories: PostgresMemories | None = None
@@ -119,16 +155,21 @@ __all__ = [
     "CausalEdgeRecord",
     "DeletePredicate",
     "FactRecord",
-    "KnowledgePageEntry",
-    "KnowledgePageMatch",
-    "KnowledgePageRef",
+    "KnowledgePageEntry",  # deprecated alias, remove in 2.x
+    "KnowledgePageMatch",  # deprecated alias, remove in 2.x
+    "KnowledgePageRef",  # deprecated alias, remove in 2.x
+    "PageEntry",
+    "PageMatch",
+    "PageRef",
     "MemoriesExtension",
     "MemoryPatch",
     "MemoryScopeWatermark",
+    "ReflectFreshness",
     "FullRecallRequest",
     "RecallArms",
     "ScanPage",
     "StoredMemory",
+    "WriteBatch",
     "build_fact_records",
     "build_text_signals",
     "create_memories",

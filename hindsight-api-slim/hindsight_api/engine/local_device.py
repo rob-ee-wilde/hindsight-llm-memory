@@ -64,8 +64,9 @@ silently degrading recall.
 Local CPU inference allocates large transient numpy/tensor buffers per call. The
 allocator keeps those freed pages as a high-water mark, so RSS grows monotonically
 across many calls (issue #1717). We return them to the OS after each batch —
-``malloc_trim`` on glibc/Linux, ``malloc_zone_pressure_relief`` on macOS (the
-original #1717 fix covered only Linux). When the model ran on a GPU we also empty
+``malloc_trim`` on glibc/Linux, ``malloc_zone_pressure_relief`` on macOS,
+``HeapCompact`` on Windows (the original #1717 fix covered only Linux; Windows
+was a no-op until #5478). When the model ran on a GPU we also empty
 that backend's allocator pool via ``torch.<backend>.empty_cache()``.
 """
 
@@ -73,12 +74,52 @@ from __future__ import annotations
 
 import ctypes
 import ctypes.util
-import gc
 import logging
 import os
 import sys
+import threading
 
 logger = logging.getLogger(__name__)
+
+#: Held while building and smoke-testing any local torch model. Building a
+#: transformers model flips process-global state for the whole load:
+#: ``PreTrainedModel.tie_weights`` is swapped for a no-op (huggingface/transformers
+#: PR #44940 would make that per-thread; still open as of 5.19) and torch's default
+#: dtype is changed. When the startup loads overlap in threads, a model with tied
+#: weights (Qwen3-Reranker) is left with ``lm_head.weight`` on the meta device
+#: ("Cannot copy out of meta tensor"), or the other model's smoke test mixes
+#: float/bfloat16 — about half of cold starts with two Qwen3 models (issue #4420).
+#: Downloads do not touch that state, so ``prefetch_local_model`` runs them outside.
+#: The first ``transformers`` import (``sentence_transformers`` included) and
+#: ``AutoTokenizer.from_pretrained`` run under it too: transformers' lazy namespace
+#: raises ImportError for a name another thread is still populating (issue #6069).
+LOCAL_MODEL_BUILD_LOCK = threading.Lock()
+
+# Weight formats the loaders do not read when the repo also ships safetensors (``*.bin``
+# is the legacy duplicate many repos keep). Anything skipped that a loader does need —
+# a bin-only checkpoint — is fetched by the loader itself, inside the lock: slower,
+# still correct.
+_PREFETCH_IGNORE = ["onnx/*", "openvino/*", "*.onnx", "*.bin", "*.h5", "*.msgpack", "*.ot", "*.gguf", "*.tflite"]
+
+
+def prefetch_local_model(model_name: str, cache_dir: str | None = None) -> None:
+    """Download a HuggingFace model into the cache so that only the build, not the
+    download, runs under ``LOCAL_MODEL_BUILD_LOCK``.
+
+    ``cache_dir`` must be the folder the loader reads from (``None`` is the HF hub
+    cache), or the loader downloads the model a second time.
+    """
+    if os.path.isdir(model_name):
+        return
+    # Sync on purpose: huggingface_hub has no async download, and this runs where the
+    # loader would download anyway — inside a blocking initialize() on a startup thread.
+    try:
+        from huggingface_hub import snapshot_download
+
+        snapshot_download(model_name, cache_dir=cache_dir, ignore_patterns=_PREFETCH_IGNORE)
+    except Exception as e:
+        # Offline, gated, unknown id, …: the loader raises the real error itself.
+        logger.debug("Prefetch of %s skipped: %s", model_name, e)
 
 
 #: Removed opt-in flags. Still read only to tell anyone who set them that they no
@@ -158,8 +199,14 @@ def _resolve_heap_trim():
     """Return a callable that asks the C allocator to release freed pages to the OS.
 
     glibc (Linux) exposes ``malloc_trim``; macOS exposes
-    ``malloc_zone_pressure_relief``. Resolved once at import; returns a no-op on
-    platforms where neither is available (musl, Windows).
+    ``malloc_zone_pressure_relief``; Windows exposes ``HeapCompact`` on the process
+    heap the CRT allocates from (what ``_heapmin`` does). Resolved once at import;
+    returns a no-op where none is available (musl).
+
+    Windows deliberately does not use ``EmptyWorkingSet`` /
+    ``SetProcessWorkingSetSizeEx(-1, -1)``: those page out *live* memory too (model
+    weights included), so every batch would fault them back in, and they free no
+    committed memory — the pages only move to the standby list (issue #5478).
     """
     if sys.platform == "linux":
         libc_path = ctypes.util.find_library("c")
@@ -187,6 +234,19 @@ def _resolve_heap_trim():
             return lambda: None
         # pressure_relief(zone, goal=0) reclaims as much as possible.
         return lambda: relief(default_zone(), 0)
+
+    if sys.platform == "win32":
+        try:
+            kernel32 = ctypes.WinDLL("kernel32")  # ty: ignore[unresolved-attribute]
+            compact = kernel32.HeapCompact
+            heap = kernel32.GetProcessHeap
+        except (OSError, AttributeError):
+            return lambda: None
+        heap.restype = ctypes.c_void_p
+        compact.argtypes = [ctypes.c_void_p, ctypes.c_ulong]
+        compact.restype = ctypes.c_size_t
+        # Coalesces free blocks and decommits them; live pages stay resident.
+        return lambda: compact(heap(), 0)
 
     return lambda: None
 
@@ -225,18 +285,12 @@ def release_local_inference_memory(device_type: str | None = None) -> None:
     """Release transient heap (and GPU allocator) memory after a local inference batch.
 
     Returns freed native pages to the OS, and empties the GPU allocator pool when
-    the model ran on a GPU. Python's normal reference counting already releases
-    the short-lived CPU inference buffers; a full cyclic-GC scan on every batch is
-    needlessly expensive on that hot path, so CPU callers leave cyclic GC to its
-    normal threshold-based schedule. MLX callers skip it for the same reason: MLX
-    arrays are refcounted too. Torch GPU callers retain the existing full cleanup
-    because allocator release is part of the opt-in accelerator memory policy.
+    the model ran on a GPU. It never runs a full cyclic-GC scan: reference counting
+    already frees the short-lived inference buffers on every device, and a full
+    ``gc.collect()`` holds the GIL for a scan that grows with the process heap. On
+    CUDA that serialized the local-embeddings threads and left the GPU idle while
+    one core sat pinned (issue #6636; CPU was exempted earlier in #3858).
     """
-    # "mlx" is exempt for the same reason "cpu" is: MLX arrays are refcounted C++
-    # objects behind Python wrappers, so reference counting already releases them and
-    # a process-wide cycle scan on every batch does not release anything extra.
-    if device_type not in ("cpu", "mlx"):
-        gc.collect()
     _heap_trim()
     _empty_gpu_cache(device_type)
 

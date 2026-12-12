@@ -33,6 +33,8 @@ export interface RetainOptions {
   timestamp?: string;
   context?: string;
   updateMode?: "replace" | "append";
+  /** Named retain strategy on the bank; omitted = the bank's default. */
+  strategy?: string;
 }
 
 /** A fact cited by reflect via `based_on.memories`. */
@@ -81,3 +83,10 @@ export interface ReflectOptions {
   /** Compound tag filter (mutually exclusive with `tags`). */
   tagGroups?: TagGroup[];
 }
+
+/**
+ * Which time a note's facts are dated with. `created` (default) suits journals;
+ * `updated` suits living documents, so edits aren't back-dated to creation (#5712).
+ */
+export const TIMESTAMP_SOURCES = ["created", "updated"] as const;
+export type TimestampSource = (typeof TIMESTAMP_SOURCES)[number];

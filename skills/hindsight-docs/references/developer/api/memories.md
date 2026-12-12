@@ -11,6 +11,7 @@ A **memory unit** is the atomic fact Hindsight extracts and stores. This page co
 |---|---|---|
 | `GET` | `/v1/default/banks/{bank}/memories/list` | List/filter memory units in a bank |
 | `GET` | `/v1/default/banks/{bank}/memories/{id}` | Fetch a single memory unit |
+| `POST` | `/v1/default/banks/{bank}/memories/get` | Fetch several memory units by ID |
 | `GET` | `/v1/default/banks/{bank}/memories/{id}/history` | Refresh history of a derived observation |
 | `PATCH` | `/v1/default/banks/{bank}/memories/{id}` | Curate: edit / invalidate / restore |
 | `DELETE` | `/v1/default/banks/{bank}/memories/{id}/observations` | Clear a memory's derived observations |
@@ -19,7 +20,7 @@ A **memory unit** is the atomic fact Hindsight extracts and stores. This page co
 
 List the memory units in a bank. The response includes each unit's `fact_type` (`world` | `experience` | `observation`), `state` (`valid` | `invalidated`), metadata, entities, occurred dates, and — for facts a user has edited — an `edited_at` timestamp. Invalidated rows are **included by default** so curation stays auditable; filter with `state=`.
 
-Narrow the results with query parameters: `type=` (fact type), `q=` (full-text search over text and context), `document_id=` (a single source document), and `entity_id=` (memory units linked to a given entity). The `entity_id` filter is an exact reverse lookup over stored entity links — not a text or semantic match — so you can list an entity's evidence (e.g. its observations, with `type=observation`) without scanning every memory. Because entity links exist only for live units, combining `entity_id` with `state=invalidated` returns nothing.
+Narrow the results with query parameters: `type=` (fact type), `q=` (case-insensitive substring filter over text and context — not indexed, so it scans the bank; meant for browsing and inspection, use recall for production search), `document_id=` (a single source document), and `entity_id=` (memory units linked to a given entity). The `entity_id` filter is an exact reverse lookup over stored entity links — not a text or semantic match — so you can list an entity's evidence (e.g. its observations, with `type=observation`) without scanning every memory. Because entity links exist only for live units, combining `entity_id` with `state=invalidated` returns nothing.
 
 ### Time window
 
@@ -95,19 +96,17 @@ Fetch a memory unit by ID, including its content, metadata, entities, timestamps
 
 ```python
 # Fetch a single memory unit (includes metadata, entities, dates, and state).
-memory = await client.memory.get_memory(bank_id=BANK_ID, memory_id=memory_id)
+memory = await client.aget_memory(bank_id=BANK_ID, memory_id=memory_id)
 
-print(f"Text: {memory['text']}")
-print(f"Type: {memory['type']}  Entities: {memory['entities']}")
+print(f"Text: {memory.text}")
+print(f"Type: {memory.type}  Entities: {memory.entities}  State: {memory.state}")
 ```
 
 ### Node.js
 
 ```javascript
 // Fetch a single memory unit (metadata, entities, dates, state).
-const memory = await (
-    await fetch(`${HINDSIGHT_URL}/v1/default/banks/${BANK_ID}/memories/${memoryId}`)
-).json();
+const memory = await client.getMemory(BANK_ID, memoryId);
 console.log(`Text: ${memory.text}`);
 console.log(`Type: ${memory.type}  Entities: ${memory.entities}`);
 ```
@@ -116,7 +115,7 @@ console.log(`Type: ${memory.type}  Entities: ${memory.entities}`);
 
 ```bash
 # Fetch a single memory unit (metadata, entities, dates, state)
-curl -s "$HINDSIGHT_URL/v1/default/banks/$BANK_ID/memories/$MEMORY_ID"
+hindsight memory get "$BANK_ID" "$MEMORY_ID"
 ```
 
 ### Go
@@ -125,6 +124,48 @@ curl -s "$HINDSIGHT_URL/v1/default/banks/$BANK_ID/memories/$MEMORY_ID"
 // Fetch a single memory unit (metadata, entities, dates, state).
 memory, _, _ := client.MemoryAPI.GetMemory(ctx, memBankID, memoryID).Execute()
 fmt.Printf("Memory: %v\n", memory)
+```
+
+## Fetch several memory units by ID
+
+Fetch up to 100 memory units in one request, for example the evidence a saved answer cited. `POST` a body of `{"ids": [...]}`; the response has `items`, each found unit keyed by its ID with the same fields as the single fetch, and `missing`, the IDs that do not exist in the bank or that you cannot read. A missing ID does not stop the others. A malformed ID fails the whole request with `400`, and a bank that does not exist with `404`.
+
+### Python
+
+```python
+# Fetch several memory units by ID in one request (up to 100), keyed by ID.
+# IDs that do not exist or that you cannot read come back in `missing`.
+found = await client.aget_memories(bank_id=BANK_ID, ids=[memory_id])
+for unit_id, unit in found.items.items():
+    print(f"{unit_id}: {unit.text}")
+print(f"Missing: {found.missing}")
+```
+
+### Node.js
+
+```javascript
+// Fetch several memory units by ID in one request (up to 100), keyed by ID.
+// IDs that do not exist or that you cannot read come back in `missing`.
+const found = await client.getMemories(BANK_ID, [memoryId]);
+console.log(`Found: ${Object.keys(found.items)}  Missing: ${found.missing}`);
+```
+
+### CLI
+
+```bash
+# Fetch several memory units by ID in one request (up to 100), keyed by ID;
+# IDs that do not exist or that you cannot read come back in "missing"
+hindsight memory get-many "$BANK_ID" "$MEMORY_ID" -o json
+```
+
+### Go
+
+```go
+// Fetch several memory units by ID in one request (up to 100), keyed by ID.
+// IDs that do not exist or that you cannot read come back in Missing.
+found, _, _ := client.MemoryAPI.GetMemories(ctx, memBankID).
+	GetMemoryUnitsRequest(*hindsight.NewGetMemoryUnitsRequest([]string{memoryID})).Execute()
+fmt.Printf("Found: %d  Missing: %v\n", len(found.Items), found.Missing)
 ```
 
 For a **derived observation**, the history endpoint returns how it was refreshed over time as new source facts arrived:
@@ -153,7 +194,7 @@ console.log(`Observation history entries: ${history.length}`);
 
 ```bash
 # Get the refresh history of a derived observation
-curl -s "$HINDSIGHT_URL/v1/default/banks/$BANK_ID/memories/$OBSERVATION_ID/history"
+hindsight memory history "$BANK_ID" "$OBSERVATION_ID"
 ```
 
 ### Go
@@ -186,7 +227,7 @@ Only raw **world** and **experience** facts can be curated. Observations are *de
 
 ### Edit a memory
 
-Correct what the LLM extracted. You can change the **text**, **context**, **occurred dates**, **fact type**, and **entities** — anything the extractor could have gotten wrong. Hindsight re-embeds the fact, drops the observations and links derived from the old version, and re-consolidates, so downstream knowledge reflects the correction. Edited facts are marked with an `edited_at` timestamp (surfaced as an **Edited** badge in the control plane).
+Correct what the LLM extracted. You can change the **text**, **context**, **occurred dates**, **mention time** (`mentioned_at`), **fact type**, and **entities** — anything the extractor could have gotten wrong. Hindsight re-embeds the fact, drops the observations and links derived from the old version, and re-consolidates, so downstream knowledge reflects the correction. Edited facts are marked with an `edited_at` timestamp (surfaced as an **Edited** badge in the control plane).
 
 Correcting a fact never discards the **cause-and-effect relationships** it takes part in: those come from reading the original source, so an edit (or an invalidate/restore round-trip) keeps them intact rather than dropping links nothing could rebuild.
 
@@ -237,7 +278,7 @@ client.MemoryAPI.UpdateMemory(ctx, memBankID, memoryID).
 	}).Execute()
 ```
 
-You can correct the dates, fact type, and entities the same way. For `context`, `occurred_start`, and `occurred_end`, an empty string `""` clears the field and omitting it leaves it unchanged. For `entities`, a list **replaces** the fact's entity set and `[]` detaches them all; omitting it leaves them unchanged.
+You can correct the dates, fact type, and entities the same way. For `context`, `occurred_start`, `occurred_end`, and `mentioned_at`, an empty string `""` clears the field and omitting it leaves it unchanged. For `entities`, a list **replaces** the fact's entity set and `[]` detaches them all; omitting it leaves them unchanged.
 
 ### Resolving entity names
 

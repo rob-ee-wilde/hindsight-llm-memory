@@ -8,7 +8,7 @@ import pytest
 import pytest_asyncio
 
 from hindsight_api.api import create_app
-from hindsight_api.api.http import BankTemplateManifest, validate_bank_template
+from hindsight_api.engine.bank_templates import BankTemplateManifest, validate_bank_template
 from hindsight_api.models import RequestContext
 
 
@@ -210,7 +210,7 @@ class TestImportValidation:
             json={
                 "version": "1",
                 "mental_models": [
-                    {"id": "UPPERCASE-NOT-ALLOWED", "name": "Bad", "source_query": "q"},
+                    {"id": "team/standup", "name": "Bad", "source_query": "q"},
                 ],
             },
         )
@@ -471,6 +471,47 @@ class TestImportApply:
         directive = [d for d in items if d["name"] == "Reusable Directive"][0]
         assert directive["content"] == "Updated content"
         assert directive["priority"] == 10
+
+    @pytest.mark.asyncio
+    async def test_reimporting_unchanged_manifest_skips_resources(self, api_client, bank_id):
+        """Re-applying the same manifest is a no-op: nothing is updated or refreshed (#5271)."""
+        manifest = {
+            "version": "1",
+            "mental_models": [
+                {
+                    "id": "stable-mm",
+                    "name": "Stable",
+                    "source_query": "What is stable?",
+                    "tags": ["b", "a"],
+                    "max_tokens": 1024,
+                    "trigger": {"mode": "delta", "refresh_after_consolidation": True},
+                },
+                {"id": "other-mm", "name": "Other", "source_query": "What else?"},
+            ],
+            "directives": [
+                {"name": "Stable Directive", "content": "Be precise.", "priority": 3, "tags": ["x"]},
+                {"name": "Other Directive", "content": "Be brief."},
+            ],
+        }
+        first = await api_client.post(f"/v1/default/banks/{bank_id}/import", json=manifest)
+        assert first.status_code == 200, first.text
+
+        again = await api_client.post(f"/v1/default/banks/{bank_id}/import", json=manifest)
+        assert again.status_code == 200, again.text
+        data = again.json()
+        assert data["mental_models_updated"] == []
+        assert data["directives_updated"] == []
+        assert data["operation_ids"] == []
+
+        # A changed resource is still updated, and only that one.
+        manifest["mental_models"][1]["source_query"] = "What changed?"
+        manifest["directives"][1]["is_active"] = False
+        changed = await api_client.post(f"/v1/default/banks/{bank_id}/import", json=manifest)
+        assert changed.status_code == 200, changed.text
+        data = changed.json()
+        assert data["mental_models_updated"] == ["other-mm"]
+        assert data["directives_updated"] == ["Other Directive"]
+        assert len(data["operation_ids"]) == 1
 
     @pytest.mark.asyncio
     async def test_import_config_only(self, api_client, bank_id):
@@ -829,6 +870,29 @@ class TestDefaultBankTemplateEnvVar:
         assert dir_resp.status_code == 200
         names = [d["name"] for d in dir_resp.json()["items"]]
         assert "Default Env Directive" in names
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "path,body",
+        [
+            ("knowledge-base/folders", {"name": "Initiatives"}),
+            ("knowledge-base/pages", {"name": "Notes", "source_query": "What are the notes?", "content": "x"}),
+            ("mental-models", {"name": "Prefs", "source_query": "What does the user prefer?"}),
+            ("directives", {"name": "Be brief", "content": "Answer briefly."}),
+            ("webhooks", {"url": "https://example.com/hook", "event_types": ["consolidation.completed"]}),
+            ("memories", {"items": [{"content": "Alice works at Google"}], "async": True}),
+        ],
+        ids=["folder", "page", "mental-model", "directive", "webhook", "async-retain"],
+    )
+    async def test_default_template_applied_whatever_write_creates_the_bank(
+        self, api_client, bank_id, _patched_default_template, path, body
+    ):
+        """Every write that can create a bank applies the default template, not only some (#7279)."""
+        resp = await api_client.post(f"/v1/default/banks/{bank_id}/{path}", json=body)
+        assert resp.status_code in (200, 201), resp.text
+
+        config_resp = await api_client.get(f"/v1/default/banks/{bank_id}/config")
+        assert config_resp.json()["overrides"]["reflect_mission"] == "default-env-mission"
 
     @pytest.mark.asyncio
     async def test_import_updates_resources_provisioned_by_default_template(

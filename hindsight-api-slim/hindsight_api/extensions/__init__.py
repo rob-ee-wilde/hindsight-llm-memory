@@ -25,6 +25,12 @@ from hindsight_api.extensions.bank_tables import BankScopedTable
 from hindsight_api.extensions.base import Extension
 from hindsight_api.extensions.context import DefaultExtensionContext, ExtensionContext
 from hindsight_api.extensions.http import HttpExtension
+from hindsight_api.extensions.llm_request import (
+    LLMRequestExtension,
+    LLMRequestOverrides,
+    LLMRequestRefused,
+    LLMRequestTarget,
+)
 from hindsight_api.extensions.loader import load_extension
 from hindsight_api.extensions.mcp import MCPExtension
 from hindsight_api.extensions.memory_defense import (
@@ -36,6 +42,7 @@ from hindsight_api.extensions.memory_defense import (
     apply_redaction,
     parse_policy,
 )
+from hindsight_api.extensions.model_call import ModelCall, ModelCallExtension, OperationRun
 from hindsight_api.extensions.operation_validator import (
     # Bank Management operations
     BankListContext,
@@ -48,13 +55,29 @@ from hindsight_api.extensions.operation_validator import (
     # Consolidation operation
     ConsolidateContext,
     ConsolidateResult,
+    ConsolidationActionsContext,
     CreateBankContext,
+    CreateKnowledgeBankContext,
     # File Conversion
     FileConvertResult,
+    # Transfer imports
+    ImportArchiveDocument,
+    ImportContext,
+    KnowledgeBankDeleteResult,
+    KnowledgeBankIngestResult,
+    KnowledgeBankListContext,
+    KnowledgeBankReadContext,
+    KnowledgeBankReadOperation,
+    KnowledgeBankSearchResult,
+    KnowledgeBankWriteContext,
+    KnowledgeBankWriteOperation,
     # Memory curation
     MemoryCurationAction,
+    # Memory review
+    MemoryReview,
     MemoryUpdateContext,
     MemoryUpdateResult,
+    MentalModelCandidateContext,
     # Mental Model operations
     MentalModelGetContext,
     MentalModelGetResult,
@@ -71,7 +94,11 @@ from hindsight_api.extensions.operation_validator import (
     ReflectResultContext,
     RetainAttachmentInfo,
     RetainContext,
+    RetainFactsContext,
     RetainResult,
+    RetainSource,
+    ReviewedConsolidationAction,
+    ReviewedFact,
     TagScopeContext,
     ValidationResult,
 )
@@ -96,6 +123,15 @@ __all__ = [
     "HttpExtension",
     # MCP Extension
     "MCPExtension",
+    # LLM Request Extension
+    "LLMRequestExtension",
+    "LLMRequestOverrides",
+    "LLMRequestRefused",
+    "LLMRequestTarget",
+    # Model Call Extension
+    "ModelCall",
+    "ModelCallExtension",
+    "OperationRun",
     # Operation Validator - Core
     "DeferOperation",
     "OperationValidationError",
@@ -109,6 +145,9 @@ __all__ = [
     "RetainAttachmentInfo",
     "RetainContext",
     "RetainResult",
+    "RetainSource",
+    "ImportArchiveDocument",
+    "ImportContext",
     "ValidationResult",
     # Operation Validator - Bank Management
     "BankListContext",
@@ -120,9 +159,23 @@ __all__ = [
     "BankWriteOperation",
     "TagScopeContext",
     "CreateBankContext",
+    "CreateKnowledgeBankContext",
+    "KnowledgeBankDeleteResult",
+    "KnowledgeBankIngestResult",
+    "KnowledgeBankListContext",
+    "KnowledgeBankReadContext",
+    "KnowledgeBankReadOperation",
+    "KnowledgeBankSearchResult",
+    "KnowledgeBankWriteContext",
+    "KnowledgeBankWriteOperation",
     # Operation Validator - Consolidation
     "ConsolidateContext",
     "ConsolidateResult",
+    "ConsolidationActionsContext",
+    "MemoryReview",
+    "RetainFactsContext",
+    "ReviewedConsolidationAction",
+    "ReviewedFact",
     # Operation Validator - File Conversion
     "FileConvertResult",
     # Operation Validator - Memory curation
@@ -132,6 +185,7 @@ __all__ = [
     # Operation Validator - Mental Model
     "MentalModelGetContext",
     "MentalModelGetResult",
+    "MentalModelCandidateContext",
     "MentalModelRefreshContext",
     "MentalModelRefreshResult",
     # Tenant/Auth

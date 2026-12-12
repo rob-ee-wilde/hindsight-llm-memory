@@ -24,6 +24,7 @@ from ...db.postgresql import setting_rejected_by_server
 from ...retain.entity_processing import _MAX_ENTITY_NAME_CHARS, _normalize_entity_name
 from ...retain.types import CausalRelation, EmbeddingLike, EntityResolutionResult, embedding_to_pgvector
 from ...schema import fq_store_table as fq_table
+from ..base import RetainLinkCounts
 
 logger = logging.getLogger(__name__)
 
@@ -171,7 +172,6 @@ async def _bulk_insert_links(
     links: list[tuple],
     bank_id: str = "",
     chunk_size: int = 5000,
-    skip_exists_check: bool = False,
     ops=None,
 ) -> None:
     """Bulk-insert links using sorted INSERT FROM unnest().
@@ -186,9 +186,6 @@ async def _bulk_insert_links(
         bank_id: Bank identifier stored on memory_links for fast filtering.
         chunk_size: Max rows per INSERT statement to avoid query timeouts on
                     very large tables (100M+ rows).
-        skip_exists_check: Skip WHERE EXISTS checks on memory_units. Use when
-                    all referenced unit IDs are guaranteed to exist (e.g., within
-                    the same transaction that inserted them).
         ops: DataAccessOps instance for backend-specific bulk operations.
     """
     if not links:
@@ -198,20 +195,12 @@ async def _bulk_insert_links(
     # index locks in the same order — prevents circular-wait deadlocks.
     sorted_links = sorted(links, key=_lock_order_key)
 
-    exists_clause = ""
-    if not skip_exists_check:
-        exists_clause = (
-            f"WHERE EXISTS (SELECT 1 FROM {fq_table('memory_units')} mu WHERE mu.id = f)"
-            f"  AND EXISTS (SELECT 1 FROM {fq_table('memory_units')} mu WHERE mu.id = t)"
-        )
-
     await ops.bulk_insert_links(
         conn,
         fq_table("memory_links"),
         sorted_links,
         bank_id,
         _NIL_ENTITY_UUID,
-        exists_clause,
         chunk_size,
     )
 
@@ -272,7 +261,7 @@ def _prepare_entities_for_resolution(
         - all_entities: per-unit formatted entity lists
         - entity_to_unit: maps flat index to (unit_id, local_index, fact_date)
     """
-    substep_start = time.time()
+    substep_start = time.perf_counter()
     all_entities = []
     dropped_empty = 0
     dropped_oversized = 0
@@ -340,11 +329,11 @@ def _prepare_entities_for_resolution(
     total_entities = sum(len(ents) for ents in all_entities)
     _log(
         log_buffer,
-        f"  [6.1] Process LLM entities: {total_entities} entities from {len(sentences)} facts in {time.time() - substep_start:.3f}s",
+        f"  [6.1] Process LLM entities: {total_entities} entities from {len(sentences)} facts in {time.perf_counter() - substep_start:.3f}s",
         level="debug",
     )
 
-    substep_start = time.time()
+    substep_start = time.perf_counter()
     all_entities_flat = []
     entity_to_unit: list[tuple] = []
 
@@ -363,7 +352,7 @@ def _prepare_entities_for_resolution(
             entity_to_unit.append((unit_id, local_idx, fact_date))
     _log(
         log_buffer,
-        f"    [6.2.1] Prepare entities: {len(all_entities_flat)} entities in {time.time() - substep_start:.3f}s",
+        f"    [6.2.1] Prepare entities: {len(all_entities_flat)} entities in {time.perf_counter() - substep_start:.3f}s",
         level="debug",
     )
 
@@ -395,7 +384,8 @@ async def resolve_entities_only(
 
     Args:
         entity_resolver: EntityResolver instance
-        conn: Database connection (separate from the main write transaction)
+        conn: Connection every step runs on, or None to let each database step take its own
+            short hold from the pool (outside the main write transaction either way)
         bank_id: Bank identifier
         unit_ids: Placeholder unit IDs (used only for grouping, not yet inserted)
         sentences: Fact texts
@@ -419,7 +409,7 @@ async def resolve_entities_only(
         _log(log_buffer, "  [6.2] Entity resolution (batched): 0 entities", level="debug")
         return EntityResolutionResult(resolved_entities=[], entity_to_unit=[], unit_to_entity_ids={})
 
-    step_start = time.time()
+    step_start = time.perf_counter()
     resolved_entities = await entity_resolver.resolve_entities_batch(
         bank_id=bank_id,
         entities_data=all_entities_flat,
@@ -430,7 +420,7 @@ async def resolve_entities_only(
     )
     _log(
         log_buffer,
-        f"    [6.2.2] Resolve entities: {len(all_entities_flat)} entities in single batch in {time.time() - step_start:.3f}s",
+        f"    [6.2.2] Resolve entities: {len(all_entities_flat)} entities in single batch in {time.perf_counter() - step_start:.3f}s",
         level="debug",
     )
 
@@ -443,7 +433,7 @@ async def resolve_entities_only(
 
     _log(
         log_buffer,
-        f"  [6.2] Entity resolution (batched): {len(all_entities_flat)} entities resolved in {time.time() - step_start:.3f}s",
+        f"  [6.2] Entity resolution (batched): {len(all_entities_flat)} entities resolved in {time.perf_counter() - step_start:.3f}s",
         level="debug",
     )
 
@@ -454,16 +444,16 @@ async def resolve_entities_only(
     )
 
 
-async def create_temporal_links_batch_per_fact(
+async def temporal_links_for_new_units(
     conn,
     bank_id: str,
     unit_ids: list[str],
     time_window_hours: int = 24,
     log_buffer: list[str] | None = None,
     ops=None,
-) -> int:
+) -> list[tuple]:
     """
-    Create temporal links for multiple units, each with their own event_date.
+    Temporal links for multiple units, each with their own event_date; written by the caller.
 
     Queries the event_date for each unit from the database and creates temporal
     links based on individual dates (supports per-fact dating).
@@ -476,26 +466,26 @@ async def create_temporal_links_batch_per_fact(
         log_buffer: Optional buffer for logging
 
     Returns:
-        Number of temporal links created
+        The links, as (from_unit_id, to_unit_id, link_type, weight, entity_id) tuples
     """
     if not unit_ids:
-        return 0
+        return []
 
     try:
         import time as time_mod
 
         # Get the event_date for each new unit
-        fetch_dates_start = time_mod.time()
+        fetch_dates_start = time_mod.perf_counter()
         rows = await ops.fetch_unit_dates(conn, fq_table("memory_units"), unit_ids)
         new_units = {str(row["id"]): (row["event_date"], row["fact_type"]) for row in rows}
         _log(
             log_buffer,
-            f"      [7.1] Fetch event_dates for {len(unit_ids)} units: {time_mod.time() - fetch_dates_start:.3f}s",
+            f"      [7.1] Fetch event_dates for {len(unit_ids)} units: {time_mod.perf_counter() - fetch_dates_start:.3f}s",
         )
 
         # Use LATERAL push-down to fetch only top-N temporal neighbors per new unit,
         # avoiding transfer of the entire time-window result set (could be 50k+ rows).
-        fetch_neighbors_start = time_mod.time()
+        fetch_neighbors_start = time_mod.perf_counter()
 
         # Build arrays of new unit IDs, event dates, and fact types for the LATERAL query
         new_unit_entries = [(uid, edate, ftype) for uid, (edate, ftype) in new_units.items() if edate is not None]
@@ -536,11 +526,11 @@ async def create_temporal_links_batch_per_fact(
 
         _log(
             log_buffer,
-            f"      [7.2] Fetch {len(rows)} candidate neighbors (LATERAL): {time_mod.time() - fetch_neighbors_start:.3f}s",
+            f"      [7.2] Fetch {len(rows)} candidate neighbors (LATERAL): {time_mod.perf_counter() - fetch_neighbors_start:.3f}s",
         )
 
         # Build links directly from the LATERAL results (already per-unit limited)
-        link_gen_start = time_mod.time()
+        link_gen_start = time_mod.perf_counter()
         links = []
         for row in rows:
             time_diff_h = float(row["time_diff_hours"])
@@ -555,17 +545,15 @@ async def create_temporal_links_batch_per_fact(
         # retrieval only reads top 10-20 per unit anyway.
         links = _cap_links_per_unit(links)
 
-        _log(log_buffer, f"      [7.3] Generate {len(links)} temporal links: {time_mod.time() - link_gen_start:.3f}s")
+        _log(
+            log_buffer,
+            f"      [7.3] Generate {len(links)} temporal links: {time_mod.perf_counter() - link_gen_start:.3f}s",
+        )
 
-        if links:
-            insert_start = time_mod.time()
-            await _bulk_insert_links(conn, links, bank_id=bank_id, skip_exists_check=True, ops=ops)
-            _log(log_buffer, f"      [7.4] Insert {len(links)} temporal links: {time_mod.time() - insert_start:.3f}s")
-
-        return len(links)
+        return links
 
     except Exception as e:
-        logger.error(f"Failed to create temporal links: {str(e)}")
+        logger.error(f"Failed to compute temporal links: {str(e)}")
         import traceback
 
         traceback.print_exc()
@@ -614,7 +602,7 @@ async def compute_semantic_links_ann(
 
     import time as time_mod
 
-    ann_start = time_mod.time()
+    ann_start = time_mod.perf_counter()
     links = []
 
     logger.debug(f"[ANN] Starting: {len(unit_ids)} seeds, top_k={top_k}")
@@ -658,7 +646,7 @@ async def compute_semantic_links_ann(
 
     _log(
         log_buffer,
-        f"      [8.1] ANN search (Phase 1): {len(unit_ids)} units → {len(links)} links in {time_mod.time() - ann_start:.3f}s",
+        f"      [8.1] ANN search (Phase 1): {len(unit_ids)} units → {len(links)} links in {time_mod.perf_counter() - ann_start:.3f}s",
     )
 
     return links
@@ -698,17 +686,17 @@ async def _ann_rows_pg(
                 continue
             await conn.execute(f"SET LOCAL {guc} = {value}")
 
-        t_setup = time_mod.time()
+        t_setup = time_mod.perf_counter()
         await conn.execute("CREATE TEMP TABLE _ann_seeds (unit_id text, emb_text text, fact_type text) ON COMMIT DROP")
 
         records = [(uid, embedding_to_pgvector(emb), ft) for uid, emb, ft in zip(unit_ids, embeddings, fact_types)]
         await conn.copy_records_to_table("_ann_seeds", records=records, columns=["unit_id", "emb_text", "fact_type"])
-        logger.debug(f"[ANN] Temp table setup: {time_mod.time() - t_setup:.3f}s ({len(records)} seeds)")
+        logger.debug(f"[ANN] Temp table setup: {time_mod.perf_counter() - t_setup:.3f}s ({len(records)} seeds)")
 
         # Run one ANN query per fact_type so each uses the right HNSW index.
         active_types = set(fact_types)
         for fact_type in active_types:
-            t_query = time_mod.time()
+            t_query = time_mod.perf_counter()
             seed_count = sum(1 for ft in fact_types if ft == fact_type)
             logger.debug(f"[ANN] Querying fact_type={fact_type}: {seed_count} seeds")
             # Cast each seed's text embedding to `vector` exactly once in a
@@ -745,7 +733,9 @@ async def _ann_rows_pg(
                 fact_type,
                 top_k,
             )
-            logger.debug(f"[ANN] fact_type={fact_type}: {len(ft_rows)} rows in {time_mod.time() - t_query:.3f}s")
+            logger.debug(
+                f"[ANN] fact_type={fact_type}: {len(ft_rows)} rows in {time_mod.perf_counter() - t_query:.3f}s"
+            )
             rows.extend(ft_rows)
     # Transaction commits here. _ann_seeds is dropped (ON COMMIT DROP).
     # Transaction-local ANN tuning reverts (SET LOCAL).
@@ -855,104 +845,23 @@ def compute_semantic_links_within_batch(
     return links
 
 
-async def create_semantic_links_batch(
-    conn,
-    bank_id: str,
+def semantic_links_for_new_units(
     unit_ids: list[str],
     embeddings: Sequence[EmbeddingLike],
     top_k: int = 50,
     *,
     threshold: float,
-    log_buffer: list[str] | None = None,
     pre_computed_ann_links: list[tuple] | None = None,
-    ops=None,
-) -> int:
-    """
-    Phase 2: Create semantic links (within-batch + pre-computed ANN results).
+) -> list[tuple]:
+    """Semantic links for new units: within-batch similarities plus the ANN results from Phase 1.
 
-    Within-batch similarities are computed in Python (numpy, instant).
-    ANN results from Phase 1 are passed in via pre_computed_ann_links and
-    inserted alongside the within-batch links.
-
-    Args:
-        conn: Database connection (inside write transaction)
-        bank_id: Bank identifier
-        unit_ids: Real unit IDs (from insert_facts_batch)
-        embeddings: Embedding vectors
-        top_k: Max neighbors per unit
-        threshold: Minimum cosine similarity
-        log_buffer: Optional logging buffer
-        pre_computed_ann_links: ANN results from Phase 1 (already remapped to real IDs)
-
-    Returns:
-        Number of semantic links created
+    Within-batch similarities are computed in Python (numpy, instant); the ANN results are
+    passed in already remapped to real unit ids. Written by the caller.
     """
     if not unit_ids or not embeddings:
-        return 0
-
-    try:
-        import time as time_mod
-
-        all_links = []
-
-        # Within-batch similarities (numpy, no DB)
-        batch_start = time_mod.time()
-        within_batch_links = compute_semantic_links_within_batch(
-            unit_ids,
-            embeddings,
-            top_k,
-            threshold=threshold,
-        )
-        all_links.extend(within_batch_links)
-        _log(
-            log_buffer,
-            f"      [8.1] Within-batch semantic: {len(within_batch_links)} links in {time_mod.time() - batch_start:.3f}s",
-        )
-
-        # Add pre-computed ANN links from Phase 1
-        if pre_computed_ann_links:
-            all_links.extend(pre_computed_ann_links)
-            _log(
-                log_buffer,
-                f"      [8.2] Pre-computed ANN: {len(pre_computed_ann_links)} links",
-            )
-
-        if all_links:
-            insert_start = time_mod.time()
-            await _bulk_insert_links(conn, all_links, bank_id=bank_id, ops=ops)
-            _log(
-                log_buffer, f"      [8.3] Insert {len(all_links)} semantic links: {time_mod.time() - insert_start:.3f}s"
-            )
-
-        return len(all_links)
-
-    except Exception as e:
-        logger.error(f"Failed to create semantic links: {str(e)}")
-        import traceback
-
-        traceback.print_exc()
-        raise
-
-
-async def create_causal_links_batch(
-    conn: DatabaseConnection,
-    bank_id: str,
-    unit_ids: list[str],
-    causal_relations_per_fact: list[list[CausalRelation]],
-    ops: DataAccessOps | None = None,
-) -> int:
-    """Create canonical causal links for the retain pipeline.
-
-    Retain must only create the backward-looking ``caused_by`` form. Historical
-    types are restored exclusively through ``restore_legacy_causal_links_batch``.
-    """
-    return await _write_causal_links_batch(
-        conn,
-        bank_id,
-        unit_ids,
-        causal_relations_per_fact,
-        CANONICAL_CAUSAL_LINK_TYPES,
-        ops=ops,
+        return []
+    return compute_semantic_links_within_batch(unit_ids, embeddings, top_k, threshold=threshold) + list(
+        pre_computed_ann_links or []
     )
 
 
@@ -968,81 +877,74 @@ async def restore_legacy_causal_links_batch(
     This is deliberately separate from the retain writer: retrieval continues
     reading historical types, but only transfer import may create them.
     """
-    return await _write_causal_links_batch(
-        conn,
-        bank_id,
-        unit_ids,
-        causal_relations_per_fact,
-        LEGACY_CAUSAL_LINK_TYPES,
-        ops=ops,
-    )
+    links = _causal_links(unit_ids, causal_relations_per_fact, LEGACY_CAUSAL_LINK_TYPES)
+    await _bulk_insert_links(conn, links, bank_id=bank_id, ops=ops)
+    return len(links)
 
 
-async def _write_causal_links_batch(
-    conn: DatabaseConnection,
-    bank_id: str,
+def _causal_links(
     unit_ids: list[str],
     causal_relations_per_fact: list[list[CausalRelation]],
     allowed_relation_types: frozenset[str],
-    ops: DataAccessOps | None = None,
-) -> int:
-    """Write causal links after the caller has selected its allowed taxonomy.
+) -> list[tuple]:
+    """The causal links the facts name, keeping only ``allowed_relation_types``."""
+    links = []
+    for fact_idx, causal_relations in enumerate(causal_relations_per_fact):
+        from_unit_id = unit_ids[fact_idx]
+        for relation in causal_relations or []:
+            target_idx = relation.target_fact_index
+            relation_type = relation.relation_type
 
-    Returns:
-        Number of causal links created
-    """
-    if not unit_ids or not causal_relations_per_fact:
-        return 0
-
-    try:
-        import time as time_mod
-
-        # Build links list
-        links = []
-        for fact_idx, causal_relations in enumerate(causal_relations_per_fact):
-            if not causal_relations:
+            if relation_type not in allowed_relation_types:
+                logger.error(
+                    f"Invalid relation_type '{relation_type}' (type: {type(relation_type).__name__}) "
+                    f"from fact {fact_idx}. Must be one of: {allowed_relation_types}. "
+                    f"Relation data: {relation}"
+                )
                 continue
 
-            from_unit_id = unit_ids[fact_idx]
+            if target_idx < 0 or target_idx >= len(unit_ids):
+                logger.warning(f"Invalid target_fact_index {target_idx} in causal relation from fact {fact_idx}")
+                continue
 
-            for relation in causal_relations:
-                target_idx = relation.target_fact_index
-                relation_type = relation.relation_type
-
-                if relation_type not in allowed_relation_types:
-                    logger.error(
-                        f"Invalid relation_type '{relation_type}' (type: {type(relation_type).__name__}) "
-                        f"from fact {fact_idx}. Must be one of: {allowed_relation_types}. "
-                        f"Relation data: {relation}"
-                    )
-                    continue
-
-                # Validate target index
-                if target_idx < 0 or target_idx >= len(unit_ids):
-                    logger.warning(f"Invalid target_fact_index {target_idx} in causal relation from fact {fact_idx}")
-                    continue
-
-                to_unit_id = unit_ids[target_idx]
-
-                # Don't create self-links
-                if from_unit_id == to_unit_id:
-                    continue
-
+            to_unit_id = unit_ids[target_idx]
+            if from_unit_id != to_unit_id:
                 links.append((from_unit_id, to_unit_id, relation_type, 1.0, None))
+    return links
 
-        if links:
-            insert_start = time_mod.time()
-            await _bulk_insert_links(conn, links, bank_id=bank_id, skip_exists_check=True, ops=ops)
-            logger.debug(f"      [10.1] Insert {len(links)} causal links: {time_mod.time() - insert_start:.3f}s")
 
-        return len(links)
+async def create_retain_links(
+    conn: DatabaseConnection,
+    bank_id: str,
+    unit_ids: list[str],
+    *,
+    embeddings: Sequence[EmbeddingLike],
+    semantic_threshold: float | None,
+    pre_computed_ann_links: list[tuple] | None,
+    causal_relations_per_fact: list[list[CausalRelation]],
+    ops: DataAccessOps | None = None,
+) -> RetainLinkCounts:
+    """Write a retain's temporal, semantic and causal links in one insert.
 
-    except Exception as e:
-        logger.error(f"Failed to create causal links: {str(e)}")
-        import traceback
-
-        traceback.print_exc()
-        raise
+    One insert, not one per link type, so the memories they link to are locked in a
+    single ascending pass. Written type by type, the temporal insert could lock a
+    neighbour above one the semantic insert locks next; against a document replace
+    deleting both in id order, that is a deadlock (#7217). ``semantic_threshold`` is None
+    when the semantic links are deferred to the final ANN pass. Retain writes only the
+    canonical ``caused_by`` causal form; historical types come only from
+    :func:`restore_legacy_causal_links_batch`.
+    """
+    temporal = await temporal_links_for_new_units(conn, bank_id, unit_ids, log_buffer=[], ops=ops)
+    semantic = (
+        []
+        if semantic_threshold is None
+        else semantic_links_for_new_units(
+            unit_ids, embeddings, threshold=semantic_threshold, pre_computed_ann_links=pre_computed_ann_links
+        )
+    )
+    causal = _causal_links(unit_ids, causal_relations_per_fact, CANONICAL_CAUSAL_LINK_TYPES)
+    await _bulk_insert_links(conn, temporal + semantic + causal, bank_id=bank_id, ops=ops)
+    return RetainLinkCounts(temporal=len(temporal), semantic=len(semantic), causal=len(causal))
 
 
 async def snapshot_causal_links(conn: DatabaseConnection, bank_id: str, unit_id: str) -> list[CausalLinkDescriptor]:

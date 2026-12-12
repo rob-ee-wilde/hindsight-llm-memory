@@ -11,9 +11,10 @@ import json
 import logging
 import time
 import uuid
+from collections import Counter
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, datetime, tzinfo
 from typing import TYPE_CHECKING, Any, cast
 
 from ...extensions.memory_defense import (
@@ -23,13 +24,32 @@ from ...extensions.memory_defense import (
     apply_redaction,
     parse_policy,
 )
+from ...extensions.operation_validator import (
+    RetainFactsContext,
+    ReviewedFact,
+    resolve_reviews,
+)
 from ...metrics import get_metrics_collector
 from ...worker.stage import set_stage
+from ..bank_life import assert_job_bank_alive_on_pool
 from ..chunk_ids import build_chunk_id
-from ..db_utils import acquire_with_retry
-from ..memory_engine import count_tokens, fq_table
+from ..db_utils import acquire_with_retry, is_deadlock, retry_with_backoff
+from ..document_history import (
+    DocumentEvent,
+    DocumentEventKind,
+    ObservationChanges,
+    ObservationIdSample,
+    append_operation_events,
+    track_observation_changes,
+)
+from ..memory_engine import count_tokens
+from ..schema import fq_table
 
 if TYPE_CHECKING:
+    from ...config import HindsightConfig
+    from ...extensions.operation_validator import OperationValidatorExtension
+    from ...models import RequestContext
+    from ..memories.base import EntityResolverHandle, ExistingChunk, MemoriesExtension
     from .attachment_store import RetainAttachmentLoader
 
 
@@ -50,6 +70,84 @@ class MemoryDefenseAllBlockedError(Exception):
         super().__init__(f"all {len(violations)} items blocked by Memory Defense policy")
 
 
+async def _oracle_append_operation_metadata(
+    conn: Any,
+    table: str,
+    operation_uuid: uuid.UUID,
+    list_key: str,
+    value: str,
+    merge: dict[str, Any] | None = None,
+) -> None:
+    """Append ``value`` to ``result_metadata[list_key]`` (if absent) on Oracle.
+
+    PostgreSQL does this append-if-absent atomically with jsonb_set / -> / @>,
+    which the Oracle compatibility rewriter cannot translate (ORA-00936). Lock the
+    operation row, merge the JSON document in Python and write it back in the same
+    transaction instead. ``merge`` holds top-level keys to set first, mirroring the
+    PostgreSQL ``result_metadata || $1::jsonb``.
+    """
+    async with conn.transaction():
+        row = await conn.fetchrow(
+            f"SELECT result_metadata FROM {table} WHERE operation_id = $1 FOR UPDATE",
+            operation_uuid,
+        )
+        metadata = conn.parse_json(row["result_metadata"]) if row else {}
+        if not isinstance(metadata, dict):
+            metadata = {}
+        if merge:
+            metadata.update(merge)
+        values = metadata.get(list_key)
+        if not isinstance(values, list):
+            values = []
+        if value not in values:
+            values.append(value)
+        metadata[list_key] = values
+        await conn.execute(
+            f"UPDATE {table} SET result_metadata = $1, updated_at = CURRENT_TIMESTAMP WHERE operation_id = $2",
+            json.dumps(metadata),
+            operation_uuid,
+        )
+
+
+async def _persist_facts_committed_checkpoint(
+    conn: Any, table: str, operation_id: str, document_id: str, unit_ids_count: int
+) -> None:
+    """Record the streaming-retain crash-recovery checkpoint on an async operation.
+
+    Sets ``facts_committed`` / ``unit_ids_count`` and appends the document to
+    ``facts_committed_document_ids`` so multi-doc batches track each document
+    independently. Oracle takes the lock-and-merge path, as for ``document_ids``.
+    """
+    operation_uuid = uuid.UUID(operation_id)
+    checkpoint = {"facts_committed": True, "unit_ids_count": unit_ids_count}
+    if conn.backend_type == "oracle":
+        await _oracle_append_operation_metadata(
+            conn, table, operation_uuid, "facts_committed_document_ids", document_id, merge=checkpoint
+        )
+        return
+
+    await conn.execute(
+        f"""
+        UPDATE {table}
+        SET result_metadata = jsonb_set(
+            result_metadata || $1::jsonb,
+            '{{facts_committed_document_ids}}',
+            CASE
+                WHEN COALESCE(result_metadata->'facts_committed_document_ids', '[]'::jsonb) @> $2::jsonb
+                    THEN result_metadata->'facts_committed_document_ids'
+                ELSE COALESCE(result_metadata->'facts_committed_document_ids', '[]'::jsonb) || $2::jsonb
+            END,
+            true
+        ),
+        updated_at = now()
+        WHERE operation_id = $3
+        """,
+        json.dumps(checkpoint),
+        json.dumps([document_id]),
+        operation_uuid,
+    )
+
+
 async def _persist_operation_document_id(conn: Any, table: str, operation_id: str, document_id: str) -> None:
     """Record a document id on an async operation for retry-safe retention.
 
@@ -59,25 +157,7 @@ async def _persist_operation_document_id(conn: Any, table: str, operation_id: st
     """
     operation_uuid = uuid.UUID(operation_id)
     if conn.backend_type == "oracle":
-        async with conn.transaction():
-            row = await conn.fetchrow(
-                f"SELECT result_metadata FROM {table} WHERE operation_id = $1 FOR UPDATE",
-                operation_uuid,
-            )
-            metadata = conn.parse_json(row["result_metadata"]) if row else {}
-            if not isinstance(metadata, dict):
-                metadata = {}
-            document_ids = metadata.get("document_ids")
-            if not isinstance(document_ids, list):
-                document_ids = []
-            if document_id not in document_ids:
-                document_ids.append(document_id)
-            metadata["document_ids"] = document_ids
-            await conn.execute(
-                f"UPDATE {table} SET result_metadata = $1, updated_at = CURRENT_TIMESTAMP WHERE operation_id = $2",
-                json.dumps(metadata),
-                operation_uuid,
-            )
+        await _oracle_append_operation_metadata(conn, table, operation_uuid, "document_ids", document_id)
         return
 
     await conn.execute(
@@ -137,9 +217,10 @@ def redact_document_body(body: str, config: Any) -> str:
     policy = parse_policy(config.memory_defense)
     if not policy.enabled:
         return body
-    if not any(r.on == "sensitive_data" for r in policy.rules):
+    rule = next((r for r in policy.rules if r.on == "sensitive_data"), None)
+    if rule is None:
         return body
-    return apply_redaction(body).content
+    return apply_redaction(body, rule.exclude).content
 
 
 def merge_json_array_parts(texts: list[str]) -> str | None:
@@ -166,6 +247,13 @@ def join_document_parts(texts: list[str]) -> str:
     """The single definition of how a document's content parts become its stored body."""
     merged = merge_json_array_parts(texts)
     return merged if merged is not None else "\n".join(texts)
+
+
+def _same_fields_but_content(items: "list[RetainContentDict]") -> bool:
+    """Whether the items differ only in their content, i.e. one caller item plus the stored body
+    prepended as a copy of it. Attachment names describe each part's own text, so they don't count."""
+    rest = [{k: v for k, v in item.items() if k not in ("content", "attachment_filenames")} for item in items]
+    return all(r == rest[0] for r in rest[1:])
 
 
 def append_document_body(existing_text: str, incoming_text: str) -> str:
@@ -381,7 +469,7 @@ def _count_delta_content_tokens(delta_contents: list["RetainContent"]) -> int:
     return total
 
 
-def parse_datetime_flexible(value: Any) -> datetime:
+def parse_datetime_flexible(value: Any, default_tz: tzinfo = UTC) -> datetime:
     """
     Parse a datetime value that could be either a datetime object or an ISO string.
 
@@ -390,37 +478,38 @@ def parse_datetime_flexible(value: Any) -> datetime:
 
     Args:
         value: Either a datetime object or an ISO format string
+        default_tz: Zone a value with no UTC offset is read in
 
     Returns:
         datetime object (timezone-aware)
 
     Raises:
         TypeError: If value is neither datetime nor string
-        ValueError: If string is not a valid ISO datetime
+        ValueError: If string is not a valid ISO datetime, or the value is a year-1/9999
+            placeholder (stored, it becomes Postgres infinity — see ``stored_dates``)
     """
+    if isinstance(value, str):
+        # Parse ISO format string (handles both 'Z' and '+00:00' timezone formats)
+        value = datetime.fromisoformat(value.replace("Z", "+00:00"))
     if isinstance(value, datetime):
+        if is_placeholder_date(value):
+            raise ValueError(f"Date year {value.year} is a placeholder, not a date.")
         # Ensure timezone-aware
         if value.tzinfo is None:
-            return value.replace(tzinfo=UTC)
+            return value.replace(tzinfo=default_tz)
         return value
-    elif isinstance(value, str):
-        # Parse ISO format string (handles both 'Z' and '+00:00' timezone formats)
-        dt = datetime.fromisoformat(value.replace("Z", "+00:00"))
-        # Ensure timezone-aware
-        if dt.tzinfo is None:
-            return dt.replace(tzinfo=UTC)
-        return dt
-    else:
-        raise TypeError(f"Expected datetime or string, got {type(value).__name__}")
+    raise TypeError(f"Expected datetime or string, got {type(value).__name__}")
 
 
 import asyncpg
 
 from ... import config as config_module
 from ..response_models import TokenUsage
+from ..stored_dates import bank_timezone, is_placeholder_date
 from . import (
     chunk_storage,
     embedding_processing,
+    embedding_utils,
     entity_processing,
     fact_extraction,
     fact_storage,
@@ -429,7 +518,7 @@ from . import (
 from . import timing as _timing
 from .embedding_coalescer import CoalescingEmbedder
 from .entity_labels import label_tag_keys
-from .memory_budget import RetainMemoryBudget, estimate_chunk_bytes
+from .memory_budget import PRODUCER_WAITING, RetainMemoryBudget, estimate_chunk_bytes
 from .types import (
     CausalRelation,
     ChunkMetadata,
@@ -452,6 +541,16 @@ logger = logging.getLogger(__name__)
 # from None (not an append) and from any real content_hash, so the write gate
 # can tell "nobody had written this document yet" apart from "we didn't look".
 _APPEND_BASE_ABSENT = "__absent__"
+
+
+def _append_expectation(append_base_hash: str | None) -> str | None:
+    """The content hash an append's first store write must still find stored, for a store that
+    owns its documents: the hash the base read saw, ``""`` when that read found no document, and
+    ``None`` (unconditional) when this is not an append."""
+    if append_base_hash is None:
+        return None
+    return "" if append_base_hash == _APPEND_BASE_ABSENT else append_base_hash
+
 
 RetainOutboxCallback = Callable[[asyncpg.Connection], Awaitable[None]]
 RetainOutboxCallbackFactory = Callable[[list[RetainContentDict]], RetainOutboxCallback | None]
@@ -510,6 +609,38 @@ async def _record_retain_document_outcome(pool: Any, bank_id: str, document_id: 
         logger.debug("Failed to record retain document outcome metric", exc_info=True)
 
 
+async def _record_retain_event(
+    pool: Any,
+    bank_id: str,
+    document_id: str,
+    update_mode: str | None,
+    force_reextract: bool,
+    operation_id: str | None,
+    result: RetainBatchResult,
+    changes: ObservationChanges,
+) -> None:
+    """Add this retain to the document's change history: facts in, facts out, observations dropped.
+
+    Recorded on the retain's own operation, so a synchronous retain (no operation) leaves none.
+    ponytail: an oversized item the splitter cut into sub-batches records one event per slice.
+    """
+    kind = (
+        DocumentEventKind.REPROCESS
+        if force_reextract
+        else DocumentEventKind.APPEND
+        if update_mode == "append"
+        else DocumentEventKind.RETAIN
+    )
+    event = DocumentEvent(
+        document_id=document_id,
+        kind=kind,
+        facts_added=sum(len(ids) for ids in result.memory_ids),
+        facts_removed=len(changes.swept_facts),
+        observations_removed=ObservationIdSample.of(changes.removed),
+    )
+    await append_operation_events(pool, operation_id, [event])
+
+
 # What a reprocess must NOT replay, because it supplies its own: `content` is the
 # document's stored original_text, `document_id` and `update_mode` are set by the
 # reprocess itself, and `tags` live on the document row and are read from there.
@@ -525,6 +656,17 @@ async def _record_retain_document_outcome(pool: Any, bank_id: str, document_id: 
 _RETAIN_PARAMS_NOT_REPLAYED = frozenset({"content", "document_id", "update_mode", "tags", "force_reextract"})
 
 
+def _relabel_observation_scopes(retain_params: dict[str, Any], config: "HindsightConfig") -> list | str | None:
+    """The scope a re-retain writes onto the facts it keeps: the request's, else the bank default.
+
+    Freshly extracted facts get the same fallback (``_apply_default_observation_scopes``), so a
+    request that names no scope leaves kept and re-extracted facts agreeing, as a full replace
+    would (#6672).
+    """
+    scopes = retain_params.get("observation_scopes")
+    return config.default_observation_scopes if scopes is None else scopes
+
+
 def _build_retain_params(contents_dicts, document_tags=None, doc_contents=None):
     """Build retain_params and merged_tags from content dicts."""
     if doc_contents is not None:
@@ -537,18 +679,25 @@ def _build_retain_params(contents_dicts, document_tags=None, doc_contents=None):
     for item in items:
         item_tags = item.get("tags", []) or []
         all_tags.update(item_tags)
-    merged_tags = list(all_tags)
+    # Sorted, not set order: string hashing differs per process, and a document's tags written
+    # in another order by another worker read as a change and rewrite every unit it owns (#6591).
+    merged_tags = sorted(all_tags)
 
     retain_params = {}
     if items:
         first_item = items[0]
         for key, value in first_item.items():
-            if key in _RETAIN_PARAMS_NOT_REPLAYED or value is None:
+            if key in _RETAIN_PARAMS_NOT_REPLAYED:
+                continue
+            # `event_date: None` is the caller saying "this has no date" (timestamp
+            # "unset"); a missing key means "date it now". Dropping the None made
+            # every reprocess stamp undated material with the reprocess time (#5473).
+            if value is None and key != "event_date":
                 continue
             # event_date arrives as a datetime from some callers and a string from
             # others; retain_params is JSON, so normalise here rather than at every
             # reader.
-            if key == "event_date":
+            if key == "event_date" and value is not None:
                 value = value.isoformat() if hasattr(value, "isoformat") else str(value)
             retain_params[key] = value
 
@@ -567,8 +716,8 @@ async def _pre_resolve_phase1(
     skip_entity_resolution: bool = False,
 ) -> Phase1Result:
     """
-    Phase 1: Run expensive read-heavy operations on a separate connection
-    OUTSIDE the write transaction.
+    Phase 1: Run expensive read-heavy operations OUTSIDE the write transaction,
+    on short connection holds that never span Python-side scoring (#6603).
 
     - Entity resolution: trigram GIN scan + co-occurrence fetch + scoring
     - Semantic ANN: HNSW index probes to find similar existing units
@@ -602,28 +751,32 @@ async def _pre_resolve_phase1(
     placeholder_unit_ids = [str(i) for i in range(len(processed_facts))]
     embeddings = [fact.embedding for fact in processed_facts]
 
-    async with acquire_with_retry(pool) as resolve_conn:
-        entity_resolution = await entity_processing.resolve_entities(
-            entity_resolver,
-            resolve_conn,
-            bank_id,
-            placeholder_unit_ids,
-            processed_facts,
-            log_buffer,
-            user_entities_per_content=user_entities_per_content,
-            entity_labels=config.entity_labels,
-        )
+    # No connection is held across resolution: it borrows one only for each read and for its
+    # entity INSERTs, and scores and clusters the names in between without one. Holding one here
+    # pinned a pool connection per running retain for the length of a Python loop, and /health
+    # queued behind them (#6603).
+    entity_resolution = await entity_processing.resolve_entities(
+        entity_resolver,
+        None,
+        bank_id,
+        placeholder_unit_ids,
+        processed_facts,
+        log_buffer,
+        user_entities_per_content=user_entities_per_content,
+        entity_labels=config.entity_labels,
+    )
 
-        # Semantic ANN search on the same connection (autocommit, no transaction).
-        # Skipped in streaming mode — deferred to Phase 3 to avoid O(bank_size)
-        # scaling bottleneck that makes later streaming batches progressively slower.
-        semantic_ann_links = []
-        if not skip_semantic_ann:
-            fact_types = [fact.fact_type for fact in processed_facts]
-            from ..memories import get_memories
+    # Semantic ANN search on its own short hold (autocommit; it opens its own transaction).
+    # Skipped in streaming mode — deferred to Phase 3 to avoid O(bank_size)
+    # scaling bottleneck that makes later streaming batches progressively slower.
+    semantic_ann_links = []
+    if not skip_semantic_ann:
+        fact_types = [fact.fact_type for fact in processed_facts]
+        from ..memories import get_memories
 
+        async with acquire_with_retry(pool) as ann_conn:
             semantic_ann_links = await get_memories().compute_semantic_links_ann(
-                conn=resolve_conn,
+                conn=ann_conn,
                 bank_id=bank_id,
                 unit_ids=placeholder_unit_ids,
                 embeddings=embeddings,
@@ -675,6 +828,53 @@ def _remap_phase1_results(
     return remapped_entity_to_unit, remapped_unit_to_entity_ids, remapped_semantic
 
 
+def _drop_committed_chunks(
+    dropped: set[int],
+    chunk_meta: list[ChunkMetadata],
+    extracted: list[ExtractedFact],
+    processed: list[ProcessedFact],
+    phase1: Phase1Result,
+    entity_resolver: "EntityResolverHandle",
+) -> Phase1Result:
+    """Remove the chunks in ``dropped`` and their facts from a batch, in place.
+
+    Phase 1 ran before the write lock and keys its result by fact position (placeholder unit
+    id ``str(i)``), and causal relations point at facts by position too, so the kept facts are
+    renumbered and both are rebuilt to match. The mention counts phase 1 queued for the dropped
+    facts are un-queued, or the entities they name would be counted twice.
+    """
+    keep = [i for i, fact in enumerate(extracted) if fact.chunk_index not in dropped]
+    retained_index_by_original: list[int | None] = [None] * len(extracted)
+    for new, old in enumerate(keep):
+        retained_index_by_original[old] = new
+    new_pos = {str(old): str(new) for new, old in enumerate(keep)}
+
+    ents = phase1.entities
+    pairs = [
+        (entity, (new_pos.get(unit_id), local_idx, fact_date))
+        for entity, (unit_id, local_idx, fact_date) in zip(ents.resolved_entities, ents.entity_to_unit, strict=True)
+    ]
+    entity_resolver.forget_pending_mentions([str(entity.entity_id) for entity, (unit, _, _) in pairs if unit is None])
+    pairs = [pair for pair in pairs if pair[1][0] is not None]
+
+    relations = _remap_causal_relations([fact.causal_relations for fact in extracted], retained_index_by_original)
+    chunk_meta[:] = [cm for cm in chunk_meta if cm.chunk_index not in dropped]
+    extracted[:] = [extracted[i] for i in keep]
+    processed[:] = [processed[i] for i in keep]
+    for extracted_fact, processed_fact, causal_relations in zip(extracted, processed, relations, strict=True):
+        extracted_fact.causal_relations = causal_relations
+        processed_fact.causal_relations = causal_relations
+
+    return Phase1Result(
+        entities=EntityResolutionResult(
+            resolved_entities=[entity for entity, _ in pairs],
+            entity_to_unit=[link for _, link in pairs],
+            unit_to_entity_ids={new_pos[k]: v for k, v in ents.unit_to_entity_ids.items() if k in new_pos},
+        ),
+        semantic_ann_links=[(new_pos[lnk[0]], *lnk[1:]) for lnk in phase1.semantic_ann_links if lnk[0] in new_pos],
+    )
+
+
 def _attachment_filenames_for(contents: "list[RetainContent]") -> dict[str, str]:
     """Merge the per-item filename maps of everything going into one document.
 
@@ -718,13 +918,13 @@ async def _insert_facts_and_links(
     """
     set_stage("retain.phase2.insert_facts")
     unit_ids = await fact_storage.insert_facts_batch(conn, bank_id, processed_facts, ops=ops)
-    step_start = time.time()
-    log_buffer.append(f"  Insert facts: {len(unit_ids)} units in {time.time() - step_start:.3f}s")
+    step_start = time.perf_counter()
+    log_buffer.append(f"  Insert facts: {len(unit_ids)} units in {time.perf_counter() - step_start:.3f}s")
 
     if unit_ids:
-        # Entity resolution was done in Phase 1 (separate connection).
+        # Entity resolution was done in Phase 1 (outside this transaction).
         # Remap placeholder IDs to actual unit IDs.
-        step_start = time.time()
+        step_start = time.perf_counter()
         resolved_entity_ids = [entity.entity_id for entity in resolved_entities]
         remapped_entity_to_unit, _remapped_unit_to_entity_ids, remapped_semantic = _remap_phase1_results(
             resolved_entity_ids, entity_to_unit, unit_to_entity_ids, semantic_ann_links or [], unit_ids
@@ -743,41 +943,30 @@ async def _insert_facts_and_links(
         # between Phase-1 resolution and this insert (#2662).
         await entity_resolver.reassert_entities_batch(bank_id, resolved_entities, conn=conn)
         await entity_resolver.link_units_to_entities_batch(unit_entity_pairs, conn=conn, bank_id=bank_id)
-        log_buffer.append(f"  Insert unit_entities: {len(unit_entity_pairs)} pairs in {time.time() - step_start:.3f}s")
-
-        # Create temporal links
-        step_start = time.time()
-        temporal_link_count = await link_creation.create_temporal_links_batch(conn, bank_id, unit_ids, ops=ops)
-        log_buffer.append(f"  Temporal links: {temporal_link_count} links in {time.time() - step_start:.3f}s")
-
-        # Create semantic links (within-batch + pre-computed ANN from Phase 1)
-        if skip_semantic_links:
-            log_buffer.append("  Semantic links: skipped (deferred to final ANN pass)")
-            semantic_link_count = 0
-        else:
-            step_start = time.time()
-            embeddings_for_links = [fact.embedding for fact in processed_facts]
-            semantic_link_count = await link_creation.create_semantic_links_batch(
-                conn,
-                bank_id,
-                unit_ids,
-                embeddings_for_links,
-                threshold=config.semantic_link_min_similarity,
-                pre_computed_ann_links=semantic_ann_links,
-                ops=ops,
-            )
-            log_buffer.append(f"  Semantic links: {semantic_link_count} links in {time.time() - step_start:.3f}s")
-
-        # NOTE: Entity links are NOT inserted here. They are deferred to
-        # Phase 3 (post-transaction, best-effort) since retrieval uses the
-        # unit_entities self-join instead. Entity links only serve UI visualization.
-
-        # Create causal links
-        step_start = time.time()
-        causal_link_count = await link_creation.create_causal_links_batch(
-            conn, bank_id, unit_ids, processed_facts, ops=ops
+        log_buffer.append(
+            f"  Insert unit_entities: {len(unit_entity_pairs)} pairs in {time.perf_counter() - step_start:.3f}s"
         )
-        log_buffer.append(f"  Causal links: {causal_link_count} links in {time.time() - step_start:.3f}s")
+
+        # Temporal, semantic and causal links, in one insert so the memories they point at
+        # are locked in one ascending pass (#7217). Semantic links can be deferred to the
+        # final ANN pass. Entity links are NOT inserted here: they are deferred to Phase 3
+        # (post-transaction, best-effort) since retrieval uses the unit_entities self-join
+        # instead; they only serve UI visualization.
+        step_start = time.perf_counter()
+        link_counts = await link_creation.create_links_batch(
+            conn,
+            bank_id,
+            unit_ids,
+            processed_facts,
+            semantic_threshold=None if skip_semantic_links else config.semantic_link_min_similarity,
+            pre_computed_ann_links=semantic_ann_links,
+            ops=ops,
+        )
+        semantic_note = " (semantic deferred to final ANN pass)" if skip_semantic_links else ""
+        log_buffer.append(
+            f"  Links: {link_counts.temporal} temporal, {link_counts.semantic} semantic, "
+            f"{link_counts.causal} causal{semantic_note} in {time.perf_counter() - step_start:.3f}s"
+        )
 
     # Map results back to original content items. Use processed_facts (not
     # extracted_facts) because unit_ids has 1:1 alignment with processed_facts —
@@ -943,10 +1132,11 @@ async def _streaming_store_owned_retain(
     ``_store_document_bodies`` (``store_owned``).
 
     Known gaps, tracked for the follow-on phases:
-    * Concurrent same-document ownership/takeover is no longer serialized by a Postgres row lock;
-      the store's atomic replace gives last-writer-wins. A store-side document content-hash CAS is a
-      follow-up. ``append_base_hash`` (strict-append base check) is likewise deferred to that CAS,
-      so an append here does not verify its base — it just does not replace.
+    * Concurrent same-document ownership/takeover is not serialized by a Postgres row lock; the
+      store's atomic replace gives last-writer-wins. The store-side content-hash compare-and-set
+      that guards an append rides the retain SESSION (``RetainDocumentPart.expect_content_hash``),
+      which this sessionless path does not use — so an append here does not verify its base, it
+      just does not replace.
     * The transactional-outbox (webhook delivery) is not emitted here; the intended design is
       at-least-once emission from the store, which replaces the Postgres outbox row.
     """
@@ -1040,7 +1230,7 @@ async def _streaming_store_owned_retain(
     # above is the whole write, so tracking is complete here. Set it even when there were 0 units:
     # the document is tracked regardless of what extraction produced.
     doc_tracking_done[0] = True
-    logger.info(f"[streaming] Phase 2 (pg-free retain): {time.time() - p2_start:.3f}s")
+    logger.info(f"[streaming] Phase 2 (pg-free retain): {time.perf_counter() - p2_start:.3f}s")
     return batch_result_ids
 
 
@@ -1065,7 +1255,8 @@ async def _delta_store_owned_write(
     existing_by_index: dict,
     changed_indices: list,
     removed_indices: list,
-    doc_watermark_at_load,
+    doc_hash_at_load: str | None,
+    doc_tags_at_load: list[str] | None = None,
 ) -> "tuple[bool, list]":
     """A store-owned bank's delta write: ONE `retain`, scoped to the chunks that moved.
 
@@ -1083,13 +1274,12 @@ async def _delta_store_owned_write(
         combined_content = "\n".join([c.get("content", "") for c in contents_dicts])
     retain_params, merged_tags = _build_retain_params(contents_dicts, document_tags)
 
-    # The fence, and it must be this batch's FIRST store write. `expect_watermark` guards on
-    # the namespace's WAL head, and the fact write below MOVES that head — fencing after it
-    # would fence the batch against itself, so a plain sequential append fails with
-    # "required WAL head < 10, but head was 12". Postgres does not need this here because it
-    # locks the `documents` row in PHASE 2; a store-owned bank has no such row, which is why
-    # parallel appends would otherwise plan against the same base and overwrite each other
-    # with every call returning success.
+    # The fence, and it must be this batch's FIRST store write: a compare-and-set on the content
+    # hash this delta was planned against, so the fact write below only happens on top of the
+    # document it was diffed from. Postgres does not need this here because it locks the
+    # `documents` row in PHASE 2; a store-owned bank has no such row, which is why parallel appends
+    # would otherwise plan against the same base and overwrite each other with every call
+    # returning success.
     try:
         await _store_document_bodies(
             bank_id=bank_id,
@@ -1099,7 +1289,7 @@ async def _delta_store_owned_write(
             merged_tags=merged_tags,
             config=config,
             retain_params=retain_params,
-            expect_watermark=doc_watermark_at_load,
+            expect_content_hash=doc_hash_at_load,
         )
     except ConcurrentAppendConflict:
         # `_store_document_bodies` already translates the store's StoreWriteConflict into
@@ -1112,10 +1302,13 @@ async def _delta_store_owned_write(
         logger.info("\n" + "\n".join(log_buffer) + "\n")
         return False, []
 
-    # Deterministic chunk ids for the new/changed chunks, after the delta remap, so a fact's
-    # chunk_id matches the chunk that carries it.
+    # Deterministic chunk ids for the new/changed chunks, keyed by DOCUMENT position so a fact's
+    # chunk_id matches the chunk that carries it. `cm.chunk_index` is the position inside the delta;
+    # keyed by that, any changed chunk but the first wrote its facts with no chunk id, which the
+    # next re-send could not replace (#5919).
     chunk_id_by_index = {
-        cm.chunk_index: build_chunk_id(bank_id, effective_doc_id, cm.chunk_index) for cm in (new_chunk_metadata or [])
+        (idx := delta_chunk_map.get(cm.chunk_index, cm.chunk_index)): build_chunk_id(bank_id, effective_doc_id, idx)
+        for cm in (new_chunk_metadata or [])
     }
     for ef, pf in zip(extracted_facts, processed_facts):
         pf.document_id = effective_doc_id
@@ -1198,6 +1391,28 @@ async def _delta_store_owned_write(
             f"new_entities={resp.get('new_entities', 0)}"
         )
 
+    # The facts on UNCHANGED chunks were not re-written above, so they still carry the previous
+    # retain's tags, metadata and observation scoping. The SQL delta syncs them with this same call
+    # inside its transaction; without it a store-owned bank ended a partial re-retain with a
+    # document whose units disagreed on their labels by whether their chunk happened to change.
+    # After the retain, not before: the units it is about to replace would only be patched to be
+    # thrown away. Skipped when no chunk survived, since then every unit was just written with the
+    # current labels and the relabel's scan of the document would find nothing to patch.
+    if set(existing_by_index) - set(changed_indices) - set(removed_indices):
+        async with acquire_with_retry(pool) as conn:
+            async with conn.transaction():
+                await fact_storage.update_memory_units_metadata_and_tags(
+                    conn,
+                    bank_id,
+                    effective_doc_id,
+                    merged_tags,
+                    retain_params.get("metadata", {}),
+                    observation_scopes=_relabel_observation_scopes(retain_params, config),
+                    label_tag_keys=label_tag_keys(getattr(config, "entity_labels", None)),
+                    previous_document_tags=doc_tags_at_load,
+                    ops=pool.ops,
+                )
+
     log_buffer.append(f"DELTA RETAIN COMPLETE (store-owned): {len(processed_facts)} new units")
     logger.info("\n" + "\n".join(log_buffer) + "\n")
     try:
@@ -1220,11 +1435,13 @@ async def _extract_and_embed(
     operation_id: str | None = None,
     schema: str | None = None,
     attachment_loader: "RetainAttachmentLoader | None" = None,
+    fact_filter: "RetainFactFilter | None" = None,
     vlm_config: "LLMConfig | None" = None,
+    document_id: str | None = None,
 ) -> _EmbeddedExtraction:
     """Shared pipeline: extract facts from contents and generate embeddings."""
     set_stage("retain.extract_and_embed")
-    step_start = time.time()
+    step_start = time.perf_counter()
     # No narrator: extraction takes none from this path at all. A "Narrator: {name}" line is
     # stamped into the who-dimension of every first-person fact, so whatever primes it ends up
     # verbatim in stored fact text. Retain used to prime it with the bank's `name` — a display
@@ -1246,7 +1463,7 @@ async def _extract_and_embed(
     extracted_facts, chunks, usage = extraction.facts, extraction.chunks, extraction.usage
     log_buffer.append(
         f"  Extract facts: {len(extracted_facts)} facts, {len(chunks)} chunks "
-        f"from {len(contents)} contents in {time.time() - step_start:.3f}s"
+        f"from {len(contents)} contents in {time.perf_counter() - step_start:.3f}s"
     )
 
     if not extracted_facts:
@@ -1256,15 +1473,64 @@ async def _extract_and_embed(
         for fact in extracted_facts:
             fact.fact_type = fact_type_override
 
-    step_start = time.time()
+    # Reviewed before embedding, so a dropped memory costs no embedding and every later step
+    # (entities, links, observations) sees only what the extension kept.
+    if fact_filter is not None:
+        extracted_facts = await fact_filter.review(extracted_facts, document_id)
+        if not extracted_facts:
+            return _EmbeddedExtraction(extracted_facts, [], chunks, usage)
+
+    step_start = time.perf_counter()
     augmented_texts = embedding_processing.augment_texts_with_dates(extracted_facts, format_date_fn)
     async with _timing.timed("embed"):
         embeddings = await embedding_processing.generate_embeddings_batch(embeddings_model, augmented_texts)
-    log_buffer.append(f"  Generate embeddings: {len(embeddings)} embeddings in {time.time() - step_start:.3f}s")
+    log_buffer.append(f"  Generate embeddings: {len(embeddings)} embeddings in {time.perf_counter() - step_start:.3f}s")
 
     fact_batch = _process_extracted_facts(extracted_facts, embeddings)
 
     return _EmbeddedExtraction(fact_batch.extracted_facts, fact_batch.processed_facts, chunks, usage)
+
+
+@dataclass(frozen=True)
+class RetainFactFilter:
+    """The extension that reviews this retain's extracted memories (``filter_retain_facts``)."""
+
+    validator: "OperationValidatorExtension"
+    bank_id: str
+    request_context: "RequestContext"
+
+    async def review(self, facts: list[ExtractedFact], document_id: str | None) -> list[ExtractedFact]:
+        """The facts the extension keeps, with the tags it gave them."""
+        ctx = RetainFactsContext(
+            bank_id=self.bank_id,
+            document_id=document_id,
+            request_context=self.request_context,
+            facts=[
+                ReviewedFact(text=f.fact_text, fact_type=f.fact_type, tags=list(f.tags), entities=list(f.entities))
+                for f in facts
+            ],
+        )
+        reviews = resolve_reviews(await self.validator.filter_retain_facts(ctx), len(facts), "filter_retain_facts")
+        kept: list[ExtractedFact] = []
+        retained_index_by_original: list[int | None] = []
+        for fact, review in zip(facts, reviews, strict=True):
+            if not review.keep:
+                retained_index_by_original.append(None)
+                continue
+            if review.tags is not None:
+                fact.tags = list(review.tags)
+            retained_index_by_original.append(len(kept))
+            kept.append(fact)
+        if len(kept) < len(facts):
+            # Causal relations point at fact ordinals: drop the ones into a dropped fact and
+            # renumber the rest, as _process_extracted_facts does for degenerate facts.
+            for fact, relations in zip(
+                kept,
+                _remap_causal_relations([f.causal_relations for f in facts], retained_index_by_original),
+                strict=True,
+            ):
+                fact.causal_relations = relations
+        return kept
 
 
 def _remap_causal_relations(
@@ -1377,6 +1643,7 @@ async def retain_batch(
     memory_defense_extension: "MemoryDefenseExtension | None" = None,
     audit_logger: Any = None,
     attachment_loader: "RetainAttachmentLoader | None" = None,
+    fact_filter: "RetainFactFilter | None" = None,
     vlm_config: "LLMConfig | None" = None,
 ) -> RetainBatchResult:
     """
@@ -1410,8 +1677,21 @@ async def retain_batch(
     from ..memories import get_memories
 
     await get_memories().assert_writable(bank_id)
+    # A retain job whose bank was deleted since it started stops here, before its writes would
+    # recreate the bank's storage (#6344).
+    # ponytail: one check per pass. A delete landing mid-pass still fails the SQL writes on their
+    # foreign keys, but a store that owns its storage can take that pass's writes; check per
+    # document write if that window shows up.
+    await assert_job_bank_alive_on_pool(pool, bank_id)
+    # Before extraction: an embeddings outage found after the LLM pass wastes the whole
+    # extraction bill, on every retry (issue #5999). Free unless the last embedding call failed.
+    await embedding_utils.ensure_embeddings_reachable(embeddings_model)
 
-    start_time = time.time()
+    start_time = time.time()  # noqa: TID251
+    # start_time stays a wall-clock stamp: the stale-request check below compares it with the document's
+    # updated_at. The retain's elapsed time is measured from elapsed_start on the monotonic clock instead,
+    # so a wall-clock step mid-retain can't turn the logged durations negative.
+    elapsed_start = time.perf_counter()
     total_chars = sum(len(item.get("content", "")) for item in contents_dicts)
 
     log_buffer = []
@@ -1421,7 +1701,7 @@ async def retain_batch(
     log_buffer.append(f"{'=' * 60}")
 
     # Convert dicts to RetainContent objects
-    contents = _build_contents(contents_dicts, document_tags)
+    contents = _build_contents(contents_dicts, document_tags, bank_timezone(config))
 
     # When contents carry more than one document (several distinct per-content
     # document_ids, or one document_id next to items without any) and no
@@ -1475,14 +1755,14 @@ async def retain_batch(
 
             # Without sub-batching there is nothing else running these in parallel, so the groups
             # do it themselves. Hardcoded rather than a knob: it is not a capacity dial, it is how
-            # many documents of ONE retain may be in flight, and the retain is already bounded by
-            # the caller's own concurrency and by the session's flush threshold.
+            # many documents of ONE retain may be in flight. Bounded on EVERY path, not only the
+            # store-owned one: a token-cut sub-batch of short documents holds dozens of groups, and
+            # on SQL each in-flight group holds a pool connection while acquiring another, so an
+            # unbounded fan-out wider than the pool deadlocks it (#5442).
             _GROUP_CONCURRENCY = 8
-            _group_sem = asyncio.Semaphore(_GROUP_CONCURRENCY) if retain_session is not None else None
+            _group_sem = asyncio.Semaphore(_GROUP_CONCURRENCY)
 
             async def _run_group(doc_key, group_dicts, group_contents):
-                if _group_sem is None:
-                    return await _one_group(doc_key, group_dicts, group_contents)
                 async with _group_sem:
                     return await _one_group(doc_key, group_dicts, group_contents)
 
@@ -1524,6 +1804,13 @@ async def retain_batch(
                     body_accum=body_accum,
                     retain_session=retain_session,
                     document_prefetch=document_prefetch,
+                    # Forward the attachment loader and vision model config. Without them, the
+                    # recursive sub-batches reset them to None, causing fact extraction to skip
+                    # resolving inline attachment placeholders into prompt blocks (leaving raw
+                    # placeholders in the prompt) and dropping multimodal vision routing.
+                    attachment_loader=attachment_loader,
+                    fact_filter=fact_filter,
+                    vlm_config=vlm_config,
                 )
                 # Returned rather than merged in place: the groups may run concurrently, and the
                 # usage totals are not safe to accumulate from several tasks at once. The driver
@@ -1696,12 +1983,13 @@ async def retain_batch(
     # ``ConcurrentAppendConflict`` and the gate in ``_streaming_retain_batch``.
     # ``_APPEND_BASE_ABSENT`` distinguishes "read a document that wasn't there"
     # from "not an append", which None alone cannot express.
+    #
+    # The same hash is what serializes appends on a store that owns its documents: there is no row
+    # to lock, so the store's write is a compare-and-set on it (``_append_expectation``).
     append_base_hash: str | None = None
-    # The store-side watermark for that same base — the token a conditional write uses to prove
-    # nothing landed in between. The content_hash gate above only covers stores that keep the
-    # document row in Postgres and can lock it; a store that owns the document store has no such
-    # row, so this is what serializes concurrent appends there.
-    append_base_watermark: int | None = None
+    # The stored body and the appended text, when this append became ONE item. Delta keeps the
+    # stored chunks as they are and re-cuts only the last one with the new text (#7212).
+    append_split: _AppendSplit | None = None
     is_append = update_mode == "append" and bool(effective_doc_id) and is_first_batch
 
     if is_append:
@@ -1721,9 +2009,7 @@ async def retain_batch(
         # restate them would erase every name the earlier turns gave. (A SQL bank merges them in
         # `sync_document_attachments` instead, so this stays empty there.)
         prior_filenames: dict[str, str] = base.attachment_filenames if base else {}
-        # Read WITH the base, not later: a watermark taken after the read would already include a
-        # writer that beat us, and the guard would pass while the base was stale.
-        append_base_watermark = base.watermark if base else None
+        first = contents_dicts[0]
         if existing_text:
             # Prepend existing text as a new content item at the beginning.
             #
@@ -1734,17 +2020,35 @@ async def retain_batch(
             # `strategy` that way (#4590); the same list in `merged_item` below also dropped the
             # caller's `entities`, which that branch is the only carrier of. `{**item, "content":
             # ...}` is how the oversized-item splitter already re-slices an item, so the two agree.
-            first = contents_dicts[0]
             existing_content = cast(RetainContentDict, {**first, "content": existing_text})
             existing_content.pop("attachment_filenames", None)
             if prior_filenames:
                 # The stored document's names, not the new turn's: they describe the base text.
                 existing_content["attachment_filenames"] = prior_filenames
             contents_dicts = [existing_content, *contents_dicts]
-            # Collapse to the merged array when every part is one, so `original_text` stays valid
-            # JSON (#2409). `merge_json_array_parts` is the same function the splitter predicts an
-            # oversized append's body with, so the two cannot disagree about what this produces.
-            _merged_text = merge_json_array_parts([_item.get("content", "") for _item in contents_dicts])
+        if len(contents_dicts) > 1:
+            # Collapse the parts into ONE item. A JSON array when every part is one, so
+            # `original_text` stays valid JSON (#2409). `merge_json_array_parts` is the same function
+            # the splitter predicts an oversized append's body with, so the two cannot disagree
+            # about what this produces.
+            # Runs with no stored body too: queued appends to a document that does not exist yet
+            # are folded into this one call (`engine/retain/fold.py`); without merging here
+            # their parts were newline-joined into `[...]\n[...]`.
+            _parts = [_item.get("content", "") for _item in contents_dicts]
+            _merged_text = merge_json_array_parts(_parts)
+            # NOT for a slice of an oversized item (`full_document_body` set): a slice can be a piece
+            # of one huge message, not a JSON array, and "\n"-joining it onto a stored JSON
+            # conversation makes the whole body invalid JSON. It then chunks as prose, no stored
+            # chunk matches, and delta re-extracts the entire document (#6766). Kept as its own
+            # item, the stored body chunks exactly as before and only the slice's chunks are new,
+            # which is also the count the splitter's chunk offsets already assume.
+            if _merged_text is None and full_document_body is None and _same_fields_but_content(contents_dicts):
+                # Plain text and JSONL too (#6293): ONE item with the very body join_document_parts
+                # stores, so this append is chunked the way the next append re-chunks the stored
+                # body. As two items, the new text started its own chunks apart from the stored
+                # tail, and the next append shifted all their boundaries and re-extracted them.
+                # Items whose other fields differ (tags, metadata, timestamps) keep their own.
+                _merged_text = join_document_parts(_parts)
             if _merged_text is not None:
                 merged_item = cast(RetainContentDict, {**first, "content": _merged_text})
                 merged_filenames: dict[str, str] = {}
@@ -1753,8 +2057,12 @@ async def retain_batch(
                 if merged_filenames:
                     merged_item["attachment_filenames"] = merged_filenames
                 contents_dicts = [merged_item]
-            # Rebuild contents list to match
-            contents = _build_contents(contents_dicts, document_tags)
+                if existing_text and full_document_body is None:
+                    append_split = _AppendSplit(stored_body=existing_text, tail=join_document_parts(_parts[1:]))
+            if existing_text or _merged_text is not None:
+                # Rebuild contents list to match
+                contents = _build_contents(contents_dicts, document_tags, bank_timezone(config))
+        if existing_text:
             log_buffer.append(
                 f"[append] Prepended {len(existing_text):,} chars from existing document {effective_doc_id}"
             )
@@ -1773,7 +2081,7 @@ async def retain_batch(
     # inside each batch TXN (see _run_mini_batch_db_work).
     # A store that owns its documents answers None without a read: it has no SQL `documents` row,
     # and what actually serializes writers for such a bank is its own compare-and-set
-    # (`put_document(expect_watermark=...)`), which is the same thing the comment above defers to
+    # (`put_document(expect_content_hash=...)`), which is the same thing the comment above defers to
     # when it calls this best-effort. `conn` is the pool, so only Postgres acquires a connection.
     from ..memories import get_memories as _get_memories_stale
 
@@ -1848,33 +2156,40 @@ async def retain_batch(
 
     _delta_provider = _get_memories_delta()
     if not force_reextract and attempts_delta_retain(_delta_provider, bank_id, is_first_batch):
-        delta_result = await _try_delta_retain(
-            pool,
-            embeddings_model,
-            llm_config,
-            entity_resolver,
-            format_date_fn,
-            bank_id,
-            contents_dicts,
-            contents,
-            config,
-            effective_doc_id,
-            fact_type_override,
-            document_tags,
-            log_buffer,
-            start_time,
-            operation_id,
-            schema,
-            outbox_callback,
-            db_semaphore,
-            document_prefetch=document_prefetch,
-            full_document_body=full_document_body,
-            delta_full_body=_delta_full_body,
-            append_base_hash=append_base_hash,
-            attachment_loader=attachment_loader,
-            vlm_config=vlm_config,
-        )
+        with track_observation_changes() as delta_changes:
+            delta_result = await _try_delta_retain(
+                pool,
+                embeddings_model,
+                llm_config,
+                entity_resolver,
+                format_date_fn,
+                bank_id,
+                contents_dicts,
+                contents,
+                config,
+                effective_doc_id,
+                fact_type_override,
+                document_tags,
+                log_buffer,
+                elapsed_start,
+                operation_id,
+                schema,
+                outbox_callback,
+                db_semaphore,
+                document_prefetch=document_prefetch,
+                full_document_body=full_document_body,
+                delta_full_body=_delta_full_body,
+                document_body_hash=document_body_hash,
+                append_base_hash=append_base_hash,
+                append_split=append_split,
+                attachment_loader=attachment_loader,
+                fact_filter=fact_filter,
+                vlm_config=vlm_config,
+            )
         if delta_result is not None:
+            await _record_retain_event(
+                pool, bank_id, effective_doc_id, update_mode, force_reextract, operation_id, delta_result, delta_changes
+            )
             return _align_result(delta_result)
 
     # --- Always use the streaming pipeline (producer-consumer batching) ---
@@ -1923,41 +2238,45 @@ async def retain_batch(
         f"{num_batches} batch{'es' if num_batches != 1 else ''}"
     )
 
-    result = await _streaming_retain_batch(
-        pool=pool,
-        embeddings_model=embeddings_model,
-        llm_config=llm_config,
-        entity_resolver=entity_resolver,
-        format_date_fn=format_date_fn,
-        bank_id=bank_id,
-        contents_dicts=contents_dicts,
-        contents=contents,
-        config=config,
-        document_id=effective_doc_id,
-        is_first_batch=is_first_batch,
-        fact_type_override=fact_type_override,
-        document_tags=document_tags,
-        log_buffer=log_buffer,
-        start_time=start_time,
-        all_pre_chunks=all_pre_chunks,
-        chunk_to_content=chunk_to_content,
-        chunk_batch_size=chunk_batch_size,
-        operation_id=operation_id,
-        schema=schema,
-        outbox_callback=outbox_callback,
-        db_semaphore=db_semaphore,
-        full_document_body=full_document_body,
-        document_body_hash=document_body_hash,
-        chunk_index_offset=chunk_index_offset,
-        body_accum=body_accum,
-        retain_session=retain_session,
-        document_prefetch=document_prefetch,
-        progress_callback=progress_callback,
-        append_base_hash=append_base_hash,
-        append_base_watermark=append_base_watermark,
-        force_reextract=force_reextract,
-        attachment_loader=attachment_loader,
-        vlm_config=vlm_config,
+    with track_observation_changes() as stream_changes:
+        result = await _streaming_retain_batch(
+            pool=pool,
+            embeddings_model=embeddings_model,
+            llm_config=llm_config,
+            entity_resolver=entity_resolver,
+            format_date_fn=format_date_fn,
+            bank_id=bank_id,
+            contents_dicts=contents_dicts,
+            contents=contents,
+            config=config,
+            document_id=effective_doc_id,
+            is_first_batch=is_first_batch,
+            fact_type_override=fact_type_override,
+            document_tags=document_tags,
+            log_buffer=log_buffer,
+            start_time=elapsed_start,
+            all_pre_chunks=all_pre_chunks,
+            chunk_to_content=chunk_to_content,
+            chunk_batch_size=chunk_batch_size,
+            operation_id=operation_id,
+            schema=schema,
+            outbox_callback=outbox_callback,
+            db_semaphore=db_semaphore,
+            full_document_body=full_document_body,
+            document_body_hash=document_body_hash,
+            chunk_index_offset=chunk_index_offset,
+            body_accum=body_accum,
+            retain_session=retain_session,
+            document_prefetch=document_prefetch,
+            progress_callback=progress_callback,
+            append_base_hash=append_base_hash,
+            force_reextract=force_reextract,
+            attachment_loader=attachment_loader,
+            fact_filter=fact_filter,
+            vlm_config=vlm_config,
+        )
+    await _record_retain_event(
+        pool, bank_id, effective_doc_id, update_mode, force_reextract, operation_id, result, stream_changes
     )
     return _align_result(result)
 
@@ -1993,7 +2312,7 @@ async def _run_final_semantic_ann(
     from ..memories import get_memories
 
     store = get_memories()
-    load_start = time.time()
+    load_start = time.perf_counter()
     async with acquire_with_retry(pool) as conn:
         rows = await store.unit_embeddings(conn=conn, fq_table=fq_table, bank_id=bank_id, unit_ids=unit_ids)
 
@@ -2017,7 +2336,7 @@ async def _run_final_semantic_ann(
             ann_fact_types.append(unit_map[uid][1])
 
     log_buffer.append(
-        f"[streaming] Final ANN: loaded {len(ann_unit_ids)} units with embeddings in {time.time() - load_start:.3f}s"
+        f"[streaming] Final ANN: loaded {len(ann_unit_ids)} units with embeddings in {time.perf_counter() - load_start:.3f}s"
     )
 
     if not ann_unit_ids:
@@ -2037,7 +2356,7 @@ async def _run_final_semantic_ann(
         chunk_ftypes = ann_fact_types[chunk_start:chunk_end]
 
         async with ann_semaphore:
-            t0 = time.time()
+            t0 = time.perf_counter()
             async with acquire_with_retry(pool) as conn:
                 ann_links = await store.compute_semantic_links_ann(
                     conn=conn,
@@ -2054,7 +2373,7 @@ async def _run_final_semantic_ann(
                 chunk_link_counts[chunk_idx] = len(ann_links)
             logger.info(
                 f"[streaming] Final ANN chunk {chunk_idx + 1}/{num_chunks}: "
-                f"{len(ann_links)} links in {time.time() - t0:.3f}s"
+                f"{len(ann_links)} links in {time.perf_counter() - t0:.3f}s"
             )
 
     await asyncio.gather(*[_process_ann_chunk(i) for i in range(num_chunks)])
@@ -2078,7 +2397,7 @@ async def _store_document_bodies(
     content_hash: str | None = None,
     retain_params: dict | None = None,
     chunk_index_offset: int = 0,
-    expect_watermark: int | None = None,
+    expect_content_hash: str | None = None,
     attachment_filenames: dict[str, str] | None = None,
 ) -> None:
     """Route a document's bulky bodies — its extracted text and ordered chunk texts — to the
@@ -2126,23 +2445,26 @@ async def _store_document_bodies(
     if content_hash is None:
         _sanitized = fact_extraction._sanitize_text(combined_content) or ""
         content_hash = hashlib.sha256(_sanitized.encode()).hexdigest()
-    # `expect_watermark` makes this a compare-and-set (the append case: the body being written was
-    # derived from the stored one). The store reports a lost race as `StoreWriteConflict`, which is
-    # exactly the retain-level `ConcurrentAppendConflict` the caller already knows how to redo —
-    # the Postgres path raises it from its own document-row gate. Translating here keeps the two
-    # stores' append semantics the same instead of one of them being last-writer-wins.
+    # `expect_content_hash` makes this a compare-and-set on the document (the append case: the body
+    # being written was derived from the stored one). The store reports a lost race as
+    # `StoreWriteConflict`, which is exactly the retain-level `ConcurrentAppendConflict` the caller
+    # already knows how to redo — the Postgres path raises it from its own document-row gate.
+    # Translating here keeps the two stores' append semantics the same instead of one of them being
+    # last-writer-wins.
     try:
         await store.put_document(
             bank_id=bank_id,
             document_id=document_id,
             content_hash=content_hash,
-            # Honour store_document_text: when a deployment opts out of keeping the full text,
-            # only the chunk texts (needed for citation) go to the store, not the whole body.
+            # Honour the bank's store_document_text on the body AND the chunks, as the SQL path
+            # does: a bank that keeps no text keeps none, and the store still records each chunk's
+            # hash so delta retain can diff a re-send against it (#6249).
             original_text=combined_content if config.store_document_text else None,
             chunk_texts=list(chunk_texts),
+            keep_chunk_text=config.store_document_text,
             tags=list(merged_tags or []),
             metadata=document_record_metadata(retain_params, attachment_filenames),
-            expect_watermark=expect_watermark,
+            expect_content_hash=expect_content_hash,
         )
     except StoreWriteConflict as e:
         raise ConcurrentAppendConflict(str(e)) from e
@@ -2174,7 +2496,7 @@ class DocumentBodyMeta:
     merged_tags: list[str] | None
     config: Any
     retain_params: dict | None
-    expect_watermark: int | None
+    expect_content_hash: str | None
     attachment_filenames: dict[str, str] | None = None
 
 
@@ -2254,7 +2576,7 @@ async def _document_body_write_args(acc: DocumentBodyAccumulator, document_id: s
             attachment_filenames=meta.attachment_filenames,
             # The append CAS belongs to the write derived from the stored base, which is the first
             # one this retain issues; later flushes build on what it wrote.
-            expect_watermark=meta.expect_watermark if acc.flushed_bytes == 0 else None,
+            expect_content_hash=meta.expect_content_hash if acc.flushed_bytes == 0 else None,
             # The accumulator holds the document from index 0, so the write needs no offset — it
             # IS the prefix, which is what `put_document` wants.
             chunk_index_offset=0,
@@ -2304,10 +2626,10 @@ async def flush_document_bodies(body_accum: dict[str, DocumentBodyAccumulator]) 
         args = await _document_body_write_args(acc, document_id, force=True)
         if args is None:
             continue
-        # A guarded write cannot share a batch's single precondition (the guard is on the
-        # namespace's WAL head, and a batch carries one), and a bank whose documents live in SQL
-        # has no batch call to make. Both go the single-document route.
-        if args["expect_watermark"] is not None or not store.store_owned_for(args["bank_id"]):
+        # A guarded write goes alone, so a lost race fails only its own document rather than the
+        # batch it would share one entry with; and a bank whose documents live in SQL has no batch
+        # call to make. Both go the single-document route.
+        if args["expect_content_hash"] is not None or not store.store_owned_for(args["bank_id"]):
             await _store_document_bodies(**args)
             continue
         batch.append(args)
@@ -2331,6 +2653,7 @@ async def flush_document_bodies(body_accum: dict[str, DocumentBodyAccumulator]) 
                     "content_hash": a["content_hash"] or "",
                     "original_text": (a["combined_content"] if a["config"].store_document_text else None),
                     "chunk_texts": a["chunk_texts"],
+                    "keep_chunk_text": a["config"].store_document_text,
                     "tags": list(a["merged_tags"] or []),
                     "metadata": document_record_metadata(a["retain_params"], a["attachment_filenames"]),
                 }
@@ -2342,6 +2665,55 @@ async def flush_document_bodies(body_accum: dict[str, DocumentBodyAccumulator]) 
 # ---------------------------------------------------------------------------
 # Streaming chunk batching
 # ---------------------------------------------------------------------------
+
+
+@dataclass
+class _PriorChunkDates:
+    """When each of a document's chunk texts was first retained, read before a re-extraction."""
+
+    #: chunk content hash -> earliest ``mentioned_at`` of the facts that chunk produced
+    by_hash: dict[str, datetime]
+    #: For a chunk whose text matches no stored one: the newest stored date when the body itself is
+    #: unchanged (a re-chunk — all of it was there by then), else None (it may be new content).
+    fallback: datetime | None
+
+    def for_chunk(self, chunk_hash: str) -> datetime | None:
+        return self.by_hash.get(chunk_hash, self.fallback)
+
+
+async def _load_prior_chunk_dates(pool: Any, bank_id: str, document_id: str, new_content_hash: str) -> _PriorChunkDates:
+    """Read the stored chunks and facts of ``document_id`` into a :class:`_PriorChunkDates`."""
+    from ..memories import get_memories
+
+    store = get_memories()
+
+    async def _read(conn: Any) -> _PriorChunkDates:
+        chunks = await store.load_existing_chunks(
+            conn=conn, fq_table=fq_table, bank_id=bank_id, document_id=document_id
+        )
+        if not chunks:
+            return _PriorChunkDates(by_hash={}, fallback=None)
+        hash_by_chunk_id = {c.chunk_id: c.content_hash for c in chunks if c.content_hash}
+        memories = await store.scan_all_memories(
+            conn=conn, fq_table=fq_table, bank_id=bank_id, document_id=document_id, fact_types=["experience", "world"]
+        )
+        by_hash: dict[str, datetime] = {}
+        for memory in memories:
+            chunk_hash = hash_by_chunk_id.get(memory.chunk_id or "")
+            if chunk_hash and memory.mentioned_at is not None:
+                known = by_hash.get(chunk_hash)
+                by_hash[chunk_hash] = memory.mentioned_at if known is None else min(known, memory.mentioned_at)
+        stored_hash = await store.current_document_hash(
+            backend=pool, fq_table=fq_table, bank_id=bank_id, document_id=document_id
+        )
+        fallback = max(by_hash.values()) if by_hash and stored_hash == new_content_hash else None
+        return _PriorChunkDates(by_hash=by_hash, fallback=fallback)
+
+    # A store that owns its memories reads without a SQL connection (see `memory_ids_for_chunks`).
+    if store.store_owned_for(bank_id):
+        return await _read(None)
+    async with acquire_with_retry(pool) as conn:
+        return await _read(conn)
 
 
 async def _streaming_retain_batch(
@@ -2375,9 +2747,9 @@ async def _streaming_retain_batch(
     document_prefetch: "dict[str, dict] | asyncio.Task | None" = None,
     progress_callback: "Callable[..., Awaitable[None]] | None" = None,
     append_base_hash: str | None = None,
-    append_base_watermark: int | None = None,
     force_reextract: bool = False,
     attachment_loader: "RetainAttachmentLoader | None" = None,
+    fact_filter: "RetainFactFilter | None" = None,
     vlm_config: "LLMConfig | None" = None,
 ) -> RetainBatchResult:
     """
@@ -2479,6 +2851,16 @@ async def _streaming_retain_batch(
     except Exception:
         pass  # If we can't load, just process all chunks
 
+    # A full re-extraction deletes every fact of the document and extracts it again. Content the
+    # caller sent without a timestamp is dated "now", so facts first stated months ago came back
+    # as recent as the latest correction (#6783). Read when each chunk's text was first retained
+    # before the first batch deletes it, and extract an unchanged chunk under that date.
+    # ponytail: first sub-batch only — later slices of an oversized item run after the old facts
+    # are gone and keep "now"; carry the map across slices if that case matters.
+    prior_dates: _PriorChunkDates | None = None
+    if is_first_batch and not is_recovery and any(c.event_date_defaulted for c in contents):
+        prior_dates = await _load_prior_chunk_dates(pool, bank_id, effective_doc_id, new_content_hash)
+
     # ---------------------------------------------------------------------------
     # Document tracking is DEFERRED to the first consumer batch TXN.
     # ---------------------------------------------------------------------------
@@ -2524,6 +2906,9 @@ async def _streaming_retain_batch(
                     facts=[],
                     tags=list(merged_tags or []),
                     metadata=document_record_metadata(retain_params, _attachment_filenames_for(contents)),
+                    # The append's base, on the part from the sub-batch that read it; the session
+                    # guards every later write of the document on what it wrote itself.
+                    expect_content_hash=_append_expectation(append_base_hash) if is_first_batch else None,
                 )
             )
     elif body_accum is not None and effective_doc_id and get_memories().store_owned_for(bank_id):
@@ -2544,7 +2929,7 @@ async def _streaming_retain_batch(
                 merged_tags=merged_tags,
                 config=config,
                 retain_params=retain_params,
-                expect_watermark=append_base_watermark,
+                expect_content_hash=_append_expectation(append_base_hash),
                 attachment_filenames=_attachment_filenames_for(contents),
             )
         await _flush_document_body(acc, effective_doc_id, force=False)
@@ -2562,7 +2947,7 @@ async def _streaming_retain_batch(
             # An append derives the new body from the stored one, so its write is conditional on
             # that base still being current. Only the first sub-batch carries it: it is the one
             # that read the base, and the later sub-batches build on what it just wrote.
-            expect_watermark=append_base_watermark if is_first_batch else None,
+            expect_content_hash=_append_expectation(append_base_hash) if is_first_batch else None,
             # `all_pre_chunks` is THIS sub-batch's chunks; the offset is where they sit in the
             # document, and is what lets the store keep the earlier sub-batches' chunks instead of
             # being handed one slice as if it were the whole document. The delta path's two calls
@@ -2612,6 +2997,11 @@ async def _streaming_retain_batch(
 
     # Shared mutable state for the producer to report skipped chunks and usage
     producer_error: list[BaseException] = []
+    # Content + context tokens of the chunks the producer actually sent to extraction, for the
+    # processed-content-tokens signal. Only filled in recovery mode, which is the only mode where
+    # chunks are skipped and so the only one where the number means anything. See the return at
+    # the end of this function.
+    extracted_content_tokens: list[int] = [0]
     # Set to True by _run_mini_batch_db_work when a concurrent request takes
     # over the document (content_hash mismatch). The consumer checks this and
     # stops processing further batches.
@@ -2653,23 +3043,43 @@ async def _streaming_retain_batch(
     # attribution, so texts from different banks must not share a request.
     coalescing_embedder = CoalescingEmbedder(embeddings_model)
 
+    # Each chunk's place in its own content item, for the prompt's "Chunk: i/n" line (#7305).
+    # A slice of an oversized document (`full_document_body` set) continues the document's numbering
+    # from `chunk_index_offset`, but its total is unknown: the slices are cut one at a time.
+    is_slice = full_document_body is not None
+    content_chunk_count: Counter[int] = Counter(chunk_to_content)
+    seen_per_content: Counter[int] = Counter()
+    chunk_position: list[int] = []
+    for content_idx in chunk_to_content:
+        chunk_position.append(seen_per_content[content_idx] + (chunk_index_offset if is_slice else 0))
+        seen_per_content[content_idx] += 1
+
     # ---- LLM Producer ----
     # Fires all chunk extractions as concurrent tasks (bounded by the LLM
     # semaphore inside fact_extraction to 32 concurrent).  As each completes
     # it pushes the enriched result into the queue for the DB consumer.
     async def _llm_producer() -> None:
-        async def _extract_one(global_idx: int, chunk_text: str) -> None:
+        async def _extract_one(global_idx: int, chunk_text: str, before: str, after: str) -> None:
             source = contents[chunk_to_content[global_idx]] if contents else _default_content
+            event_date = source.event_date
+            if prior_dates is not None and source.event_date_defaulted and event_date is not None:
+                first_retained = prior_dates.for_chunk(chunk_storage.compute_chunk_hash(chunk_text))
+                if first_retained is not None:
+                    event_date = first_retained.astimezone(event_date.tzinfo)
             content = RetainContent(
                 content=chunk_text,
                 context=source.context,
-                event_date=source.event_date,
+                event_date=event_date,
                 metadata=source.metadata,
                 entities=source.entities,
                 resolve_entities=source.resolve_entities,
                 tags=source.tags,
                 attachment_filenames=source.attachment_filenames,
                 observation_scopes=source.observation_scopes,
+                context_before=before,
+                context_after=after,
+                document_chunk_index=chunk_position[global_idx],
+                document_chunk_count=None if is_slice else content_chunk_count[chunk_to_content[global_idx]],
             )
             # Attribute this chunk's extraction LLM call to its document, so the
             # trace row carries document_id (a document accrues one such trace
@@ -2691,7 +3101,9 @@ async def _streaming_retain_batch(
                     operation_id,
                     schema,
                     attachment_loader=attachment_loader,
+                    fact_filter=fact_filter,
                     vlm_config=vlm_config,
+                    document_id=effective_doc_id,
                 )
             finally:
                 reset_call_metadata(meta_token)
@@ -2712,26 +3124,45 @@ async def _streaming_retain_batch(
 
         tasks: list[asyncio.Task] = []
         skipped_total = 0
+        # The neighbours a chunk is extracted with (#6645), from the same content item only; the
+        # prompt trims them. The list entries are freed as the loop and the tasks go, so the
+        # previous chunk is kept here before its entry is cleared.
+        with_context = config.retain_chunk_context_tokens > 0
+        previous_chunk = ""
         try:
             for i, chunk_text in enumerate(all_pre_chunks):
+                same_item_before = i > 0 and chunk_to_content[i - 1] == chunk_to_content[i]
+                same_item_after = i + 1 < len(all_pre_chunks) and chunk_to_content[i + 1] == chunk_to_content[i]
+                before = previous_chunk if with_context and same_item_before else ""
+                after = all_pre_chunks[i + 1] if with_context and same_item_after else ""
+                previous_chunk = chunk_text
                 chunk_hash = chunk_storage.compute_chunk_hash(chunk_text)
                 if chunk_hash in existing_chunk_hashes:
                     # Memory: skipped chunks aren't needed either.
                     all_pre_chunks[i] = ""
                     skipped_total += 1
                     continue
-                tasks.append(asyncio.create_task(_extract_one(i, chunk_text)))
+                if is_recovery:
+                    # Counted the way the delta path counts (`_count_delta_content_tokens`): the
+                    # chunk's text plus the context it is extracted with. Skipped outside recovery
+                    # so a first retain does not tokenize the whole body again for a number the
+                    # return below throws away.
+                    source = contents[chunk_to_content[i]] if contents else _default_content
+                    extracted_content_tokens[0] += count_tokens(chunk_text) + count_tokens(source.context or "")
+                tasks.append(asyncio.create_task(_extract_one(i, chunk_text, before, after)))
 
             if skipped_total > 0:
                 log_buffer.append(
                     f"[streaming] Producer: skipped {skipped_total}/{total_chunks} already-committed chunks"
                 )
 
-            # Wait for all extractions; collect exceptions
-            results = await asyncio.gather(*tasks, return_exceptions=True)
-            for r in results:
-                if isinstance(r, BaseException):
-                    producer_error.append(r)
+            # Stop at the first failed chunk. The consumer commits nothing once
+            # `producer_error` is set (#5589), so the remaining extractions would be
+            # spend on results that are thrown away; the `finally` below cancels them.
+            try:
+                await asyncio.gather(*tasks)
+            except Exception as exc:
+                producer_error.append(exc)
 
             # Signal the consumer that production is done
             await chunk_queue.put(None)
@@ -2789,10 +3220,13 @@ async def _streaming_retain_batch(
                 logger.debug("retain chunk-progress write failed", exc_info=True)
 
         while True:
-            item = await chunk_queue.get()
+            # With an open batch, also wake when the producer blocks on the budget: that batch
+            # may be what it is waiting on, and it can't send the next item until it is
+            # written (#5296).
+            item = await memory_budget.next_item_or_producer_waiting(chunk_queue) if batch else await chunk_queue.get()
             if item is None:
                 # Process any remaining items
-                if batch and not pipeline_aborted[0]:
+                if batch and not pipeline_aborted[0] and not producer_error:
                     await _process_db_batch(
                         batch,
                         consumer_batch_idx,
@@ -2805,19 +3239,26 @@ async def _streaming_retain_batch(
                 batch_bytes = 0
                 break
 
-            batch.append(item)
-            batch_bytes += reserved_by_chunk.get(item[0], 0)
+            producer_waiting = item is PRODUCER_WAITING
+            if not producer_waiting:
+                batch.append(item)
+                batch_bytes += reserved_by_chunk.get(item[0], 0)
 
-            # Write on whichever comes first: the configured chunk count, or an open batch
-            # heavy enough that holding more would crowd out the producer (#3756). The
+            # Write on whichever comes first: the configured chunk count, an open batch
+            # heavy enough that holding more would crowd out the producer (#3756), or a
+            # producer already blocked on the budget with nothing left queued (#5296). The
             # count alone let a batch of fact-dense chunks grow far past any memory a
             # worker was sized for.
-            if len(batch) >= chunk_batch_size or memory_budget.should_flush(batch_bytes):
-                if pipeline_aborted[0]:
-                    # Another request took over the document — discard this batch
+            if producer_waiting or len(batch) >= chunk_batch_size or memory_budget.should_flush(batch_bytes):
+                if pipeline_aborted[0] or producer_error:
+                    # Another request took over the document, or a chunk failed to
+                    # extract — discard this batch. Committing after a failed chunk
+                    # replaces the document (its first write deletes the previous
+                    # memories) with a version the retain is about to report as
+                    # failed (#5589).
                     log_buffer.append(
                         f"[streaming] Consumer: discarding batch of {len(batch)} chunks "
-                        f"(pipeline aborted due to concurrent takeover)"
+                        f"({'a chunk failed to extract' if producer_error else 'pipeline aborted due to concurrent takeover'})"
                     )
                     _release_batch(batch)
                     batch = []
@@ -2984,12 +3425,16 @@ async def _streaming_retain_batch(
             f"processing {len(batch_extracted)} facts from {len(batch)} chunks"
         )
 
+        log_len_before_write = len(log_buffer)
+
         async def _run_mini_batch_db_work() -> None:
             # Allow clearing combined_content after the doc-tracking call so
             # subsequent batches don't carry the per-document text in memory.
             nonlocal combined_content
+            # Runs again after a deadlock: drop what the rolled-back attempt logged.
+            del log_buffer[log_len_before_write:]
             entity_resolver.discard_pending_stats()
-            mb_start = time.time()
+            mb_start = time.perf_counter()
 
             # Phase 1 — Entity Resolution only (no ANN — deferred to Phase 3). A store that resolves
             # and mints entities itself (server-side, ``store_owned``) skips the Postgres
@@ -2997,7 +3442,7 @@ async def _streaming_retain_batch(
             from ..memories import get_memories as _get_memories_p1
 
             _store_owned = _get_memories_p1().store_owned_for(bank_id)
-            p1_start = time.time()
+            p1_start = time.perf_counter()
             phase1 = await _pre_resolve_phase1(
                 pool,
                 entity_resolver,
@@ -3010,7 +3455,7 @@ async def _streaming_retain_batch(
                 skip_entity_resolution=_store_owned,
             )
 
-            logger.info(f"[streaming] Phase 1 (entity resolution): {time.time() - p1_start:.3f}s")
+            logger.info(f"[streaming] Phase 1 (entity resolution): {time.perf_counter() - p1_start:.3f}s")
 
             # Phase 2 — Write transaction
             # -----------------------------------------------------------------
@@ -3033,7 +3478,7 @@ async def _streaming_retain_batch(
             #      that previously allowed interleaving.
             # -----------------------------------------------------------------
 
-            p2_start = time.time()
+            p2_start = time.perf_counter()
             batch_result_ids = None
 
             # A store that owns its whole retain writes the batch in ONE server-side call and
@@ -3144,6 +3589,8 @@ async def _streaming_retain_batch(
                         document_id=effective_doc_id,
                     )
 
+                    # True once this transaction has cleared the document: then nothing is committed yet.
+                    document_cleared = False
                     if not doc_tracking_done[0]:
                         # Append compare-and-swap, under the row lock and before any write: an
                         # append that lost its read-modify-write race must abort here rather than
@@ -3180,11 +3627,7 @@ async def _streaming_retain_batch(
                                 attachment_filenames=_attachment_filenames_for(contents),
                             )
                             log_buffer.append(f"[streaming] Document {effective_doc_id} tracked (full content)")
-                        doc_tracking_done[0] = True
-                        # Memory: combined_content is no longer needed after
-                        # this first-batch tracking call. Release it so the
-                        # remaining consumer batches don't pin the string.
-                        combined_content = ""
+                            document_cleared = True
                     else:
                         # --- Later batches: verify we still own the document ---
                         # If another request took over (cascade-deleted our doc and
@@ -3208,8 +3651,41 @@ async def _streaming_retain_batch(
                             pipeline_aborted[0] = True
                             return
 
+                    # --- Same content, written by another run: store each chunk once ---
+                    # A second retain of this exact content (a client retry, a task run again
+                    # while the first is still writing) passes the hash check above, so the two
+                    # interleave. A chunk commits in the same transaction as its facts, so a chunk
+                    # already stored with our text already has its facts: drop it from this batch.
+                    # Whichever run reaches a chunk first writes it, so the document ends complete
+                    # once the run that last cleared it finishes (#6337). Only this Postgres write
+                    # needs it: a store-owned bank writes a retain in one atomic call.
+                    if batch_chunk_meta and not document_cleared:
+                        committed = {
+                            c.chunk_index: c.content_hash
+                            for c in await _ext_provider.load_existing_chunks(
+                                conn=conn,
+                                fq_table=fq_table,
+                                bank_id=bank_id,
+                                document_id=effective_doc_id,
+                                chunk_indices=[cm.chunk_index for cm in batch_chunk_meta],
+                            )
+                        }
+                        dropped = {
+                            cm.chunk_index
+                            for cm in batch_chunk_meta
+                            if committed.get(cm.chunk_index) == chunk_storage.compute_chunk_hash(cm.chunk_text)
+                        }
+                        if dropped:
+                            phase1 = _drop_committed_chunks(
+                                dropped, batch_chunk_meta, batch_extracted, batch_processed, phase1, entity_resolver
+                            )
+                            log_buffer.append(
+                                f"[streaming] {len(dropped)} chunks already stored by a concurrent retain "
+                                f"of the same content — skipped with their facts"
+                            )
+
                     # Store chunks with correct global indices
-                    step_start = time.time()
+                    step_start = time.perf_counter()
                     chunk_id_map = {}
                     if batch_chunk_meta:
                         chunk_id_map = await chunk_storage.store_chunks_batch(
@@ -3221,7 +3697,7 @@ async def _streaming_retain_batch(
                             store_document_text=config.store_document_text,
                         )
                         log_buffer.append(
-                            f"  Store chunks: {len(batch_chunk_meta)} chunks in {time.time() - step_start:.3f}s"
+                            f"  Store chunks: {len(batch_chunk_meta)} chunks in {time.perf_counter() - step_start:.3f}s"
                         )
 
                     # Map document_id and chunk_id to processed facts
@@ -3252,7 +3728,14 @@ async def _streaming_retain_batch(
                         ops=pool.ops,
                     )
 
-                logger.info(f"[streaming] Phase 2 (write transaction): {time.time() - p2_start:.3f}s")
+                logger.info(f"[streaming] Phase 2 (write transaction): {time.perf_counter() - p2_start:.3f}s")
+
+                # Only once the transaction committed: a deadlock rolls the tracking back,
+                # and the write runs again needing the full text.
+                if not doc_tracking_done[0]:
+                    doc_tracking_done[0] = True
+                    # Memory: the remaining consumer batches don't need the document text.
+                    combined_content = ""
 
                 # The write TXN above committed the transactional-outbox row in the
                 # same transaction as this batch's facts. Record it so the post-loop
@@ -3278,7 +3761,7 @@ async def _streaming_retain_batch(
 
             logger.info(
                 f"[streaming] Consumer batch {consumer_batch_idx + 1} total "
-                f"(excluding fire-and-forget): {time.time() - mb_start:.3f}s"
+                f"(excluding fire-and-forget): {time.perf_counter() - mb_start:.3f}s"
             )
 
             # Collect unit_ids from this batch
@@ -3286,11 +3769,17 @@ async def _streaming_retain_batch(
                 for content_ids in batch_result_ids:
                     all_unit_ids.extend(content_ids)
 
+        # A deadlock victim's transaction rolled back, nothing else: write again with the
+        # facts already extracted. Failing the task instead makes the worker's retry pay for
+        # the LLM extraction again (#7218). This write was retried on every transient error
+        # until 5aa3de601 dropped it, expecting sorted inserts to prevent deadlocks; lock-order
+        # cycles still happen (#7216, #7217). Timeouts stay with the task-level retry: retrying
+        # them in place right away added I/O to an already struggling database.
         if db_semaphore is not None:
             async with db_semaphore:
-                await _run_mini_batch_db_work()
+                await retry_with_backoff(_run_mini_batch_db_work, retry_if=is_deadlock)
         else:
-            await _run_mini_batch_db_work()
+            await retry_with_backoff(_run_mini_batch_db_work, retry_if=is_deadlock)
 
         # Memory: after DB write, clear the batch-local lists that hold extracted
         # facts and embedding vectors. These can be large (384 floats per fact ×
@@ -3449,32 +3938,15 @@ async def _streaming_retain_batch(
                     await outbox_callback(conn)
             outbox_fired[0] = True
 
-        # Mark facts as committed in operation metadata (crash recovery checkpoint)
-        if operation_id and all_unit_ids:
+        # Mark facts as committed in operation metadata (crash recovery checkpoint). Not for a
+        # retain session: it may buffer until `commit()`, so its facts are not durable here, and a
+        # retry trusting the checkpoint would skip a document whose facts were never written
+        # (#6099). The session commits once for the whole retain, so there is nothing to resume.
+        if operation_id and all_unit_ids and retain_session is None:
             try:
                 async with acquire_with_retry(pool) as conn:
-                    # Append effective_doc_id to the committed document set if not
-                    # already present, so multi-doc batches track each document
-                    # independently for crash recovery.
-                    await conn.execute(
-                        f"""
-                        UPDATE {fq_table("async_operations")}
-                        SET result_metadata = jsonb_set(
-                            result_metadata || $1::jsonb,
-                            '{{facts_committed_document_ids}}',
-                            CASE
-                                WHEN COALESCE(result_metadata->'facts_committed_document_ids', '[]'::jsonb) @> $2::jsonb
-                                    THEN result_metadata->'facts_committed_document_ids'
-                                ELSE COALESCE(result_metadata->'facts_committed_document_ids', '[]'::jsonb) || $2::jsonb
-                            END,
-                            true
-                        ),
-                        updated_at = now()
-                        WHERE operation_id = $3
-                        """,
-                        json.dumps({"facts_committed": True, "unit_ids_count": len(all_unit_ids)}),
-                        json.dumps([effective_doc_id]),
-                        uuid.UUID(operation_id),
+                    await _persist_facts_committed_checkpoint(
+                        conn, fq_table("async_operations"), operation_id, effective_doc_id, len(all_unit_ids)
                     )
                 log_buffer.append(f"[streaming] Checkpoint: {len(all_unit_ids)} facts committed, ANN pass next")
             except Exception:
@@ -3503,7 +3975,7 @@ async def _streaming_retain_batch(
 
     _derives_links_itself = _get_memories_ann().derives_semantic_links_internally_for(bank_id)
     if all_unit_ids and not pipeline_aborted[0] and not _derives_links_itself:
-        ann_start = time.time()
+        ann_start = time.perf_counter()
         try:
             await _run_final_semantic_ann(
                 pool,
@@ -3520,9 +3992,11 @@ async def _streaming_retain_batch(
                 f"(units may have been superseded by concurrent retain)",
                 exc_info=True,
             )
-        log_buffer.append(f"[streaming] Final ANN pass: {time.time() - ann_start:.3f}s for {len(all_unit_ids)} units")
+        log_buffer.append(
+            f"[streaming] Final ANN pass: {time.perf_counter() - ann_start:.3f}s for {len(all_unit_ids)} units"
+        )
 
-    total_time = time.time() - start_time
+    total_time = time.perf_counter() - start_time
     log_buffer.append(f"{'=' * 60}")
     if pipeline_aborted[0]:
         log_buffer.append(
@@ -3543,10 +4017,25 @@ async def _streaming_retain_batch(
     # Map all unit_ids back to the original content items.
     # For streaming mode with a single document, all units belong to content 0.
     result_unit_ids = [all_unit_ids] + [[] for _ in contents[1:]]
-    # The streaming path doesn't compute per-chunk content-hash dedup in
-    # a way that lets us report a partial-processed tokens count — signal
-    # ``None`` so callers bill against the full submitted payload.
-    return RetainBatchResult(result_unit_ids, total_usage, None)
+    # processed_content_tokens: in recovery mode the producer classified every chunk against the
+    # hashes already committed for this content_hash, so what it sent to extraction is a real
+    # measurement — report it, the same quantity the delta path reports.
+    #
+    # Returning None here unconditionally made every re-retain of an oversized document report
+    # "no dedup signal" even though nothing was re-extracted. An oversized item is split into
+    # sub-batches; only the first may take the delta path, and the later ones land here, find their
+    # chunks committed and skip them. One None is contagious across sub-batches
+    # (`merge_processed_content_tokens`), so a caller that charges by this field charged the whole
+    # document again for every re-retain, however little of it had changed.
+    #
+    # The condition is `is_recovery`, not "some chunk was skipped": a sub-batch whose chunks all
+    # differ from the committed ones (the appended tail of a grown document) did extract all of
+    # them, and saying so is accurate, where one None would re-inflate the whole retain to the
+    # full submission. Outside recovery there is no per-chunk dedup at all, so None still means
+    # "bill the submitted payload", as before — that also covers every path that never reaches
+    # the producer.
+    processed_content_tokens: int | None = extracted_content_tokens[0] if is_recovery else None
+    return RetainBatchResult(result_unit_ids, total_usage, processed_content_tokens)
 
 
 # ---------------------------------------------------------------------------
@@ -3562,6 +4051,25 @@ class _ChunkDiff:
     changed: list[int]
     new: list[int]
     removed: list[int]
+
+
+def _delta_batches(indices: list[int], batch_size: int) -> list[list[int]]:
+    """Split a delta's chunks into the batches it commits one by one. Always at least one batch,
+    so a delta that only removes chunks still reaches the write that removes them."""
+    if batch_size <= 0 or len(indices) <= batch_size:
+        return [indices]
+    return [indices[i : i + batch_size] for i in range(0, len(indices), batch_size)]
+
+
+def _chunks_moved_since_plan(
+    stored: dict[int, str | None], planned: dict[int, str | None], written: dict[int, str]
+) -> list[int]:
+    """Chunk indices whose stored chunk hash is neither the one a delta planned against
+    (``planned``, the chunks it loaded) nor the one it is writing (``written``). An absent chunk
+    counts as ``None`` on every side."""
+    return sorted(
+        idx for idx in stored.keys() | planned.keys() if stored.get(idx) not in (planned.get(idx), written.get(idx))
+    )
 
 
 def _classify_chunk_diff(existing_by_index: dict[int, Any], new_hashes: dict[int, str]) -> _ChunkDiff:
@@ -3610,8 +4118,11 @@ async def _try_delta_retain(
     # `full_document_body`, which is what gets WRITTEN — the two are the same for a replacement and
     # deliberately not for an append.
     delta_full_body: str | None = None,
+    document_body_hash: str | None = None,
     append_base_hash: str | None = None,
+    append_split: "_AppendSplit | None" = None,
     attachment_loader: "RetainAttachmentLoader | None" = None,
+    fact_filter: "RetainFactFilter | None" = None,
     vlm_config: "LLMConfig | None" = None,
 ) -> RetainBatchResult | None:
     """
@@ -3630,9 +4141,8 @@ async def _try_delta_retain(
     #     `SELECT content_hash FROM documents ... FOR UPDATE`. A store-owned bank has no such row,
     #     so parallel appends each planned against the same base and overwrote each other — turns
     #     lost silently, every call returning success. Its place is taken by the store's own
-    #     compare-and-set: `put_document(expect_watermark=...)`, which must be the batch's FIRST
-    #     store write, because the guard is on the namespace's WAL head and this batch's own fact
-    #     writes move it.
+    #     compare-and-set: `put_document(expect_content_hash=...)` on the hash this delta planned
+    #     against, made the batch's FIRST store write so the fact writes after it are covered.
     #   * the document write itself. The delta path updates the document through
     #     `upsert_document_metadata`, which is SQL and writes nothing for such a bank, so the record
     #     would keep its pre-delta body. `_store_document_bodies` carries it instead.
@@ -3663,9 +4173,8 @@ async def _try_delta_retain(
     # changed; if it has, we fall back to streaming (which has full protection).
     #
     # A store that owns its documents answers with ONE record read instead of two: it carries the
-    # content hash, the text when asked for it, the chunk hashes, and the watermark the write below
-    # compare-and-sets against — all from the same record, since un-pairing the watermark from the
-    # hash is what the CAS exists to prevent. Such a store's retain also prefetches every
+    # content hash (which the write below compare-and-sets against), the text when asked for it,
+    # and the chunk hashes — all from the same record, so the plan and its precondition agree. Such a store's retain also prefetches every
     # document's record in one read; that answers here when no text is wanted (the prefetch
     # deliberately carries no bodies, so an append still reads its own). Absent from the prefetch
     # means the document does not exist — an answer, not a miss to retry.
@@ -3689,7 +4198,9 @@ async def _try_delta_retain(
             include_text=full_document_body is not None,
         )
     doc_hash_at_load = state.content_hash
-    doc_watermark_at_load = state.watermark  # None for SQL, which serializes on the documents row
+    # The document's tags before this retain rewrites them: a survivor's tag the document did not
+    # carry is its label projection, kept even if its group has left the config (#6336).
+    doc_tags_at_load = state.tags
     original_text_at_load = state.original_text
     existing_chunks = state.chunks
 
@@ -3723,15 +4234,44 @@ async def _try_delta_retain(
     # shapes where the caller could establish one, so the diff is taken against that and compares
     # like with like. It is None for an append, whose complete body is the already-prepended
     # `contents` — see the gate in `retain_batch`.
-    step_start = time.time()
-    _diff_contents = [RetainContent(content=delta_full_body)] if delta_full_body is not None else contents
-    new_chunks_with_contents = _chunk_contents_for_delta(_diff_contents, config)
-    log_buffer.append(
-        f"[delta] Chunked new content: {len(new_chunks_with_contents)} chunks in {time.time() - step_start:.3f}s"
+    step_start = time.perf_counter()
+    #
+    # An append whose stored chunks can be read keeps them as they are and re-cuts only the last
+    # one together with the new text (#7212). Re-cutting the whole body instead let any change to
+    # the chunker move every stored boundary, and the next append re-extracted most of the document.
+    frozen = (
+        await _frozen_append_chunks(
+            _delta_store, pool, bank_id, effective_doc_id, existing_chunks, append_split, config
+        )
+        if append_split is not None
+        else None
     )
+    if frozen is not None:
+        new_chunks_with_contents = frozen.texts
+    else:
+        _diff_contents = [RetainContent(content=delta_full_body)] if delta_full_body is not None else contents
+        new_chunks_with_contents = _chunk_contents_for_delta(_diff_contents, config)
+    # The re-cut last chunk holds text that was stored before this append. With no date on the item
+    # its facts would be dated now; give its pieces the date that chunk was first retained (#7212).
+    # ponytail: a piece mixing old and new text takes the OLD date, and the next append reads that
+    # date back, so every turn appended while the last chunk fills is dated when that chunk was
+    # first retained; date per turn if the gap matters.
+    recut_dates: dict[int, datetime] = {}
+    if frozen is not None and contents and contents[0].event_date_defaulted and contents[0].event_date is not None:
+        first_retained = await _first_retained_date(pool, bank_id, existing_chunks[-1].chunk_id)
+        if first_retained is not None:
+            first_retained = first_retained.astimezone(contents[0].event_date.tzinfo)
+            recut_dates = {idx: first_retained for idx in frozen.old_text_indices}
 
     existing_by_index = {c.chunk_index: c for c in existing_chunks}
-    new_hashes = {idx: chunk_storage.compute_chunk_hash(text) for idx, text in new_chunks_with_contents.items()}
+    new_hashes = (
+        frozen.hashes
+        if frozen is not None
+        else {idx: chunk_storage.compute_chunk_hash(text) for idx, text in new_chunks_with_contents.items()}
+    )
+    log_buffer.append(
+        f"[delta] Chunked new content: {len(new_hashes)} chunks in {time.perf_counter() - step_start:.3f}s"
+    )
 
     diff = _classify_chunk_diff(existing_by_index, new_hashes)
     unchanged_indices = diff.unchanged
@@ -3745,7 +4285,9 @@ async def _try_delta_retain(
         f"{len(removed_indices)} removed"
     )
 
-    if not unchanged_indices:
+    # A frozen append with no unchanged chunk is a one-chunk document: its plan is still exactly
+    # "re-cut the last chunk with the new text", so it stays on delta and keeps that chunk's date.
+    if not unchanged_indices and frozen is None:
         # `delta_full_body`, not `full_document_body`: this branch is the OVERSIZED REPLACEMENT
         # safety valve, and an append must not reach it. An append's `full_document_body` now
         # carries the complete body (stored base + tail), so it satisfies "strictly appends" by
@@ -3774,11 +4316,26 @@ async def _try_delta_retain(
                 full_document_body=full_document_body,
                 config=config,
                 expected_content_hash=doc_hash_at_load,
+                previous_document_tags=doc_tags_at_load,
             )
         logger.info(f"Delta retain: no unchanged chunks for {effective_doc_id}, falling back to full retain")
         return None
 
     chunks_to_process = changed_indices + new_indices
+
+    # The stored document already carries THIS body's hash, yet some of its chunks differ: a sliced
+    # retain of this exact body was interrupted part-way and this is its retry (#5485). Delta used to
+    # extract every unwritten chunk of the whole document in one step that committed only at the
+    # end, so the retry flooded the LLM queue and lost everything if it was interrupted too. Delta
+    # now commits in batches (#6394), but this retry still goes to the streaming path: its recovery
+    # probe matches this same hash and skips the committed chunks, resuming the interrupted retain
+    # slice by slice on the very path that wrote the partial copy.
+    if chunks_to_process and document_body_hash is not None and doc_hash_at_load == document_body_hash:
+        log_buffer.append(
+            f"[delta] Document {effective_doc_id} is a partially written copy of this body — "
+            f"resuming slice by slice instead of extracting {len(chunks_to_process)} chunks at once"
+        )
+        return None
 
     if not chunks_to_process and not removed_indices:
         # Nothing changed — just update document metadata/tags
@@ -3796,10 +4353,13 @@ async def _try_delta_retain(
             full_document_body=full_document_body,
             config=config,
             expected_content_hash=doc_hash_at_load,
+            previous_document_tags=doc_tags_at_load,
         )
 
     # Build content items for only the changed/new chunks
-    delta_contents, delta_chunk_map = _build_delta_contents(contents, new_chunks_with_contents, chunks_to_process)
+    delta_contents, delta_chunk_map = _build_delta_contents(
+        contents, new_chunks_with_contents, chunks_to_process, recut_dates
+    )
 
     # Only bail out to the metadata-only path when there is genuinely nothing to WRITE — not
     # merely nothing to EXTRACT. A re-retain that only DELETES content (drop the last section of
@@ -3824,6 +4384,7 @@ async def _try_delta_retain(
             full_document_body=full_document_body,
             config=config,
             expected_content_hash=doc_hash_at_load,
+            previous_document_tags=doc_tags_at_load,
         )
 
     # Freshness recheck BEFORE the (expensive) LLM extraction.
@@ -3842,7 +4403,7 @@ async def _try_delta_retain(
     # avoid burning LLM tokens on work a concurrent request already did.
     #
     # A store that owns its documents answers None without a read (`conn` is the pool), which
-    # skips the recheck: the compare-and-set on its watermark in the write is its backstop.
+    # skips the recheck: the compare-and-set on the document's hash in the write is its backstop.
     recheck_hash = await _delta_store.current_document_hash(
         backend=pool, fq_table=fq_table, bank_id=bank_id, document_id=effective_doc_id
     )
@@ -3879,6 +4440,8 @@ async def _try_delta_retain(
                 full_document_body=full_document_body,
                 config=config,
                 expected_content_hash=recheck_hash,
+                # No previous_document_tags: a concurrent retain moved the document after it was
+                # loaded, so those tags are stale — survivors keep the config-claimed label tags only.
             )
         log_buffer.append(
             f"[delta] Recheck: {len(recheck.changed) + len(recheck.new) + len(recheck.removed)} chunks still differ — "
@@ -3887,276 +4450,373 @@ async def _try_delta_retain(
         logger.info("\n" + "\n".join(log_buffer) + "\n")
         return None
 
-    # Extract facts and generate embeddings (shared pipeline). Attribute these
-    # extraction calls to the document so the delta re-retain's trace also binds
-    # to it (a document accrues one trace per full/delta retain).
-    from ..llm_trace import reset_call_metadata, set_call_metadata
-
-    meta_token = set_call_metadata({"document_id": effective_doc_id})
-    try:
-        embedded = await _extract_and_embed(
-            delta_contents,
-            llm_config,
-            config,
-            embeddings_model,
-            format_date_fn,
-            fact_type_override,
-            log_buffer,
-            pool,
-            operation_id,
-            schema,
-            attachment_loader=attachment_loader,
-            vlm_config=vlm_config,
-        )
-    finally:
-        reset_call_metadata(meta_token)
-    extracted_facts = embedded.extracted_facts
-    processed_facts = embedded.processed_facts
-    new_chunk_metadata = embedded.chunks
-    usage = embedded.usage
-
-    # Database transaction
-    result_unit_ids: list[list[str]] = []
-    log_buffer_pre_db = len(log_buffer)
-
-    async def _run_delta_db_work() -> bool:
-        """Write this delta. Returns False when the document moved underneath it.
-
-        The caller must translate False into "fall back to the streaming path" —
-        this used to be declared ``-> None`` with a bare ``return None`` on the
-        abort branch, so the guard logged that it was falling back while the
-        delta actually committed on top of the concurrent writer.
-        """
-        nonlocal result_unit_ids
-        del log_buffer[log_buffer_pre_db:]
-        for pf in processed_facts:
-            pf.document_id = None
-            pf.chunk_id = None
-        entity_resolver.discard_pending_stats()
-
-        # A store-owned bank's delta is ONE `retain`, scoped to the chunks that moved. It takes
-        # neither PHASE 1 nor PHASE 2 below. PHASE 1 resolves entities against the SQL registry
-        # and writes `entities` rows: the store resolves entity names itself, so for such a bank
-        # every re-retain of a document left orphan `entities` rows behind, bumped mention
-        # counts and co-occurrences, and threw the result away. PHASE 2 locks a `documents` row
-        # such a bank does not have, so `current_hash` would come back None, the stale-chunk
-        # guard would never fire, and the delta would run with no concurrency control at all.
-        if _store_owned_delta:
-            ok, result_unit_ids = await _delta_store_owned_write(
-                provider=_delta_store,
-                pool=pool,
-                bank_id=bank_id,
-                effective_doc_id=effective_doc_id,
-                config=config,
-                log_buffer=log_buffer,
-                entity_resolver=entity_resolver,
-                contents_dicts=contents_dicts,
-                delta_contents=delta_contents,
-                document_tags=document_tags,
-                full_document_body=full_document_body,
-                extracted_facts=extracted_facts,
-                processed_facts=processed_facts,
-                new_chunk_metadata=new_chunk_metadata,
-                delta_chunk_map=delta_chunk_map,
-                new_chunks_with_contents=new_chunks_with_contents,
-                existing_by_index=existing_by_index,
-                changed_indices=changed_indices,
-                removed_indices=removed_indices,
-                doc_watermark_at_load=doc_watermark_at_load,
+    # Save the delta in bounded batches (#6394). Extracting every chunk to process and committing
+    # once at the end loses all of it when the retain is interrupted -- and an append to a document
+    # whose earlier retain stopped part-way carries every chunk that retain left unwritten, so each
+    # attempt redid the same hours of work and saved none of it. Each batch below commits its own
+    # chunks and facts as soon as it is extracted; only the last one moves the document to the new
+    # body. A retry diffs against the chunks already committed and skips them.
+    #
+    # Each batch is still all-or-nothing: a chunk that fails to extract fails its batch before
+    # anything of it is written (#5589). What an interrupted multi-batch update leaves is the same
+    # as the streaming path's known limit (#5753) — its earlier batches applied, the rest not — with
+    # the document's text, and the memories of every chunk not yet reached, left as they were.
+    #
+    # A store-owned bank keeps one step: its write is a single atomic `retain` fenced by a
+    # compare-and-set that ADVANCES the document, so it has no way to commit facts while leaving the
+    # document at its base -- and since it never leaves a document half-written, a retry never
+    # inherits a predecessor's unwritten chunks either.
+    groups = (
+        [chunks_to_process] if _store_owned_delta else _delta_batches(chunks_to_process, config.retain_chunk_batch_size)
+    )
+    all_unit_ids: list[list[str]] = []
+    usage = TokenUsage()
+    processed_tokens = 0
+    for group_no, group in enumerate(groups):
+        is_final = group_no == len(groups) - 1
+        group_set = set(group)
+        if len(groups) > 1:
+            delta_contents, delta_chunk_map = _build_delta_contents(
+                contents, new_chunks_with_contents, group, recut_dates
             )
-            return ok
+            log_buffer.append(f"[delta] Batch {group_no + 1}/{len(groups)}: {len(group)} chunks")
+        # Extract facts and generate embeddings (shared pipeline). Attribute these
+        # extraction calls to the document so the delta re-retain's trace also binds
+        # to it (a document accrues one trace per full/delta retain).
+        from ..llm_trace import reset_call_metadata, set_call_metadata
 
-        # PHASE 1 — Entity Resolution + Semantic ANN (separate connection, read-heavy)
-        phase1 = await _pre_resolve_phase1(
-            pool, entity_resolver, bank_id, delta_contents, processed_facts, config, log_buffer
-        )
-
-        # PHASE 2 — Core Write Transaction (atomic)
-        # Lock the document row and verify ownership. Delta loaded existing
-        # chunks OUTSIDE this TXN, so a concurrent retain may have cascade-deleted
-        # and replaced the document since then. If the content_hash changed,
-        # the chunk state we based our delta diff on is stale — abort.
-        async with acquire_with_retry(pool) as conn:
-            async with conn.transaction():
-                current_hash = await _delta_store.lock_document_hash(
-                    conn=conn, fq_table=fq_table, bank_id=bank_id, document_id=effective_doc_id
-                )
-                # Verify the document hasn't been replaced since we loaded chunks.
-                # Compare the current hash against what we snapshotted at load time.
-                if current_hash is not None and doc_hash_at_load is not None and current_hash != doc_hash_at_load:
-                    log_buffer.append(
-                        f"[delta] Document {effective_doc_id} was modified by concurrent request "
-                        f"since chunks were loaded — aborting delta, falling back to full retain"
-                    )
-                    logger.info("\n" + "\n".join(log_buffer) + "\n")
-                    # Fall back to streaming, which re-locks the document and (for
-                    # an append) verifies the base this content was built on.
-                    return False
-
-                # Update document metadata (no delete)
-                step_start = time.time()
-                # When this sub-batch is one slice of an oversized item
-                # split across multiple sub-batches, store the full body
-                # (issue #1838) instead of just the slice. The override
-                # arrives already screened (see redact_document_body).
-                if full_document_body is not None:
-                    combined_content = full_document_body
-                else:
-                    combined_content = "\n".join([c.get("content", "") for c in contents_dicts])
-                retain_params, merged_tags = _build_retain_params(contents_dicts, document_tags)
-                await fact_storage.upsert_document_metadata(
-                    conn,
-                    bank_id,
-                    effective_doc_id,
-                    combined_content,
-                    retain_params,
-                    merged_tags,
-                    attachment_filenames=_attachment_filenames_for(contents),
-                )
-                # Re-store the document's bodies in the store's document store with the
-                # FULL new chunk set — put_document dedups by content hash, so unchanged chunks and
-                # text re-upload nothing; only what the delta changed moves. A no-op for Postgres.
-                await _store_document_bodies(
-                    bank_id=bank_id,
-                    document_id=effective_doc_id,
-                    combined_content=combined_content,
-                    chunk_texts=[new_chunks_with_contents[i] for i in sorted(new_chunks_with_contents)],
-                    merged_tags=merged_tags,
-                    config=config,
-                    retain_params=retain_params,
-                    attachment_filenames=_attachment_filenames_for(contents),
-                )
-                log_buffer.append(f"  Document metadata update in {time.time() - step_start:.3f}s")
-
-                # Delete changed and removed chunks (cascades to memory_units and links)
-                step_start = time.time()
-                chunks_to_delete = [
-                    existing_by_index[idx].chunk_id
-                    for idx in changed_indices + removed_indices
-                    if idx in existing_by_index
-                ]
-                invalidated_obs = await chunk_storage.delete_chunks_by_ids(
-                    conn, chunks_to_delete, bank_id, ops=pool.ops
-                )
-                log_buffer.append(
-                    f"  Deleted {len(chunks_to_delete)} chunks "
-                    f"({len(changed_indices)} changed + {len(removed_indices)} removed), "
-                    f"invalidated {invalidated_obs} observation(s) "
-                    f"in {time.time() - step_start:.3f}s"
-                )
-
-                # Changed/removed units were deleted above. Sync unchanged
-                # survivors; new/changed units inserted below already carry
-                # the current metadata and tags.
-                step_start = time.time()
-                updated_count = await fact_storage.update_memory_units_metadata_and_tags(
-                    conn,
-                    bank_id,
-                    effective_doc_id,
-                    merged_tags,
-                    retain_params.get("metadata", {}),
-                    observation_scopes=retain_params.get("observation_scopes"),
-                    label_tag_keys=label_tag_keys(getattr(config, "entity_labels", None)),
-                    ops=pool.ops,
-                )
-                log_buffer.append(
-                    f"  Updated tags and metadata on {updated_count} existing memory units "
-                    f"in {time.time() - step_start:.3f}s"
-                )
-
-                # Store new/changed chunks
-                step_start = time.time()
-                chunk_id_map_by_doc = {}
-                if new_chunk_metadata:
-                    remapped_chunks = [
-                        ChunkMetadata(
-                            chunk_text=cm.chunk_text,
-                            fact_count=cm.fact_count,
-                            content_index=cm.content_index,
-                            chunk_index=delta_chunk_map.get(cm.chunk_index, cm.chunk_index),
-                        )
-                        for cm in new_chunk_metadata
-                    ]
-                    chunk_id_map = await chunk_storage.store_chunks_batch(
-                        conn,
-                        bank_id,
-                        effective_doc_id,
-                        remapped_chunks,
-                        ops=pool.ops,
-                        store_document_text=config.store_document_text,
-                    )
-                    for chunk_idx, chunk_id in chunk_id_map.items():
-                        chunk_id_map_by_doc[(effective_doc_id, chunk_idx)] = chunk_id
-                    log_buffer.append(
-                        f"  Stored {len(remapped_chunks)} new/changed chunks in {time.time() - step_start:.3f}s"
-                    )
-
-                # Map chunk_ids and document_ids to processed facts
-                for ef, pf in zip(extracted_facts, processed_facts):
-                    pf.document_id = effective_doc_id
-                    if ef.chunk_index is not None:
-                        original_idx = delta_chunk_map.get(ef.chunk_index, ef.chunk_index)
-                        chunk_id = chunk_id_map_by_doc.get((effective_doc_id, original_idx))
-                        if chunk_id:
-                            pf.chunk_id = chunk_id
-
-                # Insert facts and retrieval-critical links.
-                # Use delta_contents (the changed/new chunks) as the content list,
-                # since extracted_facts have content_index relative to delta_contents.
-                result_unit_ids = await _insert_facts_and_links(
-                    conn,
-                    entity_resolver,
-                    bank_id,
-                    delta_contents,
-                    extracted_facts,
-                    processed_facts,
-                    config,
-                    log_buffer,
-                    resolved_entities=phase1.entities.resolved_entities,
-                    entity_to_unit=phase1.entities.entity_to_unit,
-                    unit_to_entity_ids=phase1.entities.unit_to_entity_ids,
-                    semantic_ann_links=phase1.semantic_ann_links,
-                    outbox_callback=outbox_callback,
-                    ops=pool.ops,
-                )
-
-            total_time = time.time() - start_time
-            log_buffer.append(f"{'=' * 60}")
-            log_buffer.append(
-                f"DELTA RETAIN COMPLETE: {len(processed_facts)} new units, "
-                f"{len(unchanged_indices)} chunks unchanged in {total_time:.3f}s"
-            )
-            log_buffer.append(f"Document: {effective_doc_id}")
-            log_buffer.append(f"{'=' * 60}")
-            logger.info("\n" + "\n".join(log_buffer) + "\n")
-
-        # Flush deferred entity_cooccurrences stats (best-effort). Must run after
-        # the acquire() block above has exited — see the streaming path for why
-        # doing this while still holding the connection deadlocks on Oracle.
+        meta_token = set_call_metadata({"document_id": effective_doc_id})
         try:
-            await entity_resolver.flush_pending_stats()
-        except Exception:
-            logger.warning("Entity stats flush failed — retrieval unaffected", exc_info=True)
+            embedded = await _extract_and_embed(
+                delta_contents,
+                llm_config,
+                config,
+                embeddings_model,
+                format_date_fn,
+                fact_type_override,
+                log_buffer,
+                pool,
+                operation_id,
+                schema,
+                attachment_loader=attachment_loader,
+                fact_filter=fact_filter,
+                vlm_config=vlm_config,
+                document_id=effective_doc_id,
+            )
+        finally:
+            reset_call_metadata(meta_token)
+        extracted_facts = embedded.extracted_facts
+        processed_facts = embedded.processed_facts
+        new_chunk_metadata = embedded.chunks
+        usage = usage + embedded.usage
 
-        return True
+        # Database transaction
+        result_unit_ids: list[list[str]] = []
+        log_buffer_pre_db = len(log_buffer)
 
-    if db_semaphore is not None:
-        async with db_semaphore:
-            delta_committed = await _run_delta_db_work()
-    else:
-        delta_committed = await _run_delta_db_work()
-    if not delta_committed:
-        # The document moved while this delta was extracting. Nothing was
-        # written; the streaming path redoes the work under its own lock, and
-        # for an append its base check turns the loss into a retry.
-        return None
-    await _record_retain_document_outcome(pool, bank_id, effective_doc_id, sum(len(ids) for ids in result_unit_ids))
-    # Count content + context tokens that actually went through extraction.
-    # ``delta_contents`` holds the per-chunk RetainContent items for the
-    # changed/new chunks (see ``_build_delta_contents``) — i.e. exactly what
-    # the LLM pipeline saw this call. Unchanged chunks contribute zero.
-    processed_tokens = _count_delta_content_tokens(delta_contents)
-    return RetainBatchResult(result_unit_ids, usage, processed_tokens)
+        async def _run_delta_db_work() -> bool:
+            """Write this delta. Returns False when the document moved underneath it.
+
+            The caller must translate False into "fall back to the streaming path" —
+            this used to be declared ``-> None`` with a bare ``return None`` on the
+            abort branch, so the guard logged that it was falling back while the
+            delta actually committed on top of the concurrent writer.
+            """
+            nonlocal result_unit_ids
+            del log_buffer[log_buffer_pre_db:]
+            for pf in processed_facts:
+                pf.document_id = None
+                pf.chunk_id = None
+            entity_resolver.discard_pending_stats()
+
+            # A store-owned bank's delta is ONE `retain`, scoped to the chunks that moved. It takes
+            # neither PHASE 1 nor PHASE 2 below. PHASE 1 resolves entities against the SQL registry
+            # and writes `entities` rows: the store resolves entity names itself, so for such a bank
+            # every re-retain of a document left orphan `entities` rows behind, bumped mention
+            # counts and co-occurrences, and threw the result away. PHASE 2 locks a `documents` row
+            # such a bank does not have, so `current_hash` would come back None, the stale-chunk
+            # guard would never fire, and the delta would run with no concurrency control at all.
+            if _store_owned_delta:
+                ok, result_unit_ids = await _delta_store_owned_write(
+                    provider=_delta_store,
+                    pool=pool,
+                    bank_id=bank_id,
+                    effective_doc_id=effective_doc_id,
+                    config=config,
+                    log_buffer=log_buffer,
+                    entity_resolver=entity_resolver,
+                    contents_dicts=contents_dicts,
+                    delta_contents=delta_contents,
+                    document_tags=document_tags,
+                    full_document_body=full_document_body,
+                    extracted_facts=extracted_facts,
+                    processed_facts=processed_facts,
+                    new_chunk_metadata=new_chunk_metadata,
+                    delta_chunk_map=delta_chunk_map,
+                    new_chunks_with_contents=new_chunks_with_contents,
+                    existing_by_index=existing_by_index,
+                    changed_indices=changed_indices,
+                    removed_indices=removed_indices,
+                    doc_hash_at_load=doc_hash_at_load,
+                    doc_tags_at_load=doc_tags_at_load,
+                )
+                return ok
+
+            # PHASE 1 — Entity Resolution + Semantic ANN (outside the write transaction, read-heavy)
+            phase1 = await _pre_resolve_phase1(
+                pool, entity_resolver, bank_id, delta_contents, processed_facts, config, log_buffer
+            )
+
+            # PHASE 2 — Core Write Transaction (atomic)
+            # Lock the document row and verify ownership. Delta loaded existing
+            # chunks OUTSIDE this TXN, so a concurrent retain may have cascade-deleted
+            # and replaced the document since then. If the content_hash changed,
+            # the chunk state we based our delta diff on is stale — abort.
+            async with acquire_with_retry(pool) as conn:
+                async with conn.transaction():
+                    current_hash = await _delta_store.lock_document_hash(
+                        conn=conn, fq_table=fq_table, bank_id=bank_id, document_id=effective_doc_id
+                    )
+                    # Verify the document hasn't been replaced since we loaded chunks.
+                    # Compare the current hash against what we snapshotted at load time.
+                    if current_hash is not None and doc_hash_at_load is not None and current_hash != doc_hash_at_load:
+                        log_buffer.append(
+                            f"[delta] Document {effective_doc_id} was modified by concurrent request "
+                            f"since chunks were loaded — aborting delta, falling back to full retain"
+                        )
+                        logger.info("\n" + "\n".join(log_buffer) + "\n")
+                        # Fall back to streaming, which re-locks the document and (for
+                        # an append) verifies the base this content was built on.
+                        return False
+
+                    stored_hashes = {
+                        c.chunk_index: c.content_hash
+                        for c in await _delta_store.load_existing_chunks(
+                            conn=conn, fq_table=fq_table, bank_id=bank_id, document_id=effective_doc_id
+                        )
+                    }
+                    # The hash check above cannot see a writer that is part-way through its own
+                    # batched delta: those batches commit chunks but leave the document's hash at
+                    # its base until the last one. Two such writers planned on the same base would
+                    # each upsert chunks over the other's and leave both versions' facts behind.
+                    # Any stored chunk that is neither the one this delta planned against nor the
+                    # one it writes means another run changed the document — fall back.
+                    moved = _chunks_moved_since_plan(
+                        stored_hashes, {i: c.content_hash for i, c in existing_by_index.items()}, new_hashes
+                    )
+                    if moved:
+                        log_buffer.append(
+                            f"[delta] Document {effective_doc_id}: {len(moved)} chunks were changed by a "
+                            f"concurrent retain since they were loaded — falling back to full retain"
+                        )
+                        logger.info("\n" + "\n".join(log_buffer) + "\n")
+                        return False
+
+                    # Same content, written by another run since the load above: drop the chunks
+                    # already stored with our text, and their facts — the same guard the streaming
+                    # batches apply (#6337).
+                    already_stored = {
+                        cm.chunk_index
+                        for cm in new_chunk_metadata
+                        if stored_hashes.get(delta_chunk_map.get(cm.chunk_index, cm.chunk_index))
+                        == chunk_storage.compute_chunk_hash(cm.chunk_text)
+                    }
+                    if already_stored:
+                        phase1 = _drop_committed_chunks(
+                            already_stored,
+                            new_chunk_metadata,
+                            extracted_facts,
+                            processed_facts,
+                            phase1,
+                            entity_resolver,
+                        )
+                        log_buffer.append(
+                            f"  {len(already_stored)} chunks already stored by a concurrent retain "
+                            f"of the same content — skipped with their facts"
+                        )
+                    kept_indices = {delta_chunk_map.get(i, i) for i in already_stored}
+
+                    # Update document metadata (no delete). Only the final batch moves the document to
+                    # the new body: until then it keeps the base this delta planned against, so the
+                    # hash gate above still holds for the next batch, and an interrupted append re-reads
+                    # the same base instead of appending its tail twice.
+                    step_start = time.perf_counter()
+                    # When this sub-batch is one slice of an oversized item
+                    # split across multiple sub-batches, store the full body
+                    # (issue #1838) instead of just the slice. The override
+                    # arrives already screened (see redact_document_body).
+                    if is_final:
+                        if full_document_body is not None:
+                            combined_content = full_document_body
+                        else:
+                            combined_content = "\n".join([c.get("content", "") for c in contents_dicts])
+                        retain_params, merged_tags = _build_retain_params(contents_dicts, document_tags)
+                        await fact_storage.upsert_document_metadata(
+                            conn,
+                            bank_id,
+                            effective_doc_id,
+                            combined_content,
+                            retain_params,
+                            merged_tags,
+                            store_document_text=config.store_document_text,
+                            attachment_filenames=_attachment_filenames_for(contents),
+                        )
+                        # Re-store the document's bodies in the store's document store with the
+                        # FULL new chunk set — put_document dedups by content hash, so unchanged chunks and
+                        # text re-upload nothing; only what the delta changed moves. A no-op for Postgres.
+                        await _store_document_bodies(
+                            bank_id=bank_id,
+                            document_id=effective_doc_id,
+                            combined_content=combined_content,
+                            chunk_texts=[new_chunks_with_contents[i] for i in sorted(new_chunks_with_contents)],
+                            merged_tags=merged_tags,
+                            config=config,
+                            retain_params=retain_params,
+                            attachment_filenames=_attachment_filenames_for(contents),
+                        )
+                        log_buffer.append(f"  Document metadata update in {time.perf_counter() - step_start:.3f}s")
+
+                    # Delete changed and removed chunks (cascades to memory_units and links)
+                    step_start = time.perf_counter()
+                    chunks_to_delete = [
+                        existing_by_index[idx].chunk_id
+                        for idx in [i for i in changed_indices if i in group_set]
+                        + (removed_indices if is_final else [])
+                        if idx in existing_by_index and idx not in kept_indices
+                    ]
+                    invalidated_obs = await chunk_storage.delete_chunks_by_ids(
+                        conn, chunks_to_delete, bank_id, ops=pool.ops
+                    )
+                    log_buffer.append(
+                        f"  Deleted {len(chunks_to_delete)} chunks "
+                        f"({len(changed_indices)} changed + {len(removed_indices)} removed), "
+                        f"invalidated {invalidated_obs} observation(s) "
+                        f"in {time.perf_counter() - step_start:.3f}s"
+                    )
+
+                    if is_final:
+                        # Changed/removed units were deleted above. Sync unchanged
+                        # survivors; new/changed units inserted below already carry
+                        # the current metadata and tags.
+                        step_start = time.perf_counter()
+                        updated_count = await fact_storage.update_memory_units_metadata_and_tags(
+                            conn,
+                            bank_id,
+                            effective_doc_id,
+                            merged_tags,
+                            retain_params.get("metadata", {}),
+                            observation_scopes=_relabel_observation_scopes(retain_params, config),
+                            label_tag_keys=label_tag_keys(getattr(config, "entity_labels", None)),
+                            previous_document_tags=doc_tags_at_load,
+                            ops=pool.ops,
+                        )
+                        log_buffer.append(
+                            f"  Updated tags and metadata on {updated_count} existing memory units "
+                            f"in {time.perf_counter() - step_start:.3f}s"
+                        )
+
+                    # Store new/changed chunks
+                    step_start = time.perf_counter()
+                    chunk_id_map_by_doc = {}
+                    if new_chunk_metadata:
+                        remapped_chunks = [
+                            ChunkMetadata(
+                                chunk_text=cm.chunk_text,
+                                fact_count=cm.fact_count,
+                                content_index=cm.content_index,
+                                chunk_index=delta_chunk_map.get(cm.chunk_index, cm.chunk_index),
+                            )
+                            for cm in new_chunk_metadata
+                        ]
+                        chunk_id_map = await chunk_storage.store_chunks_batch(
+                            conn,
+                            bank_id,
+                            effective_doc_id,
+                            remapped_chunks,
+                            ops=pool.ops,
+                            store_document_text=config.store_document_text,
+                        )
+                        for chunk_idx, chunk_id in chunk_id_map.items():
+                            chunk_id_map_by_doc[(effective_doc_id, chunk_idx)] = chunk_id
+                        log_buffer.append(
+                            f"  Stored {len(remapped_chunks)} new/changed chunks in {time.perf_counter() - step_start:.3f}s"
+                        )
+
+                    # Map chunk_ids and document_ids to processed facts
+                    for ef, pf in zip(extracted_facts, processed_facts):
+                        pf.document_id = effective_doc_id
+                        if ef.chunk_index is not None:
+                            original_idx = delta_chunk_map.get(ef.chunk_index, ef.chunk_index)
+                            chunk_id = chunk_id_map_by_doc.get((effective_doc_id, original_idx))
+                            if chunk_id:
+                                pf.chunk_id = chunk_id
+
+                    # Insert facts and retrieval-critical links.
+                    # Use delta_contents (the changed/new chunks) as the content list,
+                    # since extracted_facts have content_index relative to delta_contents.
+                    result_unit_ids = await _insert_facts_and_links(
+                        conn,
+                        entity_resolver,
+                        bank_id,
+                        delta_contents,
+                        extracted_facts,
+                        processed_facts,
+                        config,
+                        log_buffer,
+                        resolved_entities=phase1.entities.resolved_entities,
+                        entity_to_unit=phase1.entities.entity_to_unit,
+                        unit_to_entity_ids=phase1.entities.unit_to_entity_ids,
+                        semantic_ann_links=phase1.semantic_ann_links,
+                        outbox_callback=outbox_callback,
+                        ops=pool.ops,
+                    )
+
+                if not is_final:
+                    # Logged on its own, not buffered: an interrupted retain never reaches the
+                    # summary below, and this line is the record of what it saved.
+                    logger.info(
+                        f"[delta] {effective_doc_id}: batch {group_no + 1}/{len(groups)} committed "
+                        f"({len(group)} chunks, {len(processed_facts)} units)"
+                    )
+                else:
+                    total_time = time.perf_counter() - start_time
+                    log_buffer.append(f"{'=' * 60}")
+                    log_buffer.append(
+                        f"DELTA RETAIN COMPLETE: {len(chunks_to_process)} chunks extracted in {len(groups)} "
+                        f"batch(es), {len(unchanged_indices)} chunks unchanged in {total_time:.3f}s"
+                    )
+                    log_buffer.append(f"Document: {effective_doc_id}")
+                    log_buffer.append(f"{'=' * 60}")
+                    logger.info("\n" + "\n".join(log_buffer) + "\n")
+
+            # Flush deferred entity_cooccurrences stats (best-effort). Must run after
+            # the acquire() block above has exited — see the streaming path for why
+            # doing this while still holding the connection deadlocks on Oracle.
+            try:
+                await entity_resolver.flush_pending_stats()
+            except Exception:
+                logger.warning("Entity stats flush failed — retrieval unaffected", exc_info=True)
+
+            return True
+
+        # Deadlock victim: write again with the facts already extracted, as the streaming
+        # path does — see the comment there for why only deadlocks (#7218).
+        if db_semaphore is not None:
+            async with db_semaphore:
+                delta_committed = await retry_with_backoff(_run_delta_db_work, retry_if=is_deadlock)
+        else:
+            delta_committed = await retry_with_backoff(_run_delta_db_work, retry_if=is_deadlock)
+        if not delta_committed:
+            # The document moved while this delta was extracting. This batch wrote
+            # nothing (earlier batches did, and stay); the streaming path redoes the
+            # work under its own lock, and for an append its base check turns the
+            # loss into a retry.
+            return None
+        # ``delta_contents`` holds this batch's changed/new chunks -- exactly what the LLM saw.
+        processed_tokens += _count_delta_content_tokens(delta_contents)
+        all_unit_ids.extend(result_unit_ids)
+    await _record_retain_document_outcome(pool, bank_id, effective_doc_id, sum(len(ids) for ids in all_unit_ids))
+    return RetainBatchResult(all_unit_ids, usage, processed_tokens)
 
 
 async def _delta_metadata_only(
@@ -4171,8 +4831,9 @@ async def _delta_metadata_only(
     outbox_callback,
     *,
     full_document_body: str | None = None,
-    config: Any = None,
+    config: Any,
     expected_content_hash: str | None = None,
+    previous_document_tags: list[str] | None = None,
 ) -> RetainBatchResult | None:
     """Handle the case where no chunks changed — just update document metadata and tags."""
     from ..memories import get_memories as _get_memories_meta
@@ -4203,8 +4864,9 @@ async def _delta_metadata_only(
             bank_id=bank_id,
             document_id=document_id,
             content_hash=current_content_hash or "",
-            original_text=combined_content,
+            original_text=combined_content if config.store_document_text else None,
             chunk_texts=chunk_texts,
+            keep_chunk_text=config.store_document_text,
             tags=merged_tags,
             # The same map every other write path produces. This path used to pass the params dict
             # itself, which the store flattened key by key: the record then carried no
@@ -4229,61 +4891,73 @@ async def _delta_metadata_only(
                     document_id,
                     merged_tags,
                     retain_params.get("metadata", {}),
-                    observation_scopes=retain_params.get("observation_scopes"),
+                    observation_scopes=_relabel_observation_scopes(retain_params, config),
                     label_tag_keys=label_tag_keys(getattr(config, "entity_labels", None)),
+                    previous_document_tags=previous_document_tags,
                     ops=pool.ops,
                 )
         if outbox_callback is not None:
             # The outbox is still SQL for every deployment, so it keeps its own connection.
             async with acquire_with_retry(pool) as conn:
                 await outbox_callback(conn)
-        total_time = time.time() - start_time
+        total_time = time.perf_counter() - start_time
         log_buffer.append(f"DELTA RETAIN (no changes): metadata updated in {total_time:.3f}s")
         logger.info("\n" + "\n".join(log_buffer) + "\n")
         return RetainBatchResult([[] for _ in contents], TokenUsage(), 0)
 
-    async with acquire_with_retry(pool) as conn:
-        async with conn.transaction():
-            # Lock the document row to serialize with concurrent retains
-            current_content_hash = await _meta_store.lock_document_hash(
-                conn=conn, fq_table=fq_table, bank_id=bank_id, document_id=document_id
-            )
-            if expected_content_hash is not None and current_content_hash != expected_content_hash:
-                log_buffer.append(
-                    f"[delta] Document {document_id} changed before metadata update — falling back to full retain"
+    async def _update() -> bool:
+        async with acquire_with_retry(pool) as conn:
+            async with conn.transaction():
+                # Lock the document row to serialize with concurrent retains
+                current_content_hash = await _meta_store.lock_document_hash(
+                    conn=conn, fq_table=fq_table, bank_id=bank_id, document_id=document_id
                 )
-                return None
-            # When this sub-batch is a slice of an oversized item, write the
-            # full original body (issue #1838) instead of just the slice. The
-            # override arrives already screened (see redact_document_body).
-            if full_document_body is not None:
-                combined_content = full_document_body
-            else:
-                combined_content = "\n".join([c.get("content", "") for c in contents_dicts])
-            retain_params, merged_tags = _build_retain_params(contents_dicts, document_tags)
-            await fact_storage.upsert_document_metadata(
-                conn,
-                bank_id,
-                document_id,
-                combined_content,
-                retain_params,
-                merged_tags,
-                attachment_filenames=_attachment_filenames_for(contents),
-            )
-            await fact_storage.update_memory_units_metadata_and_tags(
-                conn,
-                bank_id,
-                document_id,
-                merged_tags,
-                retain_params.get("metadata", {}),
-                observation_scopes=retain_params.get("observation_scopes"),
-                label_tag_keys=label_tag_keys(getattr(config, "entity_labels", None)),
-                ops=pool.ops,
-            )
-            if outbox_callback is not None:
-                await outbox_callback(conn)
+                if expected_content_hash is not None and current_content_hash != expected_content_hash:
+                    log_buffer.append(
+                        f"[delta] Document {document_id} changed before metadata update — falling back to full retain"
+                    )
+                    return False
+                # When this sub-batch is a slice of an oversized item, write the
+                # full original body (issue #1838) instead of just the slice. The
+                # override arrives already screened (see redact_document_body).
+                if full_document_body is not None:
+                    combined_content = full_document_body
+                else:
+                    combined_content = "\n".join([c.get("content", "") for c in contents_dicts])
+                retain_params, merged_tags = _build_retain_params(contents_dicts, document_tags)
+                await fact_storage.upsert_document_metadata(
+                    conn,
+                    bank_id,
+                    document_id,
+                    combined_content,
+                    retain_params,
+                    merged_tags,
+                    store_document_text=config.store_document_text,
+                    attachment_filenames=_attachment_filenames_for(contents),
+                )
+                await fact_storage.update_memory_units_metadata_and_tags(
+                    conn,
+                    bank_id,
+                    document_id,
+                    merged_tags,
+                    retain_params.get("metadata", {}),
+                    observation_scopes=_relabel_observation_scopes(retain_params, config),
+                    label_tag_keys=label_tag_keys(getattr(config, "entity_labels", None)),
+                    previous_document_tags=previous_document_tags,
+                    ops=pool.ops,
+                )
+                if outbox_callback is not None:
+                    await outbox_callback(conn)
+        return True
 
-    total_time = time.time() - start_time
+    # Retried whole on a deadlock: the transaction plans queries on the shared
+    # memory_units table, which takes AccessShare on every bank's vector index,
+    # so another bank's DROP INDEX CONCURRENTLY can pick this one as its victim
+    # (#5752). The transaction rolled back, so a redo is safe.
+    if not await retry_with_backoff(_update):
+        return None
+
+    total_time = time.perf_counter() - start_time
     log_buffer.append(f"DELTA RETAIN (no changes): metadata updated in {total_time:.3f}s")
     logger.info("\n" + "\n".join(log_buffer) + "\n")
     # Nothing went through the extraction pipeline — report 0 processed
@@ -4298,24 +4972,33 @@ async def _delta_metadata_only(
 # ---------------------------------------------------------------------------
 
 
-def _build_contents(contents_dicts: list[RetainContentDict], document_tags: list[str] | None) -> list[RetainContent]:
-    """Convert content dicts to RetainContent objects."""
+def _build_contents(
+    contents_dicts: list[RetainContentDict], document_tags: list[str] | None, default_tz: tzinfo
+) -> list[RetainContent]:
+    """Convert content dicts to RetainContent objects.
+
+    A timestamp with no UTC offset is read in ``default_tz``, and a missing one
+    becomes "now" in that zone, so the extraction prompt's Event Date carries
+    the offset the LLM's own times are later read in.
+    """
     contents = []
     for item in contents_dicts:
         item_tags = item.get("tags", []) or []
-        merged_tags = list(set(item_tags + (document_tags or [])))
+        merged_tags = sorted(set(item_tags + (document_tags or [])))
 
         if "event_date" in item and item["event_date"] is None:
             event_date_value = None
         elif item.get("event_date"):
-            event_date_value = parse_datetime_flexible(item["event_date"])
+            event_date_value = parse_datetime_flexible(item["event_date"], default_tz)
         else:
-            event_date_value = utcnow()
+            event_date_value = datetime.now(default_tz)
 
         content = RetainContent(
             content=item["content"],
             context=item.get("context", ""),
             event_date=event_date_value,
+            event_date_defaulted="event_date" not in item
+            or (item["event_date"] is not None and not item["event_date"]),
             metadata=item.get("metadata", {}),
             entities=item.get("entities", []),
             resolve_entities=item.get("resolve_entities", True),
@@ -4325,6 +5008,164 @@ def _build_contents(contents_dicts: list[RetainContentDict], document_tags: list
         )
         contents.append(content)
     return contents
+
+
+@dataclass
+class _AppendSplit:
+    """An append's two halves: the body stored before it and the text it adds."""
+
+    stored_body: str
+    tail: str
+
+
+def _alnum(text: str) -> str:
+    return "".join(ch for ch in text if ch.isalnum())
+
+
+def _json_tail_of(chunk: Any, body: Any) -> bool:
+    """Whether the parsed ``chunk`` is the end of the parsed ``body``: a cut keeps the other fields of
+    an entry it splits and cuts its largest field, so a string may be a suffix, a list ends with the
+    last item (itself possibly cut), a mapping carries each of its fields as an end of the body's."""
+    if isinstance(chunk, str) and isinstance(body, str):
+        return bool(chunk) and body.endswith(chunk)
+    if isinstance(chunk, list) and isinstance(body, list):
+        return bool(chunk) and bool(body) and _json_tail_of(chunk[-1], body[-1])
+    if isinstance(chunk, dict) and isinstance(body, dict):
+        return all(k in body and (v == body[k] or _json_tail_of(v, body[k])) for k, v in chunk.items())
+    return chunk == body
+
+
+def _json_entries(text: str) -> list[Any] | None:
+    """The entries of a JSON array, a lone JSON object or JSONL text; None when ``text`` is none."""
+    try:
+        parsed = json.loads(text)
+    except ValueError:
+        try:
+            parsed = [json.loads(line) for line in text.splitlines() if line.strip()]
+        except ValueError:
+            return None
+    if isinstance(parsed, dict):
+        return [parsed]
+    return parsed if isinstance(parsed, list) and parsed else None
+
+
+def _entries_end(chunk_entries: list[Any], body_entries: list[Any]) -> bool:
+    """Whether ``chunk_entries`` are the last entries of ``body_entries``, entry by entry. The first
+    and the last may be the end of an entry the cut split; every one between must be whole."""
+    if len(body_entries) < len(chunk_entries):
+        return False
+    tail = body_entries[len(body_entries) - len(chunk_entries) :]
+    first_ok = chunk_entries[0] == tail[0] or _json_tail_of(chunk_entries[0], tail[0])
+    last_ok = chunk_entries[-1] == tail[-1] or _json_tail_of(chunk_entries[-1], tail[-1])
+    return first_ok and last_ok and chunk_entries[1:-1] == tail[1:-1]
+
+
+def _chunk_ends_body(body: str, chunk: str, previous: str | None = None) -> bool:
+    """Whether the stored ``chunk`` ends where the stored ``body`` ends. A partly written document
+    fails this: its last stored chunk sits mid-body, and the chunks after it still need extracting.
+
+    Structured text is compared parsed, so how either side was serialized (escapes, spacing) does not
+    matter, and entry by entry against the body's last entries, so a conversation that repeats a turn
+    ("continue") does not pass a middle chunk for the end. When the chunk starts with a whole entry,
+    such a turn can fill a chunk alone, so the ``previous`` chunk must also end the body just before
+    it. Anything else, including a piece an older chunker cut out of a JSON string, is compared by
+    the letters and digits it ends with."""
+    chunk_entries = _json_entries(chunk)
+    if chunk_entries is not None:
+        body_entries = _json_entries(body)
+        if body_entries is None or not _entries_end(chunk_entries, body_entries):
+            return False
+        starts_whole = chunk_entries[0] == body_entries[len(body_entries) - len(chunk_entries)]
+        previous_entries = _json_entries(previous) if previous is not None else None
+        if starts_whole and previous_entries is not None:
+            return _entries_end(previous_entries, body_entries[: len(body_entries) - len(chunk_entries)])
+        return True
+    chunk_tail = _alnum(chunk[-4000:])[-200:]
+    unescaped_body = join_document_parts([body])
+    return bool(chunk_tail) and any(_alnum(b[-4000:]).endswith(chunk_tail) for b in (body, unescaped_body))
+
+
+@dataclass
+class _FrozenAppend:
+    """An append's chunks with the stored ones kept as they are (#7212)."""
+
+    #: chunk index -> content hash, for every chunk of the document after this append
+    hashes: dict[int, str]
+    #: chunk index -> text, for the chunks this append extracts and their neighbours. Every chunk
+    #: when the store owns its documents: it rewrites the whole chunk list.
+    texts: dict[int, str]
+    #: indices of the re-cut pieces that hold text stored before this append
+    old_text_indices: list[int]
+
+
+async def _frozen_append_chunks(
+    store: "MemoriesExtension",
+    pool: Any,
+    bank_id: str,
+    document_id: str,
+    existing_chunks: list["ExistingChunk"],
+    append: _AppendSplit,
+    config: "HindsightConfig",
+) -> _FrozenAppend | None:
+    """Keep the stored chunks; re-cut only the last one with the new text. None to re-cut the whole body.
+
+    Only the last chunk is re-cut, so the chunker in use today decides nothing about the text before
+    it: a chunker change reaches new text and the one chunk the new text joins, and that chunk is
+    marked changed, so its facts are replaced by design.
+
+    Postgres reads only the last two chunks (the re-cut one and its neighbour, shown to extraction as
+    context); the earlier ones are kept by their stored hashes. A store that owns its documents keeps
+    every chunk text on the one record and rewrites the whole list, so it reads them all.
+    """
+    count = len(existing_chunks)
+    if [c.chunk_index for c in existing_chunks] != list(range(count)):
+        return None
+    first = 0 if store.store_owned_for(bank_id) else max(count - 2, 0)
+    page = await store.list_document_chunks(
+        backend=pool, fq_table=fq_table, bank_id=bank_id, document_id=document_id, limit=count - first, offset=first
+    )
+    texts = {item["chunk_index"]: item.get("chunk_text") or "" for item in (page or {}).get("items") or []}
+    last = count - 1
+    # The chunks read must be what their stored hashes say, and the last must end the stored body.
+    if sorted(texts) != list(range(first, count)) or any(
+        not texts[i] or chunk_storage.compute_chunk_hash(texts[i]) != existing_chunks[i].content_hash for i in texts
+    ):
+        return None
+    if not _chunk_ends_body(append.stored_body, texts[last], texts.get(last - 1)):
+        return None
+
+    recut = list(
+        _chunk_contents_for_delta(
+            [RetainContent(content=join_document_parts([texts[last], append.tail]))], config
+        ).values()
+    )
+    old_pieces = min(len(_chunk_contents_for_delta([RetainContent(content=texts[last])], config)), len(recut))
+    hashes = {c.chunk_index: c.content_hash or "" for c in existing_chunks[:last]}
+    del texts[last]
+    for offset, piece in enumerate(recut):
+        texts[last + offset] = piece
+        hashes[last + offset] = chunk_storage.compute_chunk_hash(piece)
+    return _FrozenAppend(hashes=hashes, texts=texts, old_text_indices=list(range(last, last + old_pieces)))
+
+
+async def _first_retained_date(pool: Any, bank_id: str, chunk_id: str) -> datetime | None:
+    """The earliest ``mentioned_at`` of the facts one stored chunk produced."""
+    from ..memories import get_memories
+
+    store = get_memories()
+
+    async def _read(conn: Any) -> datetime | None:
+        ids = await store.memory_ids_for_chunks(conn=conn, fq_table=fq_table, bank_id=bank_id, chunk_ids=[chunk_id])
+        memories = await store.get_memories(conn=conn, fq_table=fq_table, bank_id=bank_id, unit_ids=ids) if ids else []
+        dates = [
+            m.mentioned_at for m in memories if m.mentioned_at is not None and m.fact_type in ("world", "experience")
+        ]
+        return min(dates, default=None)
+
+    if store.store_owned_for(bank_id):
+        return await _read(None)
+    async with acquire_with_retry(pool) as conn:
+        return await _read(conn)
 
 
 def _chunk_contents_for_delta(contents: list[RetainContent], config) -> dict[int, str]:
@@ -4360,6 +5201,7 @@ def _build_delta_contents(
     original_contents: list[RetainContent],
     new_chunks_with_contents: dict[int, str],
     chunks_to_process: list[int],
+    event_dates: dict[int, datetime] | None = None,
 ) -> tuple[list[RetainContent], dict[int, int]]:
     """
     Build RetainContent items containing only the chunks that need processing.
@@ -4382,12 +5224,19 @@ def _build_delta_contents(
         delta_content = RetainContent(
             content=chunk_text,
             context=template_content.context,
-            event_date=template_content.event_date,
+            event_date=(event_dates or {}).get(original_chunk_idx, template_content.event_date),
             metadata=template_content.metadata,
             entities=template_content.entities,
             resolve_entities=template_content.resolve_entities,
             tags=template_content.tags,
             observation_scopes=template_content.observation_scopes,
+            # Unchanged neighbours too: an appended reply must see the turn it answers (#6645).
+            context_before=new_chunks_with_contents.get(original_chunk_idx - 1, ""),
+            context_after=new_chunks_with_contents.get(original_chunk_idx + 1, ""),
+            document_chunk_index=original_chunk_idx,
+            # The highest index, not the map's size: a frozen append reads only the document's last
+            # stored chunks, so the map can hold fewer entries than the document has chunks.
+            document_chunk_count=max(new_chunks_with_contents) + 1,
         )
         delta_contents.append(delta_content)
         delta_chunk_map[len(delta_contents) - 1] = original_chunk_idx

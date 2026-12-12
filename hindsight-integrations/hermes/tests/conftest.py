@@ -120,6 +120,7 @@ def _install_hermes_stubs(hermes_home: Path) -> None:
     module("plugins.memory", _get_active_memory_provider=lambda: "hindsight")
     module(
         "plugins.memory.config_schema",
+        KIND_BOOL="bool",
         KIND_SECRET="secret",
         KIND_SELECT="select",
         KIND_TEXT="text",
@@ -136,6 +137,7 @@ def hermes_env(tmp_path, monkeypatch):
     # The plugin binds `get_hermes_home` at import time, so patch it where it is used.
     monkeypatch.setattr(sys.modules["hindsight_hermes"], "get_hermes_home", lambda: tmp_path)
     monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))  # Windows reads "~" from here, not HOME (#6658)
     for var in list(__import__("os").environ):
         if var.startswith("HINDSIGHT_"):
             monkeypatch.delenv(var, raising=False)
@@ -156,13 +158,16 @@ _spec.loader.exec_module(plugin)
 
 
 class FakeResult:
-    def __init__(self, text: str):
+    def __init__(self, text: str, scores: dict[str, float | None] | None = None):
         self.text = text
+        # Like the SDK's ``RecallResult``: an object with one attribute per stage, or ``None``.
+        self.scores = types.SimpleNamespace(**scores) if scores is not None else None
 
 
 class FakeRecallResponse:
     def __init__(self, texts):
-        self.results = [FakeResult(t) for t in texts]
+        """*texts* items are a text, or a ``(text, scores)`` pair when scores matter."""
+        self.results = [FakeResult(*(t if isinstance(t, tuple) else (t,))) for t in texts]
 
 
 class FakeReflectResponse:

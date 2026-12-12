@@ -73,6 +73,11 @@ database (`~/.pg0/instances/hindsight-embed-<profile>/`) and the profile env
 (`~/.hindsight/profiles/<profile>.env`) are the same files, read the same way. No migration step, no
 re-setup.
 
+To run the daemon on a database you already have instead of its own pg0, set
+`HINDSIGHT_API_DATABASE_URL` (or `HINDSIGHT_EMBED_API_DATABASE_URL`) in `$HERMES_HOME/.env` or in the
+profile env. The plugin writes it into the profile env, so every daemon it launches connects to that
+database.
+
 The plugin no longer calls `tools.lazy_deps.install_specs` from anywhere. On package-manager Hermes
 that is a retired shim which handed the process to the updater and exited instead of installing, so
 every `hermes` invocation became a ~40s "update" that drained `hermes-gateway` and still left the
@@ -170,7 +175,7 @@ which is what records the current pin.
 
 ## Requirements
 
-- **Cloud:** API key from [ui.hindsight.vectorize.io](https://ui.hindsight.vectorize.io)
+- **Cloud:** API key from [ui.hindsight.ai](https://ui.hindsight.ai)
 - **Local Embedded:** API key for a supported LLM provider (OpenAI, Anthropic, Gemini, Groq, OpenRouter, MiniMax, Ollama, or any OpenAI-compatible endpoint). Embeddings and reranking run locally — no additional API keys needed.
 - **Local External:** A running Hindsight instance (Docker or self-hosted) reachable over HTTP.
 
@@ -180,7 +185,7 @@ which is what records the current pin.
 hermes memory setup    # select "hindsight"
 ```
 
-The setup wizard installs nothing (dependencies come with the plugin), walks you through configuration, and offers to seed the bank with a **starter memory template** (a curated set of dispositions/instructions for common agent roles) — you can skip it, and it warns before overwriting an already-configured bank.
+The setup wizard installs nothing (dependencies come with the plugin), walks you through configuration, and offers to seed the bank with a **starter memory template** (a curated set of dispositions/instructions for common agent roles) — you can skip it, and it warns before overwriting an already-configured bank. A template's mental models refresh once an hour, each at its own minute, rather than after every consolidation, and an hour with nothing new costs nothing. To move an existing bank to that schedule, set a `refresh_cron` on each mental model in the control plane.
 
 Or manually (cloud mode with defaults):
 ```bash
@@ -190,7 +195,7 @@ echo "HINDSIGHT_API_KEY=your-key" >> ~/.hermes/.env
 
 ### Cloud
 
-Connects to the Hindsight Cloud API. Requires an API key from [ui.hindsight.vectorize.io](https://ui.hindsight.vectorize.io).
+Connects to the Hindsight Cloud API. Requires an API key from [ui.hindsight.ai](https://ui.hindsight.ai).
 
 ### Local Embedded
 
@@ -212,39 +217,163 @@ Points the plugin at an existing Hindsight instance you're already running (Dock
 
 ## Config
 
-Config file: `~/.hermes/hindsight/config.json`
+Each Hermes profile has its own config file: `$HERMES_HOME/hindsight/config.json` (`~/.hermes/hindsight/config.json`
+for the default profile). `hermes memory setup` writes it. The plugin reads the first of these that exists and is
+not empty:
+
+1. `$HERMES_HOME/hindsight/config.json` — this profile only
+2. `~/.hindsight/config.json` — shared by every profile
+3. Environment variables (see Environment Variables)
+
+A profile has exactly one config file. To change settings for one platform, chat or thread (another bank, no
+auto-recall, extra recall banks, different tags), add a `chats` entry. To derive banks
+from the repository, workspace, platform, user or chat, use `bank_id_template` or the
+multiple banks settings below. For fully separate setups, use separate Hermes profiles.
+
+Some keys also accept an older name: `apiKey` for `api_key`, `budget` for `recall_budget`, `prefetch_method` for
+`recall_prefetch_method`, `llmApiKey` for `llm_api_key`.
 
 ### Connection
 
 | Key | Default | Description |
 |-----|---------|-------------|
 | `mode` | `cloud` | `cloud`, `local_embedded`, or `local_external` |
-| `api_url` | `https://api.hindsight.vectorize.io` | API URL (cloud and local_external modes) |
+| `api_url` | `https://api.hindsight.ai` (cloud), `http://localhost:8888` (local_external) | API URL. Falls back to `HINDSIGHT_API_URL` when unset. |
+| `api_key` | — | Hindsight API key. Required for cloud, optional for local_external. Falls back to `HINDSIGHT_API_KEY` when unset; the setup wizard stores it there. |
+| `timeout` | `120` | Seconds to wait for each Hindsight API request. Falls back to `HINDSIGHT_TIMEOUT` when unset. |
 
 ### Memory Bank
 
 | Key | Default | Description |
 |-----|---------|-------------|
 | `bank_id` | `hermes` | Memory bank name (static fallback used when `bank_id_template` is unset or resolves empty) |
-| `bank_id_template` | — | Optional template to derive the bank name dynamically. Placeholders: `{profile}`, `{workspace}`, `{platform}`, `{user}`, `{session}`. Example: `hermes-{profile}` isolates memory per active Hermes profile. Empty placeholders collapse cleanly (e.g. `hermes-{user}` with no user becomes `hermes`). |
-| `bank_mission` | — | Reflect mission (identity/framing for reflect reasoning). Applied via Banks API. |
-| `bank_retain_mission` | — | Retain mission (steers what gets extracted). Applied via Banks API. |
+| `bank_id_template` | — | Optional template to derive the bank name dynamically. Placeholders: `{profile}`, `{workspace}`, `{project}`, `{platform}`, `{user}`, `{session}`, `{chat}` (the chat id), `{thread}` (the thread or topic id). `{project}` is the name of the git repository Hermes runs in; every worktree of a repository resolves to the same name, and it is empty outside a repository or for one rooted at your home directory. Example: `hermes-{profile}` isolates memory per active Hermes profile, `{project}` gives each repository its own bank. Empty placeholders collapse cleanly (e.g. `hermes-{user}` with no user becomes `hermes`). |
+| `mirror_to_own_bank` | `false` | Also write to `bank_id` when the template resolves to a different bank, so a profile keeps its own memory while working in project banks. |
+| `additional_banks` | — | Extra banks to write to and recall from, in priority order. |
+| `recall_additional_banks` | — | Extra banks to recall from but never write to, searched after the write banks. Alias `recallAdditionalBanks`, the name the Claude Code integration uses. A bank also listed in `additional_banks` stays writable. |
+| `trusted_project_dirs` | — | Absolute folders whose git repositories may choose their own bank with a `.hindsight/config.toml`. Empty by default, so a cloned repository cannot redirect your memory. |
+
+A bank's missions, dispositions, mental models and directives come from a [bank template](/templates), which `hermes memory setup` offers to apply, or from the bank's config (control plane or `PATCH /v1/default/banks/{bank_id}/config`). The old `bank_mission` and `bank_retain_mission` keys were never applied and are no longer read.
+
+#### Multiple banks
+
+The primary bank is chosen in this order: a `chats` entry's `bank_id`, then a `.hindsight/config.toml` in a trusted repository, then `bank_id_template`, then `HINDSIGHT_BANK_ID` or `bank_id`. Writes go to the primary, then `bank_id` when `mirror_to_own_bank` is on, then each `additional_banks` entry. Recall searches the same banks and then each `recall_additional_banks` entry, all at once, each with the configured budget and `recall_max_tokens` (or an even share of it when `recall_max_tokens_mode` is `split`); results are merged in that order and deduplicated by text. Reflect uses the primary bank only.
+
+The three list settings take a JSON list or comma-separated text; use the JSON form for a value that contains a comma.
+
+A failing extra bank is skipped for five minutes, with one warning when it goes down and one info line when it answers again; recall and writes cool down separately, and a bank misses the writes made while its writes are cooling down. An extra bank that has not answered after 80% of `timeout` counts as failing, so it never costs the primary its results. A failing primary bank fails the call exactly as it does with a single bank, and a write stops there, before any extra bank is touched.
+
+A repository that is itself inside one of the `trusted_project_dirs` (a linked worktree is judged by where the worktree is) can name its bank in `.hindsight/config.toml` at its root or in any folder below it:
+
+```toml
+bank_id = "acme-billing"
+```
+
+The lookup stops at the repository root. Only `bank_id` is read.
+
+### Per-chat settings — `chats`
+
+One profile often serves several places at once: Telegram topics, a Discord DM, a capture channel, the CLI. `chats`
+changes settings for some of them. Each key names a place, each value holds settings, and **any setting on this page
+can go in an entry**, with the same name and meaning as at the top level:
+
+```json
+{
+  "bank_id": "hermes",
+  "auto_recall": true,
+  "chats": {
+    "pocket": { "auto_recall": false },
+    "telegram/-1009999999999": { "recall_additional_banks": ["peptides"] },
+    "telegram/-1001234567890": { "bank_id_template": "project-a-{thread}" },
+    "telegram/-1001234567890/42": { "bank_id": "home-automation" },
+    "discord": { "retain_tags": ["chat:{chat}"], "recall_indicator": false }
+  }
+}
+```
+
+- `pocket` (a platform alone): every chat on that platform. Here, no auto-recall on a capture channel.
+- `telegram/-1009999999999` (platform and chat): one chat. Here, it also reads the `peptides` bank; other chats don't.
+- `telegram/-1001234567890` with a template: a bank per forum topic (`project-a-17`, `project-a-42`, …), and
+  `project-a` for messages outside a topic.
+- `telegram/-1001234567890/42` (platform, chat and thread): one topic. Here, its own bank.
+
+**Finding the key.** Hermes tells the plugin where each conversation happens, and the key is those values joined by
+`/`: `platform`, then `chat_id`, then `thread_id` when there is one. To get it, send one message in the chat and look
+for this line in Hermes' log (`~/.hermes/logs/agent.log`):
+
+```
+Hindsight initialized: chat=telegram/-1001234567890/42 (no chats entry), mode=cloud, …, bank=hermes (from bank_id), …
+```
+
+Copy the `chat=` value into `chats`. After the next message the same line shows which entry matched
+(`chats['telegram/-1001234567890/42']`) and which bank it picked. The three values are also stored on every memory
+the plugin saves (`platform`, `chat_id`, `thread_id` in its metadata), so a chat that already has memories can be
+read off them in the control plane. Use ids, not chat names: names can change, ids don't. `platform` is Hermes'
+own name for it (`telegram`, `discord`, `slack`, `whatsapp`, `cli`, a platform plugin's name, …).
+
+**Which entry applies.** The most specific key that exists: `platform/chat/thread`, then `platform/chat`, then
+`platform`. Only that one entry applies. Entries don't stack, so a topic entry doesn't inherit its group's entry;
+repeat a setting in both if both need it. With no matching entry, the top level applies unchanged.
+
+**How an entry merges.** A setting in the entry replaces the top-level value. Lists are replaced, not added to:
+`"recall_additional_banks": ["shared", "peptides"]` reads exactly those two, and `[]` reads none. An entry's
+`bank_id` is that chat's bank. It wins over `HINDSIGHT_BANK_ID`, a repository's `.hindsight/config.toml` and the
+top-level `bank_id_template`, unless the same entry also sets `bank_id_template`. Settings that don't exist yet
+work the same way: anything the plugin reads from its config can go in an entry.
+
+**Things to know.**
+
+- The entry is picked when Hermes sets up the agent for a chat. After editing `chats`, restart the gateway
+  (`hermes gateway restart`) so every chat picks up the change.
+- Moving a chat to another bank doesn't move its memories. Earlier memories stay in the old bank; add it to that
+  entry's `recall_additional_banks` to keep reading them.
+- Whether the plugin is available at all (`mode`, and the API key for cloud) is checked with the top-level settings
+  before a chat is known. An entry can still point one chat at another server with `mode`, `api_url` and `api_key`.
+- With `local_embedded`, the daemon's own settings (the Local Embedded LLM keys) belong to
+  its `profile`. To change them for one chat, set a different `profile` in the same entry, so that chat gets its
+  own daemon instead of restarting the shared one.
+- A Discord thread has its own `chat_id`, and Hermes doesn't tell the plugin its parent channel. Give each thread
+  its own entry, or use a `discord` platform entry.
+- `chats` is read from `config.json` only; there is no environment variable for it. Entries don't nest.
+
+#### Tag placeholders
+
+`retain_tags`, `recall_tags`, `recall_exclude_tags` and `reflect_tags` accept `{platform}`, `{chat}`, `{thread}`, `{user}`, `{profile}`,
+`{workspace}` and `{project}`, so one bank can be split softly by chat or topic:
+
+```json
+{ "retain_tags": ["topic:{thread}"], "recall_tags": ["topic:{thread}"], "recall_tags_match": "any_strict" }
+```
+
+A tag whose placeholder is empty is left out (`topic:{thread}` outside a thread adds no tag), so the example above
+recalls everything in a chat without topics. Values are used as they are, not cleaned up like bank names.
 
 ### Recall
 
 | Key | Default | Description |
 |-----|---------|-------------|
 | `recall_budget` | `mid` | Recall thoroughness: `low` / `mid` / `high` |
+| `reflect_budget` | same as `recall_budget` | Reflect thoroughness for the `hindsight_reflect` tool and `recall_prefetch_method: reflect`: `low` / `mid` / `high`. Keep it `low` on a large bank where a `mid` reflect runs past the server's timeout, while recall stays `mid`. |
 | `recall_prefetch_method` | `recall` | Auto-recall method: `recall` (raw facts) or `reflect` (LLM synthesis) |
 | `recall_max_tokens` | `4096` | Maximum tokens for recall results |
+| `recall_max_tokens_mode` | `per_bank` | With several recall banks: `per_bank` gives each bank the full `recall_max_tokens`; `split` divides it evenly across the banks searched, so the total stays under it |
 | `recall_max_input_chars` | `800` | Maximum input query length for auto-recall |
 | `recall_prompt_preamble` | — | Custom preamble for recalled memories in context |
-| `recall_tags` | — | Tags to filter when searching memories |
+| `recall_query_strip_patterns` | — | Regexes, one per line (or a JSON list): lines of the incoming message that match any of them are removed from the auto-recall query before `recall_max_input_chars` is applied. Use it for boilerplate that repeats on every message, such as a provenance header, which would otherwise fill the query and make recall find nothing. If every line matches, the full message is used. The message the model sees is unchanged, and the `hindsight_recall` tool is not affected. |
+| `session_context` | — | Mental models and pages to add to the system prompt when a session starts, in the order listed: a JSON list or comma-separated text of `mental_model:<id>` or `page:<id>` (a bare id is a mental model). Each is read once per session (no LLM call, 5 s limit) and stays the same for the whole session, so prompt caching keeps working; an update shows up in the next session. One that cannot be read is skipped with a warning. In `local_embedded` mode it is skipped when the local daemon is not running yet. |
+| `recall_tags` | — | Tags to filter when searching memories: a JSON list (e.g. `["project-x", "team"]`) or comma-separated text (`"project-x, team"`). Accepts the tag placeholders. |
 | `recall_tags_match` | `any` | Tag matching mode: `any` / `all` / `any_strict` / `all_strict` |
+| `recall_exclude_tags` | — | Tags to keep out of recall (auto-recall and the `hindsight_recall` tool), as a JSON list or comma-separated text (e.g. `"draft, scratch"`). A memory carrying any of them is skipped but stays in the bank; untagged memories and other tags are unaffected. Combines with `recall_tags`; does not apply to reflect. Accepts the tag placeholders. |
+| `reflect_tags` | — | Tags that scope what reflect reasons over (the `hindsight_reflect` tool and `recall_prefetch_method: reflect`), as a JSON list or comma-separated text. Unset, reflect uses the whole bank; `recall_tags` does not apply to reflect. Accepts the tag placeholders. |
+| `reflect_tags_match` | `any` | Tag matching mode for `reflect_tags` |
 | `recall_types` | `observation` | Fact types surfaced by recall (both auto-recall and the `hindsight_recall` tool). Comma-separated string or JSON list. **Default narrowed to `observation` only** (see "Behavior change" below). Set to `observation,world,experience` to also include raw facts. |
+| `recall_min_scores` | — | Minimum relevance per score field, as a JSON object (e.g. `{"reranker": 0.25}` or `{"semantic": 0.5}`). Applies to both auto-recall and the `hindsight_recall` tool. See the tip below. |
 | `auto_recall` | `true` | Automatically recall memories before each turn |
-| `recall_sync` | `false` | Recall synchronously against the *current* message each turn (higher relevance, adds recall latency). Default off: recall runs in the background and is injected on the next turn. |
-| `recall_indicator` | `true` | Show a `👁️ Hindsight — recalled N memories` status line when auto-recall injects memory. Turn off for customer-facing agents. |
+| `recall_cron` | `false` | Also auto-recall in scheduled (cron) runs. Off by default: Hermes starts every cron prompt with a fixed notice longer than `recall_max_input_chars`, so the recall would search for that notice instead of the job and inject unrelated memories. The `hindsight_recall` and `hindsight_reflect` tools still work in cron runs. |
+| `recall_sync` | `false` | Recall synchronously against the *current* message each turn (higher relevance, adds recall latency). Default off: recall runs in the background and is injected on the next turn. The first message of a session starts its own recall and waits up to 3s for it, since nothing ran before it; a slower server leaves that message without memory and injects the result on the next turn. |
+| `recall_indicator` | `true` | Show a `💭 Hindsight — recalled N memories` status line when auto-recall injects memory. Turn off for customer-facing agents. |
+
+Each recalled memory, in auto-recall and in the `hindsight_recall` tool, carries its dates so the model can tell an old fact from a fresh one: `- <text> (mentioned: 2026-10-18) [occurred: 2026-09-01 → 2026-09-03]`. `mentioned` is when the fact was stated, `occurred` is when the event itself happened. Dates are shown in Hermes' configured timezone; a memory without a date shows none.
 
 > **Behavior change — `recall_types` defaults to `observation` only.**
 >
@@ -254,19 +383,58 @@ Config file: `~/.hermes/hindsight/config.json`
 >
 > Restore the broad recall with `"recall_types": "observation,world,experience"` (string or JSON list) in `~/.hermes/hindsight/config.json`. This applies to **both** auto-recall and the `hindsight_recall` tool — both read the same `recall_types` setting (the tool schema has no per-call `types` argument), so narrowing the default narrows both paths.
 
+> **Tip — `recall_min_scores` against off-topic recall.** Recall ranks, it does not judge relevance: a question
+> unrelated to anything stored still comes back with up to `recall_max_tokens` of the least-bad memories. The
+> `reranker` score separates the two cleanly — on a small bank relevant hits scored 0.7-0.97 and unrelated ones
+> 0.0-0.1 — so `"recall_min_scores": {"reranker": 0.25}` in `~/.hermes/hindsight/config.json` turns that noise
+> into an empty recall. The server only guarantees `reranker` and `final` floors; a `semantic` or `keyword` floor
+> prunes just its own retrieval arm there, and a result found by another arm still comes back with a `null` score
+> for that stage. The plugin therefore also checks every floor against the scores each result reports, and rejects
+> a result that does not report the floored stage. Check the scores on your own bank before tuning a floor: with a
+> multilingual embedding model, `{"semantic": 0.5}` separated relevant from unrelated queries better than the
+> reranker did. Unset by default, so nothing changes unless you opt in.
+
+### Pages
+
+Pages are documents Hindsight writes from the bank's memories and keeps up to date, each answering one question. The agent reaches them through tools only; nothing is injected automatically. To put a page in every session's system prompt, use `session_context`.
+
+| Key | Default | Description |
+|-----|---------|-------------|
+| `page_tools` | `true` | Give the agent `hindsight_search_pages` (find pages about a topic: name, id and opening text), `hindsight_read_page` (one page in full) and `hindsight_list_pages` (every page and folder by name). |
+| `page_create_tool` | `false` | Also give the agent `hindsight_create_page` (a name and the question the page answers). Off by default: every page costs model calls each time it refreshes, and the tool tells the agent to create one only when the user asks. Kanban workers that cannot write never get it. |
+
+Renaming, moving and deleting pages are left to the Hindsight UI.
+
 ### Retain
 
 | Key | Default | Description |
 |-----|---------|-------------|
-| `auto_retain` | `true` | Automatically retain conversation turns |
+| `auto_retain` | `true` | Automatically retain conversation turns. Sub-agent (`delegate_task`) runs are never auto-retained, and kanban workers only with `retain_kanban`; their parent session keeps its own turns. |
+| `retain_cron` | `false` | Also auto-retain scheduled (cron) runs. Off by default, so job output stays out of the user's memory; the `hindsight_retain` tool still works in cron runs. |
+| `retain_kanban` | `false` | Let kanban workers write to memory: auto-retain of their turns, the `hindsight_retain` tool and the copy of built-in memory writes. Off by default, so a worker recalls and reflects on its profile's bank but never writes to it. Turn it on when the workers' runs are the only record of their work. |
+| `mirror_builtin_memory` | `true` | Copy built-in memory writes (`MEMORY.md`, `USER.md` adds and replaces) into the bank, tagged `builtin-memory`. Turn it off to keep those notes out of a curated bank; the `hindsight_retain` tool and auto-retain are not affected. |
 | `retain_async` | `true` | Process retain asynchronously on the Hindsight server |
 | `retain_every_n_turns` | `1` | Retain every N turns (1 = every turn) |
-| `retain_context` | `conversation between Hermes Agent and the User` | Context label for retained memories |
-| `retain_tags` | — | Default tags applied to retained memories; merged with per-call tool tags |
+| `retain_context` | `conversation between Hermes Agent and the User` | Context label for retained memories. A sentence saying that what a tool fetched belongs to its source, not to the User or the agent, is always added after it |
+| `retain_tags` | — | Default tags applied to retained memories; merged with per-call tool tags. JSON list or comma-separated text. Accepts the tag placeholders. |
+| `observation_scopes` | `shared` | How observations are grouped by tag during consolidation: `shared` (one scope for the whole bank, so observations merge across sessions; the `session:`/`parent:` tags stay on the facts for filtering), `combined` (one scope per exact tag set, which here means one per session), `per_tag` (one pass per tag), `all_combinations` (every tag subset, expensive), or a JSON list of tag lists for custom scopes (e.g. `[["user:alice"], ["project-x"]]`). |
 | `retain_source` | — | Opt-in `metadata.source` attached to retained memories (identifies the storing client, e.g. `hermes`). Empty by default — no attribution tag ships unless you set it. |
-| `retain_indicator` | `true` | Show a `👁️ Hindsight — saving to memory…` status line when a turn is saved. Turn off for customer-facing agents. |
-| `retain_user_prefix` | `User` | Label used before user turns in auto-retained transcripts |
-| `retain_assistant_prefix` | `Assistant` | Label used before assistant turns in auto-retained transcripts |
+| `retain_strategy` | — | Named retain strategy sent with every stored item (`HINDSIGHT_RETAIN_STRATEGY`). The bank must define it under `retain_strategies`; an unknown name is ignored by the server. Empty lets the bank decide. |
+| `retain_indicator` | `true` | Show a `💭 Hindsight — saving to memory…` status line when a turn is saved (or that earlier saves failed, so a broken save path is not silent). Turn off for customer-facing agents. |
+| `retain_user_prefix` | `User` | Label used before user turns in auto-retained transcripts. A turn Hermes marks as written by another agent gets that agent's name as its role and label instead (`Bot` when it has none) |
+| `retain_assistant_prefix` | `Assistant` | Label used before assistant turns in auto-retained transcripts. The tools the agent called that turn go just before it, as one `Tool call: name(args)` line each (arguments cut short, output never sent), so a reply that summarises a page or video is not stored as the agent's or the user's own experience |
+| `prefetch_waits_for_retain` | `true` | Before the background recall for the next turn, wait until the turn just saved can be found, so recall includes it. Runs off the reply path and adds no response time. |
+| `prefetch_retain_drain_timeout` | `10` | Most seconds that background recall waits for the save above before recalling anyway |
+
+**When a save fails.** Automatic saves are not dropped on the first error:
+
+- If the server can't be reached, times out or answers with a 5xx, the save is kept and sent again before the next one (and once more at exit), up to 5 tries. Each save carries its own operation id, so a resend the server already received is not stored twice.
+- If the server accepts a save and its processing fails later, the plugin asks the server to retry it, up to 3 times. It checks before each new save, so a failure after the process exits is not retried; retry it from the control plane.
+- If the bank keeps no document text (`store_document_text` off), it can't append to a session document. The plugin then stops appending and stores the turns in a separate document per process instead.
+- An error that can never succeed (any other 4xx) is logged and the save is dropped.
+- Saves still unsent when Hermes exits (queued, failed, or not finished within 10 seconds) are written to `~/.hermes/hindsight/unsent-retains/`, and Hermes shows how many. The next session sends them first, to the banks they were meant for. A save that was mid-send at exit may be sent again; with `retain_async` on, the server treats that as a replay. A hard crash (`kill -9`, power loss) can still lose saves that were only queued.
+
+**Context compression.** Every turn is already saved as it happens, so a normal compression loses nothing. With Hermes' `compression.checkpoint_required: true`, the plugin also saves the messages about to be compressed, and waits for the server to confirm, before Hermes compresses them. The save goes into its own document tagged `checkpoint:pre-compress`, and waits up to `timeout` seconds; raise `timeout` if your server's retain takes longer. If that save fails or times out, Hermes keeps the full conversation and does not compress. Kanban workers without `retain_kanban` cannot write, so with that setting Hermes never compresses their conversations.
 
 ### Integration
 
@@ -283,11 +451,13 @@ Config file: `~/.hermes/hindsight/config.json`
 
 | Key | Default | Description |
 |-----|---------|-------------|
-| `llm_provider` | `openai` | `openai`, `anthropic`, `gemini`, `groq`, `openrouter`, `minimax`, `ollama`, `lmstudio`, `openai_compatible` |
-| `llm_model` | per-provider | Model name (e.g. `gpt-4o-mini`, `qwen/qwen3.5-9b`) |
-| `llm_base_url` | — | Endpoint URL for `openai_compatible` (e.g. `http://192.168.1.10:8080/v1`) |
-
-The LLM API key is stored in `~/.hermes/.env` as `HINDSIGHT_LLM_API_KEY`.
+| `llm_provider` | — | `openai`, `anthropic`, `gemini`, `groq`, `openrouter`, `minimax`, `ollama`, `lmstudio`, `openai_compatible`. The setup wizard suggests `openai`. |
+| `llm_model` | — | Model name (e.g. `gpt-6-luna`, `qwen/qwen3.5-9b`). The setup wizard suggests one per provider. |
+| `llm_base_url` | — | Endpoint URL for `openai_compatible` (e.g. `http://192.168.1.10:8080/v1`). Falls back to `HINDSIGHT_API_LLM_BASE_URL`. |
+| `llm_api_key` | — | LLM API key. Usually left out of the file: the setup wizard stores it in `$HERMES_HOME/.env` as `HINDSIGHT_LLM_API_KEY`. |
+| `profile` | `hermes` | Name of the local daemon profile: its data, log and env file under `~/.hindsight/profiles/` are named after it. Give two Hermes profiles different values to keep their local memory apart. |
+| `idle_timeout` | `300` | Seconds of inactivity before the daemon stops; `0` keeps it running. Falls back to `HINDSIGHT_IDLE_TIMEOUT`. |
+| `port_health_grace_timeout` | `30` | Seconds to wait for a slow daemon health check before restarting it. Raise on busy or low-resource machines. `HINDSIGHT_EMBED_PORT_HEALTH_GRACE_TIMEOUT` wins when set. |
 
 The embedded daemon is a subprocess that cannot see the per-turn secret
 scope, so it reads the key from `~/.hindsight/profiles/<profile>.env`
@@ -295,6 +465,11 @@ scope, so it reads the key from `~/.hindsight/profiles/<profile>.env`
 order is explicit config → secret scope → the on-disk profile env, and the
 rewrite path is fail-closed: a build with no key never clobbers a profile
 file that already holds one.
+
+The plugin owns only the LLM, log-level and idle-timeout keys in that file. Anything else in it
+(the port hindsight-embed records, a tenant extension and its `HINDSIGHT_API_TENANT_API_KEY`) is
+left alone and never counts as a config change, and the plugin's client sends that tenant key to
+the daemon.
 
 ## Tools
 
@@ -305,18 +480,50 @@ Available in `hybrid` and `tools` memory modes:
 | `hindsight_retain` | Store information with auto entity extraction; supports optional per-call `tags` |
 | `hindsight_recall` | Multi-strategy search (semantic + entity graph) |
 | `hindsight_reflect` | Cross-memory synthesis (LLM-powered) |
+| `hindsight_search_pages` | Find pages about a topic: one line per page with name, id and opening text (`page_tools`) |
+| `hindsight_read_page` | Read one page in full (`page_tools`) |
+| `hindsight_list_pages` | Every page and folder by name and id (`page_tools`) |
+| `hindsight_create_page` | Create a page from a name and a question, only when the user asks (`page_create_tool`, off by default) |
+
+The model is told to fix wrong memories: when the user says a memory is wrong or out of date, or the
+model finds one is, it stores the correction with `hindsight_retain` (what memory said, what is true
+now, and why). The newer fact then replaces the old one when Hindsight rebuilds its observations.
 
 ## Environment Variables
 
+Set these in the profile's `$HERMES_HOME/.env`. A value in `config.json` wins over its variable, except where noted.
+
+These are used whenever the matching config key is not set:
+
 | Variable | Description |
 |----------|-------------|
-| `HINDSIGHT_API_KEY` | API key for Hindsight Cloud |
-| `HINDSIGHT_LLM_API_KEY` | LLM API key for local mode |
-| `HINDSIGHT_API_LLM_BASE_URL` | LLM Base URL for local mode (e.g. OpenRouter) |
-| `HINDSIGHT_API_URL` | Override API endpoint |
-| `HINDSIGHT_BANK_ID` | Override bank name |
-| `HINDSIGHT_BUDGET` | Override recall budget |
-| `HINDSIGHT_MODE` | Override mode (`cloud`, `local_embedded`, `local_external`) |
+| `HINDSIGHT_API_KEY` | Hindsight API key (`api_key`) |
+| `HINDSIGHT_API_URL` | API endpoint (`api_url`) |
+| `HINDSIGHT_BANK_ID` | Bank name; when set, wins over `bank_id` in `config.json` (a `bank_id_template` and a `chats` entry's `bank_id` still take precedence) |
+| `HINDSIGHT_TIMEOUT` | API request timeout in seconds (`timeout`) |
+| `HINDSIGHT_LLM_API_KEY` | LLM API key for local_embedded (`llm_api_key`); `HINDSIGHT_API_LLM_API_KEY` also works |
+| `HINDSIGHT_API_LLM_BASE_URL` | LLM endpoint for local_embedded (`llm_base_url`) |
+| `HINDSIGHT_IDLE_TIMEOUT` | Daemon idle timeout in seconds (`idle_timeout`) |
+| `HINDSIGHT_EMBED_PORT_HEALTH_GRACE_TIMEOUT` | Daemon health-check grace in seconds; wins over `port_health_grace_timeout` |
+| `HINDSIGHT_RETAIN_TAGS` | Default tags on retained memories (`retain_tags`) |
+| `HINDSIGHT_RETAIN_OBSERVATION_SCOPES` | Observation scopes (`observation_scopes`) |
+| `HINDSIGHT_RETAIN_SOURCE` | `metadata.source` on retained memories (`retain_source`) |
+| `HINDSIGHT_RETAIN_STRATEGY` | Named retain strategy (`retain_strategy`) |
+| `HINDSIGHT_RETAIN_USER_PREFIX` | Label before user turns (`retain_user_prefix`) |
+| `HINDSIGHT_RETAIN_ASSISTANT_PREFIX` | Label before assistant turns (`retain_assistant_prefix`) |
+
+These are used **only when there is no config file at all**. Once `hermes memory setup` has written
+`config.json`, they are ignored; set the config key instead:
+
+| Variable | Description |
+|----------|-------------|
+| `HINDSIGHT_MODE` | Mode: `cloud`, `local_embedded` or `local_external` (`mode`) |
+| `HINDSIGHT_BUDGET` | Recall budget (`recall_budget`) |
+| `HINDSIGHT_REFLECT_BUDGET` | Reflect budget (`reflect_budget`) |
+| `HINDSIGHT_RETAIN_CONTEXT` | Label stored with each retained conversation (`retain_context`) |
+| `HINDSIGHT_RETAIN_INDICATOR` | `false` hides the "saving to memory" status line (`retain_indicator`) |
+| `HINDSIGHT_RECALL_INDICATOR` | `false` hides the "recalled N memories" status line (`recall_indicator`) |
+| `HINDSIGHT_RECALL_SYNC` | `true` recalls against the current message before answering (`recall_sync`) |
 
 ## Client Version
 
@@ -335,7 +542,9 @@ The provider works across every gateway platform. Hermes builds a fresh agent pe
 provider is re-initialized with it, so auto-recall runs for each turn regardless of platform.
 
 Two settings are worth turning off for customer-facing bots: `recall_indicator` and
-`retain_indicator`, which otherwise print a `👁️ Hindsight` status line into the user's channel.
+`retain_indicator`, which otherwise print a `💭 Hindsight` status line into the user's channel.
+
+To use different settings in different chats, topics or platforms, see Per-chat settings.
 
 ## Disabling Hermes' built-in memory
 
@@ -350,15 +559,22 @@ hermes config set memory.user_profile_enabled false   # optional: the USER.md pr
 Setting both to `false` removes the built-in `memory` tool from the agent entirely. Re-enable later
 by setting the same flags back to `true`.
 
+If you keep the built-in stores on, every entry the agent adds or replaces in them is also saved to
+every bank Hindsight writes to, tagged `builtin-memory`, `builtin-target:<memory|user>` and `builtin-action:<add|replace>`,
+so a fact pruned from the size-capped file is not lost. Removals are not mirrored.
+
 ## Troubleshooting
 
 **Tools don't appear in `/tools`** — the provider skips tool registration when it isn't configured.
 Check `hermes memory status` reports `hindsight` as the active provider and `Status: available`. In
 `memory_mode: context` the tools are hidden on purpose.
 
-**`Status: not available` in `local_embedded`** — this plugin's own packages
-(`hindsight-client`, `hindsight-embed`) are missing from the environment, which happens when a venv
-rebuild dropped the plugin member. Run `hermes pm repair` and restart Hermes to rebuild them. The Hindsight server is *not* needed in that venv — it runs as a separate
+**`Status: not available`, or `No module named 'hindsight_client'`** — this plugin's own packages
+(`hindsight-client`, and `hindsight-embed` for `local_embedded`) are missing from the environment
+Hermes is running in. That happens when a venv rebuild dropped the plugin member, or when the gateway
+started before the plugin was installed: a running gateway keeps the environment it started with.
+Run `hermes pm repair`, then `hermes gateway restart` — restarting the desktop app alone does not
+restart a detached gateway. The Hindsight server is *not* needed in that venv — it runs as a separate
 process, and first use downloads it if no `hindsight-api` binary is present yet.
 
 **`Timeout context manager should be used inside a task`** — `hindsight-embed` 0.10.0. Run

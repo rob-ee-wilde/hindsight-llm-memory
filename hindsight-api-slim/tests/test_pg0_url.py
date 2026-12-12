@@ -1,12 +1,13 @@
 """Unit tests for pg0 URL parsing and MemoryEngine startup."""
 
-from unittest.mock import AsyncMock, patch
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
 from hindsight_api import MemoryEngine
 from hindsight_api.engine.task_backend import SyncTaskBackend
-from hindsight_api.pg0 import Pg0Url, parse_pg0_url
+from hindsight_api.pg0 import EmbeddedPostgres, Pg0Url, parse_pg0_url
 
 
 class _StopInitialization(Exception):
@@ -161,3 +162,69 @@ async def test_memory_engine_forwards_pg0_url_fields(db_url: str, expected_extra
             await engine.initialize()
 
     embedded_postgres.assert_called_once_with(name="mydb", port=5544, **expected_extra)
+
+
+async def test_start_without_a_uri_fails_with_a_clear_error() -> None:
+    """A start that hands back no URI is a failed start (#5956), not a server at ``None``."""
+    pg0 = EmbeddedPostgres(name="no-uri", port=None)
+    pg0._pg0 = MagicMock(start=MagicMock(return_value=SimpleNamespace(uri=None)))
+
+    with pytest.raises(RuntimeError, match="returned no connection URI"):
+        await pg0.start(max_retries=2, retry_delay=0)
+    assert pg0._pg0.start.call_count == 2
+
+
+@pytest.mark.parametrize(("data_dir", "warns"), [(None, True), ("/home/u/.pg0/instances/mine/data", False)])
+async def test_start_warns_only_when_it_creates_a_new_instance(
+    data_dir: str | None, warns: bool, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A profile whose DATABASE_URL went missing silently got a new, empty pg0 (#6485): say so."""
+    pg0 = EmbeddedPostgres(name="mine", port=None)
+    pg0._pg0 = MagicMock(
+        info=MagicMock(return_value=SimpleNamespace(data_dir=data_dir)),
+        start=MagicMock(return_value=SimpleNamespace(uri="postgresql://h:h@127.0.0.1:5432/hindsight")),
+    )
+
+    with caplog.at_level("WARNING", logger="hindsight_api.pg0"):
+        await pg0.start(max_retries=1, retry_delay=0)
+
+    assert any("NEW, EMPTY embedded PostgreSQL instance 'mine'" in r.message for r in caplog.records) is warns
+
+
+async def test_start_still_starts_when_the_new_instance_check_fails(caplog: pytest.LogCaptureFixture) -> None:
+    """The check only feeds the #6485 warning; it must never block the start."""
+    pg0 = EmbeddedPostgres(name="mine", port=None)
+    pg0._pg0 = MagicMock(
+        info=MagicMock(side_effect=RuntimeError("pg0 info failed")),
+        start=MagicMock(return_value=SimpleNamespace(uri="postgresql://h:h@127.0.0.1:5432/hindsight")),
+    )
+
+    with caplog.at_level("WARNING", logger="hindsight_api.pg0"):
+        assert await pg0.start(max_retries=1, retry_delay=0) == "postgresql://h:h@127.0.0.1:5432/hindsight"
+
+    assert not any("NEW, EMPTY" in r.message for r in caplog.records)
+
+
+async def test_an_instance_another_process_started_is_used_not_a_failure() -> None:
+    """The API and the worker share one instance and both start it: the second one used to exit."""
+    pg = EmbeddedPostgres(name="shared", port=5591)
+    fake = MagicMock()
+    fake.start.side_effect = RuntimeError("Error: Instance already running (pid: 43509)")
+    fake.info.return_value = SimpleNamespace(running=True, uri="postgresql://u:p@localhost:5591/db")
+    pg._pg0 = fake
+    assert await pg.start(max_retries=2, retry_delay=0) == "postgresql://u:p@localhost:5591/db"
+    assert fake.start.call_count == 1
+
+
+async def test_already_running_with_a_failing_status_check_retries() -> None:
+    """A status check that fails after "already running" must not fail the start: the normal retry runs."""
+    pg = EmbeddedPostgres(name="shared", port=5591)
+    fake = MagicMock()
+    fake.start.side_effect = [
+        RuntimeError("Error: Instance already running (pid: 43509)"),
+        SimpleNamespace(uri="postgresql://u:p@localhost:5591/db"),
+    ]
+    fake.info.side_effect = [SimpleNamespace(data_dir="/d"), RuntimeError("pg0 info failed")]
+    pg._pg0 = fake
+    assert await pg.start(max_retries=2, retry_delay=0) == "postgresql://u:p@localhost:5591/db"
+    assert fake.start.call_count == 2

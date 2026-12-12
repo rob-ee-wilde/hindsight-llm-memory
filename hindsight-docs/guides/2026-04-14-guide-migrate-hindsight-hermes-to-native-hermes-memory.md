@@ -14,7 +14,7 @@ If you need to **migrate `hindsight-hermes` to native Hermes memory**, the good 
 
 That last part matters. Many teams are nervous about migration because they assume it means rebuilding memory from scratch, re-teaching the agent, or manually exporting and importing data. Usually, none of that is required. If your old setup already stored memories in Hindsight, your bank already exists. The native provider can keep using it as long as you preserve the same backend and `bank_id`.
 
-This guide walks through the safe path, including how to back up your current config, uninstall the deprecated plugin cleanly, switch to Hermes's native Hindsight provider, verify recall and tools, and fix the most common migration mistakes. If you want the broader setup reference while you work, keep the [Hermes integration docs](https://hindsight.vectorize.io/sdks/integrations/hermes) and the [Hindsight docs home](https://hindsight.vectorize.io/docs) open in another tab.
+This guide walks through the safe path, including how to back up your current config, uninstall the deprecated plugin cleanly, switch to Hermes's native Hindsight provider, verify recall and tools, and fix the most common migration mistakes. If you want the broader setup reference while you work, keep the [Hermes integration docs](https://hindsight.ai/oss/sdks/integrations/hermes) and the [Hindsight docs home](https://hindsight.ai/oss/docs) open in another tab.
 
 <!-- truncate -->
 
@@ -22,7 +22,7 @@ This guide walks through the safe path, including how to back up your current co
 >
 > 1. Back up your current Hermes and Hindsight config.
 > 2. Uninstall `hindsight-hermes` from the Hermes Python environment.
-> 3. Run `hermes memory setup` and select `hindsight`, or update the native config manually.
+> 3. Run `hermes plugins install hindsight`, then `hermes memory setup` and select `hindsight`, or update the native config manually.
 > 4. Keep the same `bank_id` if you want to preserve your existing memories.
 > 5. Run `hermes memory status`, then test recall on the next turn, not the same turn.
 
@@ -49,7 +49,7 @@ $HOME/.hermes/hermes-agent/venv/bin/python -m pip show hindsight-hermes
 
 If that command prints package metadata, you are almost certainly on the older plugin path.
 
-It is also worth skimming the newer [Hermes integration docs](https://hindsight.vectorize.io/sdks/integrations/hermes), the [quickstart](https://hindsight.vectorize.io/docs/quickstart), and the [Retain API reference](https://hindsight.vectorize.io/docs/api/retain) before you begin. They are useful if you need to double-check how retention and recall behave after the cutover.
+It is also worth skimming the newer [Hermes integration docs](https://hindsight.ai/oss/sdks/integrations/hermes), the [quickstart](https://hindsight.ai/oss/docs/quickstart), and the [Retain API reference](https://hindsight.ai/oss/docs/api/retain) before you begin. They are useful if you need to double-check how retention and recall behave after the cutover.
 
 ## Step by step
 
@@ -128,7 +128,8 @@ If you still see an entry for `hindsight`, you are probably uninstalling from th
 The simplest path is the setup wizard:
 
 ```bash
-hermes memory setup
+hermes plugins install hindsight
+hermes memory setup           # select "hindsight"
 ```
 
 When prompted, select **Hindsight** as the provider. If you are using Hindsight Cloud, enter the same API URL and API key you used before. If you are using local mode, point Hermes at the same local backend or choose local mode in the wizard so it can create the expected native config.
@@ -138,7 +139,7 @@ If you prefer to configure it manually, set the provider and write the same cred
 ```bash
 hermes config set memory.provider hindsight
 printf '%s\n' 'HINDSIGHT_API_KEY=your-key' >> ~/.hermes/.env
-printf '%s\n' 'HINDSIGHT_API_URL=https://api.hindsight.vectorize.io' >> ~/.hermes/.env
+printf '%s\n' 'HINDSIGHT_API_URL=https://api.hindsight.ai' >> ~/.hermes/.env
 ```
 
 Then verify the native config exists:
@@ -160,7 +161,7 @@ A minimal native cloud config looks like this:
 ```json
 {
   "mode": "cloud",
-  "api_url": "https://api.hindsight.vectorize.io",
+  "api_url": "https://api.hindsight.ai",
   "api_key": "hsk_your_token",
   "bank_id": "hermes"
 }
@@ -177,7 +178,7 @@ A minimal native local config looks like this:
 }
 ```
 
-If you want a deeper mental model of what the provider is doing during retention and recall, the [Recall API reference](https://hindsight.vectorize.io/docs/api/recall) and [Retain API reference](https://hindsight.vectorize.io/docs/api/retain) are worth reading.
+If you want a deeper mental model of what the provider is doing during retention and recall, the [Recall API reference](https://hindsight.ai/oss/docs/api/recall) and [Retain API reference](https://hindsight.ai/oss/docs/api/retain) are worth reading.
 
 ### 4. Decide whether to disable Hermes's built-in memory store
 
@@ -347,13 +348,13 @@ For most users, `hybrid` is the safest default. You get automatic recall plus ex
 
 ### Where should I go if I want a more complete setup reference?
 
-Keep the [Hermes integration docs](https://hindsight.vectorize.io/sdks/integrations/hermes), the [docs home](https://hindsight.vectorize.io/docs), and the [quickstart guide](https://hindsight.vectorize.io/docs/quickstart) nearby. If you want to compare how other agent integrations handle shared memory, the [OpenClaw integration docs](https://hindsight.vectorize.io/docs/integrations/openclaw) and [Adding memory to Codex with Hindsight](https://hindsight.vectorize.io/blog/adding-memory-to-codex-with-hindsight) are useful reference points.
+Keep the [Hermes integration docs](https://hindsight.ai/oss/sdks/integrations/hermes), the [docs home](https://hindsight.ai/oss/docs), and the [quickstart guide](https://hindsight.ai/oss/docs/quickstart) nearby. If you want to compare how other agent integrations handle shared memory, the [OpenClaw integration docs](https://hindsight.ai/oss/docs/integrations/openclaw) and [Adding memory to Codex with Hindsight](https://hindsight.ai/oss/blog/adding-memory-to-codex-with-hindsight) are useful reference points.
 
 ## Next Steps
 
-- [Create a Hindsight Cloud account](https://hindsight.vectorize.io) if you want the fastest migration path with a managed backend.
-- Read the [Hermes integration docs](https://hindsight.vectorize.io/sdks/integrations/hermes) for the full configuration surface.
-- Read the [quickstart guide](https://hindsight.vectorize.io/docs/quickstart) if you want a smaller end-to-end Hindsight refresher.
-- Use the [Recall API reference](https://hindsight.vectorize.io/docs/api/recall) when you need to reason about what auto-recall is actually returning.
-- Use the [Retain API reference](https://hindsight.vectorize.io/docs/api/retain) if you want to tune what gets stored in your bank.
-- Compare adjacent workflows like the [OpenClaw integration docs](https://hindsight.vectorize.io/docs/integrations/openclaw) to see how other agent frameworks approach automatic memory injection.
+- [Create a Hindsight Cloud account](https://ui.hindsight.ai) if you want the fastest migration path with a managed backend.
+- Read the [Hermes integration docs](https://hindsight.ai/oss/sdks/integrations/hermes) for the full configuration surface.
+- Read the [quickstart guide](https://hindsight.ai/oss/docs/quickstart) if you want a smaller end-to-end Hindsight refresher.
+- Use the [Recall API reference](https://hindsight.ai/oss/docs/api/recall) when you need to reason about what auto-recall is actually returning.
+- Use the [Retain API reference](https://hindsight.ai/oss/docs/api/retain) if you want to tune what gets stored in your bank.
+- Compare adjacent workflows like the [OpenClaw integration docs](https://hindsight.ai/oss/docs/integrations/openclaw) to see how other agent frameworks approach automatic memory injection.

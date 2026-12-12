@@ -39,6 +39,11 @@ hindsight memory retain "$BANK_ID" "Project deadline: April 15 (extended)" --doc
 hindsight document get "$BANK_ID" notes-2024-03-15
 # [/docs:document-get]
 
+# [docs:document-history]
+# What each retain, fact edit and consolidation did to this document, newest first
+hindsight document history "$BANK_ID" notes-2024-03-15 --limit 50
+# [/docs:document-history]
+
 # [docs:document-update-tags]
 # Replace tags with new values (comma-separated)
 hindsight document update "$BANK_ID" notes-2024-03-15 --tags team-a,team-b
@@ -51,12 +56,30 @@ hindsight document update "$BANK_ID" notes-2024-03-15 --tags ""
 TAGS=$(curl -sf "${HINDSIGHT_URL}/v1/default/banks/${BANK_ID}/documents/notes-2024-03-15" | jq -c '.tags')
 [ "$TAGS" = "[]" ] || { echo "expected no tags, got $TAGS"; exit 1; }
 
+# Start from two tags so the partial update below has one to remove and one to keep.
+hindsight document update "$BANK_ID" notes-2024-03-15 --tags team-a,team-b
+
+# [docs:document-update-tags-partial]
+# Add one tag and remove another; every other tag stays
+hindsight document update "$BANK_ID" notes-2024-03-15 --add-tags team-c --remove-tags team-a
+# [/docs:document-update-tags-partial]
+
+TAGS=$(curl -sf "${HINDSIGHT_URL}/v1/default/banks/${BANK_ID}/documents/notes-2024-03-15" | jq -c '.tags')
+[ "$TAGS" = '["team-b","team-c"]' ] || { echo "expected [\"team-b\",\"team-c\"], got $TAGS"; exit 1; }
+
 # [docs:document-list]
 # List all documents
 hindsight document list "$BANK_ID"
 
 # Filter by ID substring
 hindsight document list "$BANK_ID" --query notes
+
+# Filter by tags (untagged documents are left out)
+hindsight document list "$BANK_ID" --tags team-a
+
+# Compound filter: tagged team-a OR team-b, and NOT archived
+hindsight document list "$BANK_ID" \
+  --tag-groups '[{"or":[{"tags":["team-a"]},{"tags":["team-b"]}]},{"not":{"tags":["archived"]}}]'
 # [/docs:document-list]
 
 # [docs:document-delete]

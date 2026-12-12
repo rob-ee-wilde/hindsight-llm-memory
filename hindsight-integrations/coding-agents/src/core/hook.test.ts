@@ -1,10 +1,11 @@
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { resolveConfig } from "./config";
 import { buildHookOutput, runHook } from "./hook";
-import { diagFilePath } from "./diag";
+import { diagFilePath, readHookEvent } from "./diag";
+import { journalPath, readJournalTranscript } from "./turn-journal";
 import { ReflectError } from "./hindsight";
 import { buildReflectQuery } from "./inject";
 
@@ -22,7 +23,7 @@ afterEach(() => {
 });
 
 /** One page with a preamble and two headed sections. Pages are fetched/cached for the
- *  hindsight_search_knowledge_pages tool but are NEVER auto-injected into context. */
+ *  hindsight_search_pages tool but are NEVER auto-injected into context. */
 const PAGE_CONTENT =
   "Preamble prose about this page.\n\n" +
   "## Retry backoff\n" +
@@ -41,9 +42,9 @@ const UNRELATED_PROMPT = "completely unrelated banana smoothie question";
 function makeClient(
   overrides: Partial<{
     reflect: (query: string, opts: { budget?: string; timeoutMs: number }) => Promise<string>;
-    listPages: () => Promise<unknown>;
+    listPages: (opts?: { timeoutMs?: number }) => Promise<unknown>;
     getPage: (pageId: string) => Promise<unknown>;
-    searchKnowledgePages: (
+    searchPages: (
       query: string,
       opts?: { limit?: number; timeoutMs?: number }
     ) => Promise<{ id: string; name: string; snippet: string }[]>;
@@ -54,13 +55,85 @@ function makeClient(
     reflect: vi.fn(async () => "REFLECT_ANSWER"),
     listPages: vi.fn(async () => ({ items: [{ id: "p1", name: "Uploader guide" }] })),
     getPage: vi.fn(async () => ({ content: PAGE_CONTENT })),
-    searchKnowledgePages: vi.fn(async () => [] as { id: string; name: string; snippet: string }[]),
+    searchPages: vi.fn(async () => [] as { id: string; name: string; snippet: string }[]),
     recallObservations: vi.fn(async () => [] as string[]),
     ...overrides,
   };
 }
 
 describe("buildHookOutput", () => {
+  describe("autoInjectEveryTurns (#5713)", () => {
+    const turn = (
+      cfg: ReturnType<typeof resolveConfig>,
+      client: ReturnType<typeof makeClient>,
+      prompt: string
+    ) => buildHookOutput({ harness: "claude-code", prompt, cfg, client, cacheFile });
+
+    it("recalls again every N turns with the current prompt, silently", async () => {
+      const cfg = resolveConfig({ autoInject: "recall", autoInjectEveryTurns: 2 });
+      const client = makeClient({ recallObservations: vi.fn(async () => ["An observation."]) });
+      const t1 = await turn(cfg, client, "first topic");
+      const t2 = await turn(cfg, client, "second topic");
+      const t3 = await turn(cfg, client, "third topic");
+      expect(client.recallObservations).toHaveBeenCalledTimes(2);
+      expect(client.recallObservations).toHaveBeenLastCalledWith("third topic", expect.anything());
+      expect(t2.context ?? "").not.toContain("<hindsight_memory>");
+      expect(t3.context).toContain("<hindsight_memory>");
+      // The first injection is announced; a refresh is not.
+      expect(t1.notice).toContain("goal");
+      expect(t3.notice).toBeUndefined();
+    });
+
+    it("default recalls once per session", async () => {
+      const cfg = resolveConfig({ autoInject: "recall" });
+      const client = makeClient({ recallObservations: vi.fn(async () => ["An observation."]) });
+      for (const p of ["a", "b", "c"]) await turn(cfg, client, p);
+      expect(client.recallObservations).toHaveBeenCalledTimes(1);
+    });
+
+    it("reflect ignores it", async () => {
+      const cfg = resolveConfig({ autoInject: "reflect", autoInjectEveryTurns: 1 });
+      const client = makeClient();
+      for (const p of ["a", "b", "c"]) await turn(cfg, client, p);
+      expect(client.reflect).toHaveBeenCalledTimes(1);
+    });
+  });
+
+  it("notice is plain text unless the host paints color (#6502)", async () => {
+    const plain = await buildHookOutput({
+      harness: "dcode",
+      prompt: UNRELATED_PROMPT,
+      cfg: resolveConfig({}),
+      client: makeClient(),
+      cacheFile,
+    });
+    expect(plain.notice).toMatch(/^Hindsight · goal/);
+    expect(plain.notice).not.toContain("\x1b");
+    rmSync(cacheFile, { force: true });
+    const painted = await buildHookOutput({
+      harness: "claude-code",
+      prompt: UNRELATED_PROMPT,
+      cfg: resolveConfig({}),
+      client: makeClient(),
+      cacheFile,
+      color: true,
+    });
+    expect(painted.notice).toContain("\x1b[38;2;");
+  });
+
+  it("writeTools false: the memory block does not ask for a correction doc (#6487)", async () => {
+    const out = await buildHookOutput({
+      harness: "claude-code",
+      prompt: UNRELATED_PROMPT,
+      cfg: resolveConfig({ writeTools: false }),
+      client: makeClient(),
+      cacheFile,
+    });
+    expect(out.context).toContain("REFLECT_ANSWER");
+    expect(out.context).not.toContain("hindsight_ingest_document");
+    expect(out.context).not.toContain("hindsight_capture_initiative");
+  });
+
   it("turn 1: injects the reflect answer wrapped in the system-injection preamble", async () => {
     const cfg = resolveConfig({});
     const client = makeClient();
@@ -168,6 +241,32 @@ describe("buildHookOutput", () => {
     expect(client.reflect).toHaveBeenCalledTimes(2);
   });
 
+  it("a permanent 4xx reflect is not retried on a later turn (#5207); 5xx/429 still are", async () => {
+    const cfg = resolveConfig({});
+    const args = { harness: "claude-code", prompt: UNRELATED_PROMPT, cfg, cacheFile };
+    const permanent = makeClient({
+      reflect: vi.fn(async () => {
+        throw new ReflectError("reflect 401", 401, false);
+      }),
+    });
+    const t1 = await buildHookOutput({ ...args, client: permanent });
+    expect(t1.notice).toContain("no memory this turn");
+    expect(JSON.parse(readFileSync(cacheFile, "utf8")).reflectAnswer).toBe("");
+    await buildHookOutput({ ...args, client: permanent });
+    expect(permanent.reflect).toHaveBeenCalledTimes(1);
+
+    for (const status of [429, 503]) {
+      rmSync(cacheFile, { force: true });
+      const transient = makeClient({
+        reflect: vi.fn(async () => {
+          throw new ReflectError(`reflect ${status}`, status, false);
+        }),
+      });
+      await buildHookOutput({ ...args, client: transient });
+      expect(JSON.parse(readFileSync(cacheFile, "utf8")).reflectAnswer).toBeUndefined();
+    }
+  });
+
   it("reflect_failed records the bank, the deadline, and the server's full error body", async () => {
     const diagFile = join(root, "diag.log");
     vi.stubEnv("HINDSIGHT_DIAG_FILE", diagFile);
@@ -194,7 +293,7 @@ describe("buildHookOutput", () => {
       .map((line) => JSON.parse(line))
       .find((entry) => entry.event === "reflect_failed");
     expect(failed.bank).toBe("coding-agent::demo");
-    expect(failed.timeoutMs).toBe(20_000);
+    expect(failed.timeoutMs).toBe(15_000);
     // Past describeError's default 200-char cut, where the root cause usually sits.
     expect(failed.error).toContain("upstream LLM rejected the turn");
   });
@@ -229,7 +328,47 @@ describe("buildHookOutput", () => {
     expect(result.context).not.toContain("<hindsight_memory>");
   });
 
-  it("uses a bounded low-budget reflect with the 20000ms default timeout", async () => {
+  // #6167: run after reflect with no limit, the page list pushed the hook past the host's 30s.
+  it("fetches the page list alongside reflect, bounded by injectTimeoutMs", async () => {
+    const cfg = resolveConfig({ injectTimeoutMs: 1234 });
+    let finishReflect: (answer: string) => void = () => {};
+    const client = makeClient({
+      reflect: vi.fn(() => new Promise<string>((resolve) => (finishReflect = resolve))),
+    });
+    const pending = buildHookOutput({
+      harness: "claude-code",
+      prompt: "p",
+      cfg,
+      client,
+      cacheFile,
+    });
+    await vi.waitFor(() => expect(client.reflect).toHaveBeenCalled());
+    // Reflect has not answered, yet the page list already went out with its own limit.
+    expect(client.listPages).toHaveBeenCalledWith({ timeoutMs: 1234 });
+    finishReflect("REFLECT_ANSWER");
+    const out = await pending;
+    expect(out.pages.map((p) => p.title)).toEqual(["Uploader guide"]);
+  });
+
+  it("a page list that fails keeps the reflect answer", async () => {
+    const cfg = resolveConfig({});
+    const client = makeClient({
+      listPages: async () => {
+        throw new DOMException("The operation was aborted due to timeout", "TimeoutError");
+      },
+    });
+    const out = await buildHookOutput({
+      harness: "claude-code",
+      prompt: "p",
+      cfg,
+      client,
+      cacheFile,
+    });
+    expect(out.context).toContain("REFLECT_ANSWER");
+    expect(out.pages).toEqual([]);
+  });
+
+  it("uses a bounded low-budget reflect with the 15000ms default timeout", async () => {
     const cfg = resolveConfig({});
     const client = makeClient();
     await buildHookOutput({
@@ -241,7 +380,7 @@ describe("buildHookOutput", () => {
     });
     expect(client.reflect).toHaveBeenCalledWith(buildReflectQuery("the prompt"), {
       budget: "low",
-      timeoutMs: 20000,
+      timeoutMs: 15000,
     });
   });
 
@@ -263,7 +402,7 @@ describe("buildHookOutput", () => {
   });
 
   describe("reflect fallback (timeout / 5xx)", () => {
-    const timedOut = () => new ReflectError("reflect timed out after 20000ms", undefined, true);
+    const timedOut = () => new ReflectError("reflect timed out after 15000ms", undefined, true);
     const serverError = () => new ReflectError("reflect 502 bad gateway", 502, false);
     const HIT = { id: "kp-1", name: "Upload retries", snippet: "200ms  jitter\nwindow" };
 
@@ -279,7 +418,7 @@ describe("buildHookOutput", () => {
               now += cfg.reflectTimeoutMs;
               throw timedOut();
             }),
-            searchKnowledgePages: vi.fn(async () => {
+            searchPages: vi.fn(async () => {
               now += 1200;
               return [];
             }),
@@ -291,8 +430,8 @@ describe("buildHookOutput", () => {
             client,
             cacheFile,
           });
-          const budget = injectTimeoutMs ?? 7000;
-          expect(client.searchKnowledgePages).toHaveBeenCalledWith(MATCHING_PROMPT, {
+          const budget = injectTimeoutMs ?? 5000;
+          expect(client.searchPages).toHaveBeenCalledWith(MATCHING_PROMPT, {
             timeoutMs: budget,
           });
           expect(client.recallObservations).toHaveBeenCalledWith(MATCHING_PROMPT, {
@@ -304,12 +443,12 @@ describe("buildHookOutput", () => {
       }
     );
 
-    it("timeout -> injects matching knowledge pages, skips recall, caches it (no retry)", async () => {
+    it("timeout -> injects matching pages, skips recall, caches it (no retry)", async () => {
       const client = makeClient({
         reflect: vi.fn(async () => {
           throw timedOut();
         }),
-        searchKnowledgePages: vi.fn(async () => [HIT]),
+        searchPages: vi.fn(async () => [HIT]),
       });
       const args = {
         harness: "claude-code",
@@ -322,19 +461,19 @@ describe("buildHookOutput", () => {
       const t1 = await buildHookOutput(args);
 
       // No limit argument: it comes from the client's pageSearchLimit.
-      expect(client.searchKnowledgePages).toHaveBeenCalledWith(MATCHING_PROMPT, {
+      expect(client.searchPages).toHaveBeenCalledWith(MATCHING_PROMPT, {
         timeoutMs: expect.any(Number),
       });
       expect(client.recallObservations).not.toHaveBeenCalled();
       expect(t1.context).toContain("<hindsight_memory>");
       expect(t1.context).toContain("- Upload retries (kp-1): 200ms jitter window");
-      expect(t1.context).toContain("hindsight_read_knowledge_page");
+      expect(t1.context).toContain("hindsight_read_page");
       // The turn got memory, so it stays silent — the details live in the diag trail.
       expect(t1.notice).toBeUndefined();
 
       const t2 = await buildHookOutput(args);
       expect(client.reflect).toHaveBeenCalledTimes(1);
-      expect(client.searchKnowledgePages).toHaveBeenCalledTimes(1);
+      expect(client.searchPages).toHaveBeenCalledTimes(1);
       // Injected once, on the turn it ran — like a reflect answer.
       expect(t2.context ?? "").not.toContain("Upload retries");
     });
@@ -358,7 +497,7 @@ describe("buildHookOutput", () => {
         cacheFile,
       });
 
-      expect(client.searchKnowledgePages).toHaveBeenCalledTimes(1);
+      expect(client.searchPages).toHaveBeenCalledTimes(1);
       expect(client.recallObservations).toHaveBeenCalledWith(MATCHING_PROMPT, {
         timeoutMs: expect.any(Number),
       });
@@ -372,8 +511,8 @@ describe("buildHookOutput", () => {
         reflect: vi.fn(async () => {
           throw timedOut();
         }),
-        searchKnowledgePages: vi.fn(async () => {
-          throw new Error("knowledge pages unavailable");
+        searchPages: vi.fn(async () => {
+          throw new Error("pages unavailable");
         }),
         recallObservations: vi.fn(async () => ["An observation."]),
       });
@@ -426,7 +565,7 @@ describe("buildHookOutput", () => {
           client,
           cacheFile,
         });
-        expect(client.searchKnowledgePages).not.toHaveBeenCalled();
+        expect(client.searchPages).not.toHaveBeenCalled();
         expect(client.recallObservations).not.toHaveBeenCalled();
         expect(out.notice).toContain("no memory this turn");
       }
@@ -471,10 +610,9 @@ describe("buildHookOutput", () => {
           client,
           cacheFile: join(root, `${autoInject}-${injectTimeoutMs}.json`),
         });
-        const retrieve =
-          autoInject === "pages" ? client.searchKnowledgePages : client.recallObservations;
+        const retrieve = autoInject === "pages" ? client.searchPages : client.recallObservations;
         expect(retrieve).toHaveBeenCalledWith(MATCHING_PROMPT, {
-          timeoutMs: injectTimeoutMs ?? 7000,
+          timeoutMs: injectTimeoutMs ?? 5000,
         });
         expect(client.reflect).not.toHaveBeenCalled();
       }
@@ -483,7 +621,7 @@ describe("buildHookOutput", () => {
 
   it("autoInject pages: injects page-search hits once, never reflects or recalls", async () => {
     const client = makeClient({
-      searchKnowledgePages: vi.fn(async () => [
+      searchPages: vi.fn(async () => [
         { id: "p1", name: "Uploader guide", snippet: "retry backoff 200ms jitter" },
       ]),
     });
@@ -508,16 +646,16 @@ describe("buildHookOutput", () => {
       client,
       cacheFile,
     });
-    expect(client.searchKnowledgePages).toHaveBeenCalledTimes(1);
+    expect(client.searchPages).toHaveBeenCalledTimes(1);
     expect(next.context ?? "").not.toContain("<hindsight_memory>");
   });
 
-  it("autoInject pages: a FAILED search is retried, an empty one is not", async () => {
+  it("autoInject pages: a FAILED search is retried within its budget", async () => {
     // The retryability fix is not reflect-only. A page search that threw used to cache "" just
     // like a search that matched nothing, so a transient blip cost the whole session (#4607).
     const cfg = resolveConfig({ autoInject: "pages" });
     const client = makeClient({
-      searchKnowledgePages: vi.fn(async () => {
+      searchPages: vi.fn(async () => {
         throw new Error("search boom");
       }),
     });
@@ -525,20 +663,102 @@ describe("buildHookOutput", () => {
     await buildHookOutput(args);
     expect(JSON.parse(readFileSync(cacheFile, "utf8")).reflectAnswer).toBeUndefined();
     await buildHookOutput(args);
-    expect(client.searchKnowledgePages).toHaveBeenCalledTimes(2);
+    expect(client.searchPages).toHaveBeenCalledTimes(2);
     // Budget spent — now it is cached, so a broken search costs 2 turns and then stops.
     expect(JSON.parse(readFileSync(cacheFile, "utf8")).reflectAnswer).toBe("");
     await buildHookOutput(args);
-    expect(client.searchKnowledgePages).toHaveBeenCalledTimes(2);
+    expect(client.searchPages).toHaveBeenCalledTimes(2);
+  });
 
-    // A search that RAN and matched nothing is an answer, not a failure: cached on the first turn.
+  it("autoInject recall: an EMPTY result retries on a later prompt, within a bounded budget", async () => {
+    // An empty first recall used to be cached as "" and stopped injection for the whole session,
+    // although each turn queries with its OWN prompt (#5082).
+    const cfg = resolveConfig({ autoInject: "recall" });
+    const recallObservations = vi
+      .fn<(q: string, o: { timeoutMs: number }) => Promise<string[]>>()
+      .mockResolvedValueOnce([])
+      .mockResolvedValueOnce(["Uploads retry 3 times."]);
+    const client = makeClient({ recallObservations });
+    const args = { harness: "claude-code", prompt: MATCHING_PROMPT, cfg, client, cacheFile };
+    const first = await buildHookOutput(args);
+    expect(first.context ?? "").not.toContain("Uploads retry 3 times.");
+    expect(JSON.parse(readFileSync(cacheFile, "utf8")).reflectAnswer).toBeUndefined();
+    const second = await buildHookOutput(args);
+    expect(second.context).toContain("Uploads retry 3 times.");
+    expect(recallObservations).toHaveBeenCalledTimes(2);
+
+    // Bounded: a bank that never matches stops being asked after five empty turns.
     rmSync(cacheFile, { force: true });
-    const empty = makeClient({ searchKnowledgePages: vi.fn(async () => []) });
-    const emptyArgs = { ...args, client: empty };
-    await buildHookOutput(emptyArgs);
+    const empty = makeClient({ recallObservations: vi.fn(async () => []) });
+    for (let i = 0; i < 7; i++) await buildHookOutput({ ...args, client: empty });
+    expect(empty.recallObservations).toHaveBeenCalledTimes(5);
     expect(JSON.parse(readFileSync(cacheFile, "utf8")).reflectAnswer).toBe("");
-    await buildHookOutput(emptyArgs);
-    expect(empty.searchKnowledgePages).toHaveBeenCalledTimes(1);
+  });
+
+  it("autoInject recall: bounds the query under the server's 500-token cap", async () => {
+    // A 2000-character slice sent ~1000 tokens of CJK, which older servers reject with HTTP 400,
+    // so long or non-Latin prompts got no memory at all (#5476).
+    const recallObservations = vi.fn(
+      async (_q: string, _o: { timeoutMs: number }) => [] as string[]
+    );
+    const client = makeClient({ recallObservations });
+    const cfg = resolveConfig({ autoInject: "recall" });
+    const bytes = (s: string) => Buffer.byteLength(s, "utf8");
+    for (const prompt of ["记忆".repeat(1500), "🧠".repeat(1000), "word ".repeat(1000)]) {
+      rmSync(cacheFile, { force: true });
+      await buildHookOutput({ harness: "claude-code", prompt, cfg, client, cacheFile });
+      const query = recallObservations.mock.calls.at(-1)![0] as string;
+      expect(query.length).toBeGreaterThan(0);
+      expect(prompt.startsWith(query)).toBe(true);
+      // Non-ASCII: never more UTF-8 bytes than the cap (a BPE token spans at least one byte).
+      if (!/^[\x00-\x7f]*$/.test(prompt)) expect(bytes(query)).toBeLessThanOrEqual(500);
+    }
+    // ASCII keeps a useful query length rather than collapsing to the byte bound.
+    expect((recallObservations.mock.calls.at(-1)![0] as string).length).toBe(1000);
+  });
+
+  it("injectQueryMaxChars caps what pages and recall search with, never the reflect goal (#5089)", async () => {
+    const recallObservations = vi.fn(
+      async (_q: string, _o: { timeoutMs: number }) => [] as string[]
+    );
+    const searchPages = vi.fn(
+      async (_q: string, _o?: { timeoutMs?: number }) =>
+        [] as { id: string; name: string; snippet: string }[]
+    );
+    const client = makeClient({ recallObservations, searchPages });
+    const prompt = "🧠".repeat(10) + "word ".repeat(400);
+    const run = async (raw: Parameters<typeof resolveConfig>[0]) => {
+      rmSync(cacheFile, { force: true });
+      await buildHookOutput({
+        harness: "claude-code",
+        prompt,
+        cfg: resolveConfig(raw),
+        client,
+        cacheFile,
+      });
+    };
+    await run({ autoInject: "recall", injectQueryMaxChars: 5 });
+    // Code points, so the emoji pair is never split.
+    expect(recallObservations.mock.calls.at(-1)![0]).toBe("🧠".repeat(5));
+    await run({ autoInject: "pages", injectQueryMaxChars: 30 });
+    expect(searchPages.mock.calls.at(-1)![0]).toBe(Array.from(prompt).slice(0, 30).join(""));
+    // A cap above the built-in bounds changes nothing.
+    await run({ autoInject: "pages", injectQueryMaxChars: 100_000 });
+    expect(searchPages.mock.calls.at(-1)![0]).toBe(prompt.slice(0, 500));
+    // Unset = today's query.
+    await run({ autoInject: "pages" });
+    expect(searchPages.mock.calls.at(-1)![0]).toBe(prompt.slice(0, 500));
+    // Reflect's goal is the whole prompt either way.
+    const reflect = makeClient();
+    rmSync(cacheFile, { force: true });
+    await buildHookOutput({
+      harness: "claude-code",
+      prompt,
+      cfg: resolveConfig({ autoInject: "reflect", injectQueryMaxChars: 5 }),
+      client: reflect,
+      cacheFile,
+    });
+    expect(String(vi.mocked(reflect.reflect).mock.calls[0]![0])).toContain("word word");
   });
 
   it("autoInject recall: injects recalled observations, never reflects or searches pages", async () => {
@@ -553,7 +773,7 @@ describe("buildHookOutput", () => {
       cacheFile,
     });
     expect(client.reflect).not.toHaveBeenCalled();
-    expect(client.searchKnowledgePages).not.toHaveBeenCalled();
+    expect(client.searchPages).not.toHaveBeenCalled();
     expect(out.context).toContain("- Uploads retry 3 times.");
     expect(out.context).not.toContain("synthesis was unavailable");
   });
@@ -603,16 +823,8 @@ describe("buildHookOutput", () => {
     });
     expect(client.reflect).not.toHaveBeenCalled();
     expect(out.context ?? "").not.toContain("<hindsight_memory>");
-    // Tool-only mode's pull trigger: the roster refresh must carry the pages-first rule.
-    const cfg2 = resolveConfig({ autoReflect: false, pageRefreshEveryTurns: 1 });
-    const out2 = await buildHookOutput({
-      harness: "claude-code",
-      prompt: "next",
-      cfg: cfg2,
-      client,
-      cacheFile,
-    });
-    expect(out2.context ?? "").toContain("NEW task or goal");
+    // Tool-only mode's pull trigger: the session's full guide carries the pages-first rule.
+    expect(out.context ?? "").toContain("NEW task or goal");
   });
 
   it("fetches the page ROSTER (ids + titles, no content) on the first turn; nothing injected from it", async () => {
@@ -634,7 +846,7 @@ describe("buildHookOutput", () => {
     expect(result.context).not.toContain("Preamble prose about this page.");
     expect(result.context).not.toContain("200ms jitter window");
     expect(result.context).not.toContain("Auth tokens");
-    expect(result.context).not.toContain("hindsight_read_knowledge_page p1");
+    expect(result.context).not.toContain("hindsight_read_page p1");
     expect(result.context).toContain("Automatically retrieved by Hindsight");
     expect(result.context).toContain("REFLECT_ANSWER");
     // The roster is cached for the cadence-based refresh.
@@ -655,7 +867,7 @@ describe("buildHookOutput", () => {
     });
     expect(result.context).toContain("REFLECT_ANSWER"); // reflect still injected
     expect(result.context).not.toContain(PAGES_HEADER);
-    expect(result.context).not.toContain("hindsight_read_knowledge_page p1");
+    expect(result.context).not.toContain("hindsight_read_page p1");
   });
 
   it("empty page list -> no pages block", async () => {
@@ -672,7 +884,7 @@ describe("buildHookOutput", () => {
     expect(result.context).not.toContain(PAGES_HEADER);
     // The tool NAME now appears in the every-turn guide, so the thing to assert
     // is the absence of a page entry, not of the string.
-    expect(result.context).not.toContain("hindsight_read_knowledge_page p1");
+    expect(result.context).not.toContain("hindsight_read_page p1");
   });
 
   it("injects the page-roster refresh only on cadence turns", async () => {
@@ -686,7 +898,7 @@ describe("buildHookOutput", () => {
       client,
       cacheFile,
     });
-    expect(t1.context).not.toContain("hindsight_knowledge_refresh");
+    expect(t1.context).not.toContain("hindsight_page_refresh");
     // turn 2: multiple of 2 -> refresh injected, listing the page roster
     const t2 = await buildHookOutput({
       harness: "claude-code",
@@ -695,10 +907,18 @@ describe("buildHookOutput", () => {
       client,
       cacheFile,
     });
-    expect(t2.context).toContain("<hindsight_knowledge_refresh>");
+    expect(t2.context).toContain("<hindsight_page_refresh>");
     expect(t2.context).toContain("deliberately NOT listed here");
     // reflect block is NOT re-injected on cadence turns (injected once, on the reflect turn)
     expect(t2.context).not.toContain("REFLECT_ANSWER");
+    // turn 4: a later refresh is the one-line reminder, not the guide again (#6597)
+    const turn = () =>
+      buildHookOutput({ harness: "claude-code", prompt: UNRELATED_PROMPT, cfg, client, cacheFile });
+    await turn();
+    const t4 = await turn();
+    expect(t4.context).toContain("<hindsight_page_refresh>");
+    expect(t4.context).toContain("search them (hindsight_search_pages)");
+    expect(t4.context).not.toContain("CREDITING IS NOT OPTIONAL");
   });
 
   it("listPages rejection: no throw, reflect block still returned, turn still counted", async () => {
@@ -786,5 +1006,65 @@ describe("runHook anti-recursion guard", () => {
     // alone without calling makeClient) proves the guard fired first.
     await runHook({ harness: "claude-code", parse: () => ({}), emit: (c) => ({ c }) }, makeClient);
     expect(makeClient).not.toHaveBeenCalled();
+  });
+});
+
+vi.mock("./diag", async (orig) => ({
+  ...(await orig<typeof import("./diag")>()),
+  readHookEvent: vi.fn(),
+}));
+
+describe("runHook prompt cleaning (#6488)", () => {
+  const spec = {
+    harness: "hs-test-6488",
+    journalPrompt: true,
+    parse: (ev: Record<string, unknown>) => ({
+      prompt: ev.prompt as string,
+      cwd: root,
+      sessionId: "s1",
+    }),
+    emit: (c: string) => ({ c }),
+  };
+
+  beforeEach(() => {
+    vi.stubEnv("HINDSIGHT_AUTO_SEED", "false");
+    vi.stubEnv("HINDSIGHT_API_URL", "http://127.0.0.1:9");
+    vi.stubEnv("HINDSIGHT_BANK_ID", "hs-test-6488");
+    vi.stubEnv("HINDSIGHT_AUTO_INJECT", "reflect");
+  });
+  // The journal and the once-per-session cache both live in this harness's temp directory.
+  afterEach(() =>
+    rmSync(dirname(journalPath(spec.harness, "s1")), { recursive: true, force: true })
+  );
+
+  async function run(prompt: string) {
+    vi.mocked(readHookEvent).mockReturnValue({ prompt });
+    const client = makeClient();
+    const write = vi.spyOn(process.stdout, "write").mockReturnValue(true);
+    try {
+      await runHook(spec, () => client as never);
+    } finally {
+      write.mockRestore();
+    }
+    return client;
+  }
+
+  it("drops a host's <system-reminder> block so the query starts with the user's words", async () => {
+    const boilerplate = "host instructions ".repeat(300);
+    const client = await run(
+      `<system-reminder>\n${boilerplate}\n</system-reminder>\n\nwhy does upload retry fail?`
+    );
+    const journal = readJournalTranscript(journalPath(spec.harness, "s1"));
+    expect(journal.map((t) => t.content)).toEqual(["why does upload retry fail?"]);
+    expect(client.reflect).toHaveBeenCalledTimes(1);
+    const [query] = vi.mocked(client.reflect).mock.calls[0];
+    expect(query).not.toContain("system-reminder");
+    expect(query).toContain("why does upload retry fail?");
+  });
+
+  it("a prompt made only of injected tags is skipped", async () => {
+    const client = await run("<system-reminder>only host text</system-reminder>");
+    expect(existsSync(journalPath(spec.harness, "s1"))).toBe(false);
+    expect(client.reflect).not.toHaveBeenCalled();
   });
 });

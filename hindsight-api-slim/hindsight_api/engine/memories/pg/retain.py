@@ -19,6 +19,7 @@ from datetime import datetime
 from typing import Any
 
 from ..base import DocumentBase, DocumentChunkState, ExistingChunk, RelabelResult
+from . import writes
 
 
 async def read_document_base(
@@ -51,18 +52,28 @@ async def document_updated_at(
 
 
 async def load_existing_chunks(
-    *, conn, fq_table: Callable[[str], str], bank_id: str, document_id: str
+    *,
+    conn,
+    fq_table: Callable[[str], str],
+    bank_id: str,
+    document_id: str,
+    chunk_indices: list[int] | None = None,
 ) -> list[ExistingChunk]:
-    """The document's chunk ids, indexes and content hashes, in chunk order."""
+    """The document's chunk ids, indexes and content hashes, in chunk order.
+
+    ``chunk_indices`` limits the read to those positions.
+    """
+    only_indices = "" if chunk_indices is None else "AND chunk_index = ANY($3::integer[])"
     rows = await conn.fetch(
         f"""
         SELECT chunk_id, chunk_index, content_hash
         FROM {fq_table("chunks")}
-        WHERE document_id = $1 AND bank_id = $2
+        WHERE document_id = $1 AND bank_id = $2 {only_indices}
         ORDER BY chunk_index
         """,
         document_id,
         bank_id,
+        *([] if chunk_indices is None else [chunk_indices]),
     )
     return [
         ExistingChunk(
@@ -142,21 +153,15 @@ async def load_document_chunks(
     from ...db_utils import acquire_with_retry
 
     async with acquire_with_retry(pool) as conn:
-        if include_text:
-            doc_row_at_load = await conn.fetchrow(
-                f"SELECT content_hash, original_text FROM {fq_table('documents')} WHERE id = $1 AND bank_id = $2",
-                document_id,
-                bank_id,
-            )
-            doc_hash_at_load = doc_row_at_load["content_hash"] if doc_row_at_load else None
-            original_text_at_load = doc_row_at_load["original_text"] if doc_row_at_load else None
-        else:
-            doc_hash_at_load = await conn.fetchval(
-                f"SELECT content_hash FROM {fq_table('documents')} WHERE id = $1 AND bank_id = $2",
-                document_id,
-                bank_id,
-            )
-            original_text_at_load = None
+        doc_row_at_load = await conn.fetchrow(
+            f"SELECT content_hash, tags{', original_text' if include_text else ''} "
+            f"FROM {fq_table('documents')} WHERE id = $1 AND bank_id = $2",
+            document_id,
+            bank_id,
+        )
+        doc_hash_at_load = doc_row_at_load["content_hash"] if doc_row_at_load else None
+        original_text_at_load = doc_row_at_load["original_text"] if doc_row_at_load and include_text else None
+        tags_at_load = list(doc_row_at_load["tags"] or []) if doc_row_at_load else None
 
         # Load chunks after the document version. If a concurrent writer commits
         # between these reads, the hash precondition on metadata-only writes (or
@@ -165,7 +170,7 @@ async def load_document_chunks(
             conn=conn, fq_table=fq_table, bank_id=bank_id, document_id=document_id
         )
     return DocumentChunkState(
-        content_hash=doc_hash_at_load, original_text=original_text_at_load, chunks=existing_chunks
+        content_hash=doc_hash_at_load, original_text=original_text_at_load, chunks=existing_chunks, tags=tags_at_load
     )
 
 
@@ -224,8 +229,6 @@ async def delete_document_for_replace(
     outgoing_unit_ids: list[str],
 ) -> datetime | None:
     """Drop the document's links in lock order, its memories, then its row; the row's ``created_at``."""
-    from . import writes
-
     # Drop the outgoing facts' links in lock order before the cascade reaches them: a
     # concurrent delete of a document linked to this one would otherwise lock the
     # same bidirectional pairs from the other end (#4251).
@@ -292,14 +295,14 @@ async def relabel_document_memories(
     final_tags: Callable[[list[str] | None], list[str]],
 ) -> RelabelResult:
     """Set the document's tags, metadata and observation scoping on every memory it owns."""
+    from ...consolidation.consolidator import write_scopes_changed
     from ...metadata_utils import drop_null_values
-    from ...retain.fact_storage import _normalize_scopes
 
-    # Read the scoping the survivors carry BEFORE overwriting it — the cascade below has to
+    # Read the labels the survivors carry BEFORE overwriting them — the cascade below has to
     # know which units actually moved, and after the UPDATE that is no longer answerable.
     prior = await conn.fetch(
         f"""
-        SELECT id, fact_type, tags, observation_scopes
+        SELECT id, fact_type, tags, metadata, observation_scopes
         FROM {fq_table("memory_units")}
         WHERE bank_id = $1 AND document_id = $2
         """,
@@ -312,55 +315,74 @@ async def relabel_document_memories(
         row["id"]
         for row in prior
         if row["fact_type"] in ("experience", "world")
-        and (
-            set(row["tags"] or []) != set(new_tags_by_id[row["id"]])
-            or _normalize_scopes(row["observation_scopes"]) != _normalize_scopes(observation_scopes)
-        )
+        and write_scopes_changed(row["tags"], row["observation_scopes"], new_tags_by_id[row["id"]], observation_scopes)
     ]
 
+    new_metadata = drop_null_values(metadata)
+    metadata_json = json.dumps(new_metadata)
+    scopes_json = json.dumps(observation_scopes) if observation_scopes is not None else None
+
+    # Write only the units whose labels actually differ. `updated_at` is the "this fact was
+    # edited" signal, and consolidation discards an in-flight batch whose sources moved after
+    # it read them (#5614) — so a re-send of an unchanged document must write nothing.
+    # Compared here rather than with IS DISTINCT FROM, which Oracle does not accept.
+    # Grouped by the FINAL array `final_tags` computed, so the value written is the one it
+    # already deduped — a unit whose label tag is also a document tag must not come back
+    # carrying it twice.
+    by_final: dict[tuple[str, ...], list] = {}
+    for row in prior:
+        final = new_tags_by_id[row["id"]]
+        if (
+            # As sets: rows already stored in another order are unchanged, not edited (#6591).
+            set(row["tags"] or []) != set(final)
+            or (conn.parse_json(row["metadata"]) or {}) != new_metadata
+            or conn.parse_json(row["observation_scopes"]) != observation_scopes
+        ):
+            by_final.setdefault(tuple(final), []).append(row["id"])
+
+    # Id lists go out in chunks: on Oracle `= ANY` / `!= ALL` expand to an IN list, and one
+    # longer than 1000 entries is rejected (ORA-01795) — a large document would fail its relabel.
+    def _chunks(ids: list) -> list[list]:
+        return [ids[i : i + 1000] for i in range(0, len(ids), 1000)]
+
+    updated = 0
+    for final, ids in by_final.items():
+        for chunk in _chunks(ids):
+            result = await conn.execute(
+                f"""
+                UPDATE {fq_table("memory_units")}
+                SET tags = $3, metadata = $4, observation_scopes = $5, updated_at = NOW()
+                WHERE bank_id = $1 AND document_id = $2 AND id = ANY($6::uuid[])
+                """,
+                bank_id,
+                document_id,
+                list(final),
+                metadata_json,
+                scopes_json,
+                chunk,
+            )
+            # asyncpg returns a status string like "UPDATE 5"
+            updated += int(result.split()[-1])
+
+    # A unit inserted concurrently was not read above and still has to get the document
+    # labels. One `!= ALL` per chunk; with nothing read there is none, which also keeps an
+    # empty NOT IN (matching no row on Oracle) out of the statement.
+    read_chunks = _chunks([row["id"] for row in prior])
+    unread = " ".join(f"AND id != ALL(${6 + i}::uuid[])" for i in range(len(read_chunks)))
     result = await conn.execute(
         f"""
         UPDATE {fq_table("memory_units")}
         SET tags = $3, metadata = $4, observation_scopes = $5, updated_at = NOW()
-        WHERE bank_id = $1 AND document_id = $2
+        WHERE bank_id = $1 AND document_id = $2 {unread}
         """,
         bank_id,
         document_id,
         tags or [],
-        json.dumps(drop_null_values(metadata)),
-        json.dumps(observation_scopes) if observation_scopes is not None else None,
+        metadata_json,
+        scopes_json,
+        *read_chunks,
     )
-
-    # Restore each survivor's label projection over the blanket write above. Done as a
-    # follow-up rather than folded into that statement so a row inserted concurrently
-    # still gets the document tags and metadata exactly as before — this pass only
-    # touches ids that were read, and a document carrying no label tags issues nothing.
-    # Grouped by the FINAL array `final_tags` computed rather than by the projection
-    # alone, so the value written here is the one it already deduped — a unit whose
-    # label tag is also a document tag must not come back carrying it twice.
-    by_final: dict[tuple[str, ...], list] = {}
-    for row in prior:
-        final = new_tags_by_id[row["id"]]
-        if final != list(tags or []):
-            by_final.setdefault(tuple(final), []).append(row["id"])
-    for final, ids in by_final.items():
-        await conn.execute(
-            f"""
-            UPDATE {fq_table("memory_units")}
-            SET tags = $3, updated_at = NOW()
-            WHERE bank_id = $1 AND document_id = $2 AND id = ANY($4::uuid[])
-            """,
-            bank_id,
-            document_id,
-            list(final),
-            ids,
-        )
-
-    # result is a status string like "UPDATE 5"
-    try:
-        updated = int(result.split()[-1])
-    except (ValueError, IndexError):
-        updated = 0
+    updated += int(result.split()[-1])
     return RelabelResult(updated=updated, rescoped_unit_ids=[str(uid) for uid in rescoped_ids])
 
 
@@ -384,6 +406,10 @@ async def memory_ids_for_chunks(
 
 async def delete_chunks(*, conn, fq_table: Callable[[str], str], bank_id: str, chunk_ids: list[str]) -> None:
     """Delete the named chunks with their memories and links, taking row locks in a total order."""
+    # The chunk delete below cascades to their memories, in whatever order it meets them.
+    await writes.lock_memories_for_delete(
+        conn=conn, fq_table=fq_table, bank_id=bank_id, where="chunk_id = ANY($2::text[])", arg=chunk_ids
+    )
     if getattr(conn, "backend_type", None) == "oracle":
         # Oracle has no ctid, DELETE ... USING or FOR UPDATE inside a CTE, so the
         # ordered-lock form below cannot be ported as is: delete plainly, like
@@ -454,7 +480,10 @@ async def delete_chunks(*, conn, fq_table: Callable[[str], str], bank_id: str, c
                 LEAST(ml.from_unit_id, ml.to_unit_id),
                 GREATEST(ml.from_unit_id, ml.to_unit_id),
                 ml.link_type,
-                COALESCE(ml.entity_id, '00000000-0000-0000-0000-000000000000'::uuid)
+                COALESCE(ml.entity_id, '00000000-0000-0000-0000-000000000000'::uuid),
+                -- Breaks the tie between the two rows of a pair written both ways, which
+                -- otherwise lock in either order (#6051). Same order as ops.delete_unit_links.
+                ml.from_unit_id
             FOR UPDATE OF ml
         )
         DELETE FROM {fq_table("memory_links")} ml

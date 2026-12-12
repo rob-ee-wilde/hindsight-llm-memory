@@ -16,17 +16,21 @@ from dataclasses import dataclass, fields, replace
 from functools import lru_cache
 from types import UnionType
 from typing import TYPE_CHECKING, Any, Union, get_args, get_origin
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from hindsight_api.config import (
+    MCP_SERVER_INSTRUCTIONS_MAX_CHARS,
     RECALL_BUDGET_FUNCTIONS,
     HindsightConfig,
     _get_raw_config,
     normalize_config_dict,
+    validate_observation_scopes,
     validate_retain_chunking_config,
     validate_retain_completion_token_budget,
     validate_retain_image_chunking_config,
 )
-from hindsight_api.engine.memory_engine import fq_table
+from hindsight_api.engine.response_models import MentalModelTrigger, ReflectDefaultOptions
+from hindsight_api.engine.schema import fq_table
 from hindsight_api.extensions.tenant import TenantExtension
 from hindsight_api.models import RequestContext
 
@@ -582,8 +586,8 @@ class ConfigResolver:
 
         # Both of these are merged into a request the API also accepts directly, so
         # hold them to the same contract as the request that carries those fields.
-        if normalized_updates.get("knowledge_page_default_trigger") is not None:
-            _validate_knowledge_page_default_trigger(normalized_updates["knowledge_page_default_trigger"])
+        if normalized_updates.get("page_default_trigger") is not None:
+            _validate_page_default_trigger(normalized_updates["page_default_trigger"])
         if normalized_updates.get("reflect_default_options") is not None:
             _validate_reflect_default_options(normalized_updates["reflect_default_options"])
 
@@ -601,7 +605,14 @@ class ConfigResolver:
                 if not isinstance(strategy_overrides, dict):
                     raise ValueError(f"Invalid retain strategy {strategy_name!r}: must be an object")
                 try:
-                    _validate_config_value_types(normalize_config_dict(strategy_overrides))
+                    normalized_overrides = normalize_config_dict(strategy_overrides)
+                    _validate_config_value_types(normalized_overrides)
+                    # The type check above only sees "str | list"; a strategy's default scopes are
+                    # stamped onto its items, so they need the same shape check as the top level.
+                    if normalized_overrides.get("default_observation_scopes") is not None:
+                        validate_observation_scopes(
+                            normalized_overrides["default_observation_scopes"], "default_observation_scopes"
+                        )
                 except ValueError as e:
                     raise ValueError(f"Invalid retain strategy {strategy_name!r}: {e}") from e
 
@@ -612,11 +623,33 @@ class ConfigResolver:
         if normalized_updates.get("consolidation_strategies") is not None:
             _validate_consolidation_strategies(normalized_updates["consolidation_strategies"])
 
+        if normalized_updates.get("default_observation_scopes") is not None:
+            validate_observation_scopes(normalized_updates["default_observation_scopes"], "default_observation_scopes")
+
         # Validate recall budget fields
         _validate_recall_budget_updates(normalized_updates)
 
+        # Clients put these instructions in the model's context on every connection.
+        instructions = normalized_updates.get("mcp_server_instructions")
+        if isinstance(instructions, str) and len(instructions) > MCP_SERVER_INSTRUCTIONS_MAX_CHARS:
+            raise ValueError(
+                f"mcp_server_instructions must be at most {MCP_SERVER_INSTRUCTIONS_MAX_CHARS} characters, "
+                f"got {len(instructions)}"
+            )
+
+        # A zone name nothing can load would break every retain on the bank.
+        if normalized_updates.get("default_timezone") is not None:
+            try:
+                ZoneInfo(normalized_updates["default_timezone"])
+            except (ZoneInfoNotFoundError, ValueError, TypeError):
+                raise ValueError(
+                    f"default_timezone must be an IANA zone name such as 'Europe/Rome', "
+                    f"got {normalized_updates['default_timezone']!r}"
+                ) from None
+
         # Validate disposition trait fields (1-5 integer scale)
         _validate_disposition_updates(normalized_updates)
+        _validate_reflect_kb_search_updates(normalized_updates)
 
         # Constraints spanning several fields need the whole projected
         # configuration, not just the update. This check is the early one, so a
@@ -822,17 +855,13 @@ def _validate_against_model(key: str, value: dict[str, Any], model: "type[BaseMo
         raise ValueError(f"Invalid {key}: {problems}") from e
 
 
-def _validate_knowledge_page_default_trigger(value: dict[str, Any]) -> None:
+def _validate_page_default_trigger(value: dict[str, Any]) -> None:
     """Reject unknown trigger fields and values ``MentalModelTrigger`` refuses."""
-    from hindsight_api.api.http import MentalModelTrigger
-
-    _validate_against_model("knowledge_page_default_trigger", value, MentalModelTrigger, "trigger")
+    _validate_against_model("page_default_trigger", value, MentalModelTrigger, "trigger")
 
 
 def _validate_reflect_default_options(value: dict[str, Any]) -> None:
     """Reject unknown option fields and values ``ReflectDefaultOptions`` refuses."""
-    from hindsight_api.api.http import ReflectDefaultOptions
-
     _validate_against_model("reflect_default_options", value, ReflectDefaultOptions, "options")
 
 
@@ -1010,6 +1039,19 @@ def _validate_disposition_updates(updates: dict[str, Any]) -> None:
                 continue
             if not isinstance(value, int) or isinstance(value, bool) or not (1 <= value <= 5):
                 raise ValueError(f"{key} must be an integer between 1 and 5, got {value!r}")
+
+
+def _validate_reflect_kb_search_updates(updates: dict[str, Any]) -> None:
+    """Values the type check cannot catch: an unknown media type."""
+    from .knowledge.media import MEDIA_TYPES
+
+    media_types = updates.get("reflect_kb_search_media_types")
+    if media_types is not None:
+        unknown = sorted(set(media_types) - set(MEDIA_TYPES))
+        if unknown:
+            raise ValueError(
+                f"reflect_kb_search_media_types: unknown media types {unknown} (expected some of {list(MEDIA_TYPES)})"
+            )
 
 
 def apply_strategy(config: HindsightConfig, strategy_name: str) -> HindsightConfig:

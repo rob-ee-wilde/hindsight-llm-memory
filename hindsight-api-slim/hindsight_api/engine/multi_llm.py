@@ -20,6 +20,12 @@ Strategies:
   it is stored and no other operation is affected — see ``config.py`` and the
   configuration docs for what this does and does not promise.
 
+A member that fails (after its own retries) is cooled down: for
+``strategy.cooldown_seconds`` it moves to the back of the order, so later requests
+stop paying for its errors and timeouts. Failing again once the cooldown is over
+doubles it (capped at an hour); a success clears it. A cooling member is only deprioritized,
+never removed, so a request still reaches it when every other member fails too.
+
 Batch retain runs on the **first batch-capable member** in declared order (see
 ``batch_provider_impl``), which need not be the primary; once selected, the whole
 batch lifecycle stays on that member and does not fail over. Every other direct
@@ -30,10 +36,12 @@ paths.
 
 import logging
 import threading
-import uuid
+import time
+from collections.abc import Callable
 from typing import TYPE_CHECKING, Any
 
 from ..config import LLM_STRATEGY_FAILOVER, LLM_STRATEGY_METADATA, LLMStrategyConfig
+from .llm_interface import ProviderRateLimitResetError
 from .llm_wrapper import LLMProvider, OutputTooLongError
 
 if TYPE_CHECKING:
@@ -41,6 +49,10 @@ if TYPE_CHECKING:
     from .llm_wrapper import ConfiguredLLMProvider, LLMToolCallResult
 
 logger = logging.getLogger(__name__)
+
+# A fixed cap rather than per-member reset schedules: hourly probing finds a
+# daily quota back soon enough; schedule-aware routing is a router's job (LiteLLM).
+_MAX_COOLDOWN_SECONDS = 3600
 
 
 def _should_failover(exc: BaseException) -> bool:
@@ -118,6 +130,8 @@ class MultiLLMProvider:
                 f"{len(members)} members (primary + indexed); they must match."
             )
         self._scheduler = _WeightedRoundRobin(weights)
+        self._failures: dict[int, int] = {}
+        self._cooldown_until: dict[int, float] = {}
 
         if strategy.mode == LLM_STRATEGY_METADATA:
             for route in strategy.routes or []:
@@ -139,9 +153,29 @@ class MultiLLMProvider:
             # over into another member's lane.
             return [0]
         if self._strategy.mode == LLM_STRATEGY_FAILOVER:
-            return list(range(n))
-        start = self._scheduler.next()
-        return [(start + i) % n for i in range(n)]
+            order = list(range(n))
+        else:
+            start = self._scheduler.next()
+            order = [(start + i) % n for i in range(n)]
+        # Cooling members go last (stable sort keeps their relative order).
+        now = time.monotonic()
+        return sorted(order, key=lambda i: self._cooldown_until.get(i, 0.0) > now)
+
+    def _cool_down(self, idx: int) -> float:
+        """Record a failure of member ``idx``; return its cooldown in seconds."""
+        base = self._strategy.cooldown_seconds
+        if not base or len(self._members) == 1:
+            return 0.0
+        now = time.monotonic()
+        # Already cooling: concurrent in-flight calls (or a last-resort try) failing
+        # together are one outage, not several, so only a failure after the
+        # cooldown ended doubles it. Otherwise a burst would jump straight to the cap.
+        if self._cooldown_until.get(idx, 0.0) > now:
+            return self._cooldown_until[idx] - now
+        failures = self._failures[idx] = self._failures.get(idx, 0) + 1
+        delay = min(base * 2 ** (failures - 1), _MAX_COOLDOWN_SECONDS)
+        self._cooldown_until[idx] = now + delay
+        return delay
 
     def member_for_metadata(self, metadata: dict[str, Any] | None) -> LLMProvider | None:
         """The member selected by a retained item's metadata, or ``None``.
@@ -160,41 +194,100 @@ class MultiLLMProvider:
                 return self._members[route.member]
         return None
 
-    async def _dispatch(self, method_name: str, **kwargs: Any) -> Any:
-        last_exc: BaseException | None = None
+    async def _dispatch(
+        self, method_name: str, accept_reply: Callable[[Any], bool] | None = None, **kwargs: Any
+    ) -> Any:
+        failures: list[BaseException] = []
+        rejected: Any = None
         order = self._member_order()
         for position, idx in enumerate(order):
             member = self._members[idx]
             try:
-                return await getattr(member, method_name)(**kwargs)
+                result = await getattr(member, method_name)(**kwargs)
+                if accept_reply is not None and not accept_reply(result):
+                    # A reply the caller cannot use is this member failing this input,
+                    # not the member being down: try the next member, but don't cool this
+                    # one down. Gemma 4 on vLLM, decoding retain unconstrained, sometimes
+                    # answers with the JSON schema from its prompt instead of the facts;
+                    # that is a normal reply to the transport, so without this the chain
+                    # never reaches its fallback and the whole document fails to retain.
+                    remaining = len(order) - position - 1
+                    logger.warning(
+                        "LLM member %d (%s/%s) gave an unusable reply on %s%s",
+                        idx,
+                        member.provider,
+                        member.model,
+                        method_name,
+                        f"; trying next member ({remaining} left)" if remaining else "; no members left",
+                    )
+                    rejected = result
+                    continue
             except BaseException as e:  # noqa: BLE001 - re-raised unless it should fail over
                 if not _should_failover(e):
                     raise
-                last_exc = e
+                failures.append(e)
                 remaining = len(order) - position - 1
+                cooldown = self._cool_down(idx)
                 logger.warning(
-                    "LLM member %d (%s/%s) failed on %s: %s%s",
+                    "LLM member %d (%s/%s) failed on %s: %s%s%s",
                     idx,
                     member.provider,
                     member.model,
                     method_name,
                     e,
+                    f"; trying it last for {cooldown:.0f}s" if cooldown else "",
                     f"; trying next member ({remaining} left)" if remaining else "; no members left",
                 )
-        # All members failed; surface the last error (loop ran at least once).
-        assert last_exc is not None
-        raise last_exc
+                continue
+            if self._failures.pop(idx, None):
+                self._cooldown_until.pop(idx, None)
+                logger.info("LLM member %d (%s/%s) recovered", idx, member.provider, member.model)
+            return result
+        # Every member rejected or failed. A rejected reply goes back to the caller, whose
+        # own handling of an unusable reply applies, as it would without a chain.
+        if rejected is not None:
+            return rejected
+        assert failures  # the loop ran at least once
+        # A member that failed without a reset time may work on the next plain retry, so
+        # its error wins. When every member is rate-limited until a known time, raise the
+        # earliest reset: the caller parks the operation until then, and one member is
+        # usable again at that point. Try order must not decide how long we wait.
+        resets = [e for e in failures if isinstance(e, ProviderRateLimitResetError)]
+        if len(resets) < len(failures):
+            raise next(e for e in reversed(failures) if not isinstance(e, ProviderRateLimitResetError))
+        raise min(resets, key=lambda e: e.retry_at)
 
-    async def call(self, messages: list[dict[str, Any]], **kwargs: Any) -> Any:
-        return await self._dispatch("call", messages=messages, **kwargs)
+    async def call(
+        self, messages: list[dict[str, Any]], accept_reply: Callable[[Any], bool] | None = None, **kwargs: Any
+    ) -> Any:
+        """Call the members in order. ``accept_reply`` lets the caller reject a reply that
+        parsed but is unusable, which then counts as that member failing the input."""
+        return await self._dispatch("call", accept_reply=accept_reply, messages=messages, **kwargs)
 
     async def call_with_tools(
         self,
         messages: list[dict[str, Any]],
         tools: list[dict[str, Any]],
+        accept_reply: Callable[[Any], bool] | None = None,
         **kwargs: Any,
     ) -> "LLMToolCallResult":
-        return await self._dispatch("call_with_tools", messages=messages, tools=tools, **kwargs)
+        # A 200 with neither a tool call nor text gives the caller nothing to act on
+        # (Gemini sometimes does this, #6936): try the next member, as for any
+        # unusable reply. Text alone is kept: the caller may answer from it, or read a
+        # call the model wrote out as text (#6520). ``accept_reply`` adds the caller's
+        # own test on top, as ``call`` takes it (#7313).
+        def usable(result: Any) -> bool:
+            if not (result.tool_calls or (result.content or "").strip()):
+                return False
+            return accept_reply is None or accept_reply(result)
+
+        return await self._dispatch(
+            "call_with_tools",
+            accept_reply=usable,
+            messages=messages,
+            tools=tools,
+            **kwargs,
+        )
 
     # ── lifecycle ────────────────────────────────────────────────────────────────
 
@@ -285,18 +378,10 @@ class MultiLLMProvider:
         """Mirror ``LLMProvider.with_config`` so the strategy runs inside the
         per-operation configured wrapper (gemini-safety + trace contextvars wrap
         every member call)."""
-        from .llm_trace import LLMTraceContext
+        from .llm_trace import operation_trace_context
         from .llm_wrapper import ConfiguredLLMProvider
 
-        trace_ctx = None
-        if bank_id is not None or operation is not None or metadata:
-            trace_ctx = LLMTraceContext(
-                bank_id=bank_id,
-                operation=operation,
-                metadata=dict(metadata or {}),
-                trace_id=str(uuid.uuid4()),
-                operation_span_id=str(uuid.uuid4()),
-            )
+        trace_ctx = operation_trace_context(bank_id, operation, metadata)
         return ConfiguredLLMProvider(self, config.llm_gemini_safety_settings, trace_ctx)
 
     # ── attribute passthrough ────────────────────────────────────────────────────

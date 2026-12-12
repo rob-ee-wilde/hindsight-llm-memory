@@ -21,6 +21,8 @@ storage instead of the seam.
 
 from __future__ import annotations
 
+import asyncio
+import json
 import os
 import uuid
 from datetime import datetime, timezone
@@ -29,20 +31,29 @@ from unittest.mock import patch
 import pytest
 
 from hindsight_api.engine.chunk_ids import build_chunk_id
+from hindsight_api.engine.db import DatabaseBackend
 from hindsight_api.engine.memories import create_memories, get_memories, set_memories
 from hindsight_api.engine.memories.base import (
     DOC_META_FILE_STORAGE_KEY,
+    DOC_META_RETAIN_PARAMS,
+    META_OBSERVATION_SCOPES,
+    DocumentCursor,
     EntityPrunePassResult,
     MemoriesExtension,
     RecallArms,
     RelinkPassResult,
+    RetagResult,
     RetainResult,
     RetainSession,
     ScanPage,
+    StatsSummaryAggregates,
     StoredMemory,
+    StoreWriteConflict,
+    SummaryMemory,
 )
 from hindsight_api.engine.memories.postgres import PostgresMemories
 from hindsight_api.engine.schema import fq_store_table
+from hindsight_api.extensions import OperationValidationError
 
 
 class InMemoryMemories(MemoriesExtension):
@@ -93,7 +104,7 @@ class InMemoryMemories(MemoriesExtension):
         # The document store: one record per document, each carrying its extracted text and the
         # ordered chunk texts — the bodies a store that owns them keeps out of Postgres.
         self.documents: dict[str, dict] = {}
-        # The knowledge-page index, per bank. Unlike the dicts above this one is DERIVED — the
+        # The page index, per bank. Unlike the dicts above this one is DERIVED — the
         # page's row lives in Postgres either way, so this holds only what a search needs.
         self.knowledge_pages: dict[str, dict] = {}
         # Proof the engine went through the interface rather than around it.
@@ -122,6 +133,13 @@ class InMemoryMemories(MemoriesExtension):
         doc = self.documents.get(str(document_id))
         if doc is not None:
             doc["tags"] = list(tags)
+
+    async def set_document_observation_scopes(self, *, bank_id, document_id, observation_scopes):
+        doc = self.documents.get(str(document_id))
+        if doc is not None:
+            params = json.loads(doc["metadata"].get(DOC_META_RETAIN_PARAMS) or "{}")
+            params["observation_scopes"] = observation_scopes
+            doc["metadata"][DOC_META_RETAIN_PARAMS] = json.dumps(params)
 
     async def set_document_file(self, *, bank_id, document_id, storage_key, original_name, content_type):
         self.calls.append("set_document_file")
@@ -671,14 +689,19 @@ class InMemoryMemories(MemoriesExtension):
         file_bytes=None,
         file_content_type="",
         file_original_name="",
-        expect_watermark=None,
+        expect_content_hash=None,
+        keep_chunk_text=True,
     ):
         self.calls.append("put_document")
+        if expect_content_hash is not None:
+            stored = self.documents.get(str(document_id), {}).get("content_hash", "")
+            if stored != expect_content_hash:
+                raise StoreWriteConflict(f"document {document_id} holds {stored!r}, not {expect_content_hash!r}")
         self.documents[str(document_id)] = {
             "id": str(document_id),
             "content_hash": content_hash,
             "original_text": original_text,
-            "chunk_texts": list(chunk_texts),
+            "chunk_texts": list(chunk_texts) if keep_chunk_text else [""] * len(chunk_texts),
             "tags": list(tags or []),
             "metadata": dict(metadata or {}),
             "file_content_type": file_content_type,
@@ -750,6 +773,22 @@ class InMemoryMemories(MemoriesExtension):
         self.calls.append("memories_timeseries")
         return []
 
+    async def stats_summary(self, *, conn, fq_table, bank_id, start, end, entity_limit, tag_groups=None):
+        self.calls.append("stats_summary")
+
+        # A store that answers only what is cheap for it: the earliest memory. The rest stays
+        # None, which the endpoint passes on as "can't say".
+        def when(row: StoredMemory) -> datetime | None:
+            return row.mentioned_at or row.created_at
+
+        rows = sorted(
+            (r for r in self.rows.values() if (t := when(r)) is not None and start <= t < end),
+            key=lambda r: when(r),
+        )
+        return StatsSummaryAggregates(
+            first_memory=SummaryMemory(text=rows[0].text, time=when(rows[0])) if rows else None
+        )
+
     async def observation_scope_counts(self, *, conn, fq_table, bank_id, limit=100, offset=0, tag_groups=None):
         self.calls.append("observation_scope_counts")
         # Same paged shape as list_tags above: the histogram is the store's to group,
@@ -770,7 +809,7 @@ class InMemoryMemories(MemoriesExtension):
             "offset": offset,
         }
 
-    # -- the knowledge-page index -------------------------------------------
+    # -- the page index -------------------------------------------
     #
     # Kept as a dict beside the memory rows, so the engine's routing is exercised end to end
     # rather than mocked. The ranking is deliberately crude — substring for text, ordering by the
@@ -782,23 +821,21 @@ class InMemoryMemories(MemoriesExtension):
     def _pages(self, bank_id):
         return self.knowledge_pages.setdefault(bank_id, {})
 
-    async def index_knowledge_pages(self, bank_id, entries):
-        self.calls.append("index_knowledge_pages")
+    async def index_pages(self, bank_id, entries):
+        self.calls.append("index_pages")
         pages = self._pages(bank_id)
         for e in entries:
             pages[e.page_id] = e
 
-    async def delete_knowledge_pages(self, bank_id, page_ids):
-        self.calls.append("delete_knowledge_pages")
+    async def delete_pages(self, bank_id, page_ids):
+        self.calls.append("delete_pages")
         pages = self._pages(bank_id)
         for pid in page_ids:
             pages.pop(pid, None)
 
-    async def search_knowledge_pages(
-        self, bank_id, *, embedding, text, limit, tags=None, tags_match="any", tag_groups=None
-    ):
-        self.calls.append("search_knowledge_pages")
-        from hindsight_api.engine.memories.base import KnowledgePageMatch
+    async def search_pages(self, bank_id, *, embedding, text, limit, tags=None, tags_match="any", tag_groups=None):
+        self.calls.append("search_pages")
+        from hindsight_api.engine.memories.base import PageMatch
 
         needle = (text or "").lower()
         hits = [
@@ -806,9 +843,9 @@ class InMemoryMemories(MemoriesExtension):
             for e in self._pages(bank_id).values()
             if (not needle or needle in e.index_text.lower()) and (not tags or set(tags) & set(e.tags))
         ]
-        return [KnowledgePageMatch(page_id=e.page_id, score=1.0) for e in hits][:limit]
+        return [PageMatch(page_id=e.page_id, score=1.0) for e in hits][:limit]
 
-    async def search_knowledge_pages_semantic(
+    async def search_pages_semantic(
         self,
         bank_id,
         *,
@@ -819,8 +856,8 @@ class InMemoryMemories(MemoriesExtension):
         tag_groups=None,
         exclude_ids=None,
     ):
-        self.calls.append("search_knowledge_pages_semantic")
-        from hindsight_api.engine.memories.base import KnowledgePageMatch
+        self.calls.append("search_pages_semantic")
+        from hindsight_api.engine.memories.base import PageMatch
 
         excluded = set(exclude_ids or ())
         hits = [
@@ -828,18 +865,18 @@ class InMemoryMemories(MemoriesExtension):
             for e in self._pages(bank_id).values()
             if e.page_id not in excluded and (not tags or set(tags) & set(e.tags))
         ]
-        return [KnowledgePageMatch(page_id=e.page_id, score=0.9) for e in hits][:limit]
+        return [PageMatch(page_id=e.page_id, score=0.9) for e in hits][:limit]
 
-    async def list_knowledge_pages(self, bank_id):
-        self.calls.append("list_knowledge_pages")
-        from hindsight_api.engine.memories.base import KnowledgePageRef
+    async def list_pages(self, bank_id):
+        self.calls.append("list_pages")
+        from hindsight_api.engine.memories.base import PageRef
 
-        return [KnowledgePageRef(page_id=e.page_id, updated_at=e.updated_at) for e in self._pages(bank_id).values()]
+        return [PageRef(page_id=e.page_id, updated_at=e.updated_at) for e in self._pages(bank_id).values()]
 
     # -- transfer (#4969): the archive and document provenance an export/import carries ----------
 
-    async def dump_archived_memories(self, *, conn, fq_table, bank_id):
-        return [
+    async def iter_archived_memories(self, *, backend, fq_table, bank_id, page_size):
+        yield [
             {
                 "text": row.text,
                 "fact_type": row.fact_type,
@@ -889,6 +926,13 @@ class _InMemoryRetainSession(RetainSession):
 
     async def commit(self) -> RetainResult:
         self._store.calls.append("session.commit")
+        # The append precondition, checked for every part BEFORE anything is written: a store's
+        # commit is one atomic entry, so a lost race writes nothing at all.
+        for part in self._parts:
+            if part.expect_content_hash is not None:
+                stored = self._store.documents.get(part.document_id, {}).get("content_hash", "")
+                if stored != part.expect_content_hash:
+                    raise StoreWriteConflict(f"document {part.document_id} moved under this retain")
         unit_ids: dict[str, list[str]] = {}
         for part in self._parts:
             # Session parts carry FactRecord objects and the store's document schema,
@@ -1209,12 +1253,22 @@ async def test_retain_refuses_a_bank_the_store_has_closed_to_writes(restore_defa
 
 import inspect  # noqa: E402
 
+# Old page-hook names, kept only so a store written before the rename is still called; the
+# new hooks forward to them. A complete store implements the new names. Remove in 2.x.
+_DEPRECATED_ALIASES = {
+    "index_knowledge_pages",
+    "delete_knowledge_pages",
+    "search_knowledge_pages",
+    "search_knowledge_pages_semantic",
+    "list_knowledge_pages",
+}
+
 
 def _iface_methods() -> dict:
     """Every public method MemoriesExtension declares in its own body (not properties)."""
     out = {}
     for name, obj in vars(MemoriesExtension).items():
-        if name.startswith("_"):
+        if name.startswith("_") or name in _DEPRECATED_ALIASES:
             continue
         if isinstance(obj, (staticmethod, classmethod)):
             obj = obj.__func__
@@ -1416,6 +1470,40 @@ def _stored(unit_id, text, fact_type, **kw):
     return StoredMemory(unit_id=unit_id, text=text, fact_type=fact_type, created_at=datetime.now(timezone.utc), **kw)
 
 
+class _CapsItsPages(InMemoryMemories):
+    """A store that serves at most 1,000 rows a page, whatever ``limit`` asks for, and records
+    every ``limit`` it was asked — the shape of a store with a page cap."""
+
+    def __init__(self, config=None):
+        super().__init__(config)
+        self.asked: list[int] = []
+
+    async def scan_memories(self, *, conn, fq_table, bank_id, limit=100, page_token="", **kwargs):
+        self.asked.append(limit)
+        return await super().scan_memories(
+            conn=conn, fq_table=fq_table, bank_id=bank_id, limit=min(limit, 1000), page_token=page_token, **kwargs
+        )
+
+
+async def test_whole_set_reads_page_to_the_end_without_an_oversized_page():
+    """A default that needs every matching memory pages to the end: one call with a huge limit
+    stops at the store's page cap, and a store that sizes its admission by the limit reserves
+    memory for rows it will never return."""
+    store = _CapsItsPages()
+    for i in range(2500):
+        uid = str(uuid.UUID(int=i + 1))
+        store.rows[uid] = _stored(uid, f"fact {i}", "world")
+
+    scope = await store.bank_memories_of_type(conn=None, fq_table=None, bank_id="b", fact_type="world")
+    assert sorted(scope.unit_ids) == sorted(store.rows)
+    assert store.asked and max(store.asked) <= 1000
+
+    store.asked.clear()
+    requeued = await store.clear_observations_and_requeue(conn=None, fq_table=None, bank_id="b")
+    assert requeued == 0
+    assert len(store.asked) == 3 and max(store.asked) <= 1000
+
+
 async def test_store_document_bodies_carries_retain_params(restore_default_store):
     """A store that owns the whole retain has NO SQL `documents` row, so anything the write path
     does not put in the store record is lost outright.
@@ -1451,6 +1539,130 @@ async def test_store_document_bodies_carries_retain_params(restore_default_store
     carried = store.documents[doc_id]["metadata"].get("retain_params")
     assert carried is not None, "retain_params must reach the store record, not be dropped"
     assert _json.loads(carried) == params, carried
+
+
+async def test_store_document_bodies_keeps_no_text_for_a_bank_that_keeps_none(restore_default_store):
+    """A bank with `store_document_text` off keeps neither its body nor its chunk texts in the
+    store, as the SQL path keeps neither (#6249). The chunks still go over: the store needs their
+    text to record the hashes delta retain diffs against, and is told not to keep it."""
+    from hindsight_api.engine.retain.orchestrator import _store_document_bodies
+
+    store = InMemoryMemories({})
+    set_memories(store)
+    suffix = uuid.uuid4().hex[:8]
+    doc_id = f"doc-{suffix}"
+
+    class _Cfg:
+        store_document_text = False
+
+    await _store_document_bodies(
+        bank_id=f"seam-notext-{suffix}",
+        document_id=doc_id,
+        combined_content="Alice moved to Berlin.",
+        chunk_texts=["Alice moved to Berlin."],
+        merged_tags=None,
+        config=_Cfg(),
+    )
+    assert store.documents[doc_id]["original_text"] is None
+    assert store.documents[doc_id]["chunk_texts"] == [""]
+
+
+async def test_batched_body_flush_keeps_no_text_for_a_bank_that_keeps_none(restore_default_store):
+    """The end-of-retain flush writes several documents in one `put_documents` call, which builds
+    its own arguments rather than going through `_store_document_bodies`: it must honour
+    `store_document_text` the same way (#6249)."""
+    from hindsight_api.engine.retain.orchestrator import (
+        DocumentBodyAccumulator,
+        DocumentBodyMeta,
+        flush_document_bodies,
+    )
+
+    class _Batching(InMemoryMemories):
+        async def put_documents(self, *, bank_id, documents):
+            self.calls.append("put_documents")
+            await super().put_documents(bank_id=bank_id, documents=documents)
+
+    store = _Batching({})
+    set_memories(store)
+
+    class _Cfg:
+        store_document_text = False
+
+    def _acc(text: str) -> DocumentBodyAccumulator:
+        acc = DocumentBodyAccumulator(
+            meta=DocumentBodyMeta(
+                bank_id="bank-notext",
+                content_hash="h",
+                combined_content=text,
+                merged_tags=None,
+                config=_Cfg(),
+                retain_params=None,
+                expect_content_hash=None,
+            )
+        )
+        acc.slices[0] = [text]
+        return acc
+
+    await flush_document_bodies({"doc-a": _acc("Alice moved to Berlin."), "doc-b": _acc("Bob moved to Rome.")})
+
+    assert "put_documents" in store.calls, "two documents must go as one batch, the path under test"
+    for doc_id in ("doc-a", "doc-b"):
+        assert store.documents[doc_id]["original_text"] is None
+        assert store.documents[doc_id]["chunk_texts"] == [""]
+
+
+async def test_metadata_only_re_put_keeps_no_text_for_a_bank_that_keeps_none(monkeypatch, restore_default_store):
+    """An unchanged re-send re-puts the record to change its labels. It used to re-put the full
+    body whatever the bank said, so a bank that keeps no text got it back on every re-send
+    (#6249)."""
+    from contextlib import asynccontextmanager
+    from types import SimpleNamespace
+
+    from hindsight_api.engine.retain import orchestrator as orch
+    from hindsight_api.engine.retain.types import RetainContent
+
+    store = InMemoryMemories({})
+    set_memories(store)
+    await store.put_document(
+        bank_id="bank-notext",
+        document_id="doc-1",
+        content_hash="v1",
+        original_text=None,
+        chunk_texts=["Alice moved to Berlin."],
+        keep_chunk_text=False,
+    )
+
+    class _NoConnection:
+        @asynccontextmanager
+        async def transaction(self):
+            yield
+
+    @asynccontextmanager
+    async def _no_connection(_pool):
+        yield _NoConnection()
+
+    async def _relabel(*_a, **_k):
+        return None
+
+    monkeypatch.setattr(orch, "acquire_with_retry", _no_connection)
+    monkeypatch.setattr(orch.fact_storage, "update_memory_units_metadata_and_tags", _relabel)
+
+    result = await orch._delta_metadata_only(
+        pool=SimpleNamespace(ops=None),
+        bank_id="bank-notext",
+        contents_dicts=[{"content": "Alice moved to Berlin.", "document_id": "doc-1", "tags": ["team-b"]}],
+        contents=[RetainContent(content="Alice moved to Berlin.")],
+        document_id="doc-1",
+        document_tags=None,
+        log_buffer=[],
+        start_time=0.0,
+        outbox_callback=None,
+        config=SimpleNamespace(store_document_text=False, default_observation_scopes=None),
+    )
+
+    assert result is not None
+    assert store.documents["doc-1"]["original_text"] is None
+    assert store.documents["doc-1"]["chunk_texts"] == [""]
 
 
 async def test_store_document_bodies_omits_absent_retain_params(restore_default_store):
@@ -1865,6 +2077,62 @@ async def test_ensuring_a_bank_ensures_its_storage(memory, request_context, rest
     assert "lifecycle-bank" in store.ensured
 
 
+class _ProbesTheRow(InMemoryMemories):
+    """Records, on each ensure, whether the bank row was already visible to other requests."""
+
+    def __init__(self, backend: DatabaseBackend):
+        super().__init__({})
+        self._backend = backend
+        self.row_was_there: list[bool] = []
+
+    async def ensure_bank_storage(self, bank_id: str) -> None:
+        from hindsight_api.engine.retain import bank_utils
+
+        self.row_was_there.append(await bank_utils.bank_exists(self._backend, bank_id))
+        await super().ensure_bank_storage(bank_id)
+
+
+async def test_storage_is_ensured_before_the_bank_row_is_visible(memory, request_context, restore_default_store):
+    """The row is what makes a bank readable to every other request, so the storage goes first.
+
+    A store that owns its storage faults a read against a bank whose storage is not there yet —
+    correctly, since it cannot tell that from storage that has gone missing. With the row written
+    first, every request arriving in the gap gets that fault on a bank that was only just asked
+    for, and the gap is not nominal: the create is a round trip to an external service. A client
+    that creates a bank and immediately reads it is the normal case, not a race to be tolerated.
+    """
+    store = _ProbesTheRow(await memory._get_backend())
+    set_memories(store)
+
+    await memory._ensure_bank_exists("storage-first-bank", request_context)
+
+    assert store.row_was_there == [False], "the bank row must not be visible before its storage exists"
+
+
+async def test_importing_a_bank_ensures_its_storage_before_the_row(memory, request_context, restore_default_store):
+    """Import writes the bank row itself, bypassing the create path, so it needs the same order."""
+    from hindsight_api.engine.db_utils import acquire_with_retry
+    from hindsight_api.engine.transfer import export_bank
+
+    bank_id = f"storage-first-import-{uuid.uuid4().hex[:8]}"
+    backend = await memory._get_backend()
+    # Exported and deleted under the default store, so only the restore runs against the probe.
+    await memory.ensure_bank_profile(bank_id=bank_id, request_context=request_context)
+    async with acquire_with_retry(backend) as conn:
+        archive = await export_bank(conn, bank_id)
+    await memory.delete_bank(bank_id, request_context=request_context)
+
+    store = _ProbesTheRow(backend)
+    set_memories(store)
+    try:
+        await memory.import_bank_async(archive, request_context)
+    finally:
+        await memory.delete_bank(bank_id, request_context=request_context)
+
+    # Later ensures of the now-existing bank see the row; only the first one, the import's, must not.
+    assert store.row_was_there[:1] == [False], "the restored bank row must not be visible before its storage"
+
+
 async def test_ensuring_an_existing_bank_still_ensures_its_storage(memory, request_context, restore_default_store):
     """Ensuring is not gated on the bank row having just been inserted.
 
@@ -1993,15 +2261,16 @@ async def test_store_owned_bank_stops_writing_the_postgres_page_search_columns(
     set_memories(store)
     bank = "seam-kp-bank"
     try:
-        page = await memory.create_knowledge_page(
+        page = await memory.create_page(
             bank,
             name="Quarterly revenue",
             source_query="revenue",
             content="Revenue forecast for the platform team.",
             request_context=request_context,
         )
+        await memory.wait_for_background_tasks()  # the create hands its index write off
         # It reached the store's index -- otherwise "not in Postgres" would just mean "lost".
-        assert "index_knowledge_pages" in store.calls
+        assert "index_pages" in store.calls
         assert store.knowledge_pages.get(bank), "the page must be searchable in the store"
 
         backend = await memory._get_backend()
@@ -2026,6 +2295,37 @@ async def test_store_owned_bank_stops_writing_the_postgres_page_search_columns(
         # index stops that, and both are per-SCHEMA, so they need the deployment-level decision this
         # per-bank flag cannot make. Asserting NULL here would encode a saving that does not exist.
     finally:
+        await memory.delete_bank(bank, request_context=request_context)
+
+
+async def test_a_create_does_not_wait_on_the_page_index_write(memory, request_context, restore_default_store):
+    """The create answers before the store has acked the page's index write.
+
+    A store may pace writes per bank, so waiting here made a burst of creates on one bank take
+    seconds each. The write still has to land: the page is searchable once it does.
+    """
+    release = asyncio.Event()
+
+    class SlowIndex(InMemoryMemories):
+        async def index_pages(self, bank_id, entries):
+            await release.wait()
+            await super().index_pages(bank_id, entries)
+
+    store = SlowIndex({})
+    set_memories(store)
+    bank = "seam-kp-slow-index"
+    try:
+        model = await asyncio.wait_for(
+            memory.create_mental_model(bank, "Refund window", "refunds?", "", request_context=request_context),
+            timeout=30,
+        )
+        assert not store.knowledge_pages.get(bank), "the index write is still held, so nothing is indexed yet"
+
+        release.set()
+        await memory.wait_for_background_tasks()
+        assert model["id"] in store.knowledge_pages[bank], "the handed-off write must still land"
+    finally:
+        release.set()
         await memory.delete_bank(bank, request_context=request_context)
 
 
@@ -2128,7 +2428,8 @@ class _NoRowsConn:
         return None
 
     async def fetchval(self, sql, *args):
-        return None
+        # Except the bank's own row: the export refuses a bank that does not exist.
+        return 1 if sql.startswith("SELECT 1 FROM") and "banks" in sql else None
 
 
 async def test_export_carries_a_store_owned_banks_archived_memories():
@@ -2511,13 +2812,13 @@ async def test_a_resumed_streaming_retain_reports_a_store_owned_documents_unit_i
 
 
 # ---------------------------------------------------------------------------
-# Retag requeue gate (#4969). The base `retag_document_memories` cleared the consolidation
-# marker on every retag, even one that invalidated nothing — so the document's memories were
-# re-consolidated for no reason, and the marker saying they already had been was lost.
+# Retag requeue gate. A memory is requeued exactly when the retag moves the observation scopes
+# it resolves to (#5593) — whether or not it had an observation there, since it was never
+# consolidated in its new scope (#5309). One whose scopes stay put keeps its marker (#4969).
 # ---------------------------------------------------------------------------
 
 
-async def _retag(store: InMemoryMemories) -> int:
+async def _retag(store: InMemoryMemories) -> RetagResult:
     return await store.retag_document_memories(
         conn=None,
         ops=None,
@@ -2536,14 +2837,46 @@ def _consolidated_fact(when: datetime) -> StoredMemory:
     )
 
 
-async def test_a_retag_that_deletes_no_observation_keeps_the_consolidation_marker():
+async def test_a_retag_that_moves_a_memory_requeues_it_without_an_observation():
+    store = InMemoryMemories({})
+    store.rows["fact-1"] = _consolidated_fact(datetime.now(timezone.utc))
+
+    result = await _retag(store)
+    assert result == RetagResult(invalidated_observations=0, requeued_units=1)
+    assert store.rows["fact-1"].tags == ["new"]
+    assert store.rows["fact-1"].consolidated_at is None
+
+
+async def test_a_scope_only_change_keeps_tags_and_requeues_only_what_moved():
     when = datetime.now(timezone.utc)
     store = InMemoryMemories({})
     store.rows["fact-1"] = _consolidated_fact(when)
+    store.rows["fact-2"] = StoredMemory(
+        unit_id="fact-2",
+        text="another fact",
+        fact_type="world",
+        document_id="doc-1",
+        tags=["old"],
+        observation_scopes=[["old"]],
+        consolidated_at=when,
+    )
 
-    assert await _retag(store) == 0
-    assert store.rows["fact-1"].tags == ["new"]
+    result = await store.retag_document_memories(
+        conn=None,
+        ops=None,
+        fq_table=None,
+        bank_id="bank-x",
+        document_id="doc-1",
+        tags=None,
+        retagged=lambda old: list(old or []),
+        rescoped=lambda _scopes: '[["old"]]',
+    )
+
+    # fact-1 (combined over ["old"]) and fact-2 ([["old"]]) both resolve to {"old"}: no move.
+    assert result == RetagResult()
+    assert store.rows["fact-1"].tags == ["old"]
     assert store.rows["fact-1"].consolidated_at == when
+    assert store.rows["fact-2"].consolidated_at == when
 
 
 async def test_a_retag_that_deletes_an_observation_requeues_its_sources():
@@ -2553,9 +2886,88 @@ async def test_a_retag_that_deletes_an_observation_requeues_its_sources():
         unit_id="obs-1", text="an observation", fact_type="observation", source_memory_ids=["fact-1"]
     )
 
-    assert await _retag(store) == 1
+    assert await _retag(store) == RetagResult(invalidated_observations=1, requeued_units=1)
     assert "obs-1" not in store.rows
     assert store.rows["fact-1"].consolidated_at is None
+
+
+# Scope-aware invalidation (#5593): under `shared` the tags are not the scope, so a retag or a
+# re-retain relabel moves no observation and must requeue nothing.
+
+
+async def test_a_retag_under_shared_scopes_keeps_its_observations():
+    when = datetime.now(timezone.utc)
+    store = InMemoryMemories({})
+    store.rows["fact-1"] = _consolidated_fact(when)
+    store.rows["fact-1"].observation_scopes = "shared"
+    store.rows["obs-1"] = StoredMemory(
+        unit_id="obs-1", text="an observation", fact_type="observation", source_memory_ids=["fact-1"]
+    )
+
+    assert await _retag(store) == RetagResult()
+    assert "obs-1" in store.rows
+    assert store.rows["fact-1"].tags == ["new"]
+    assert store.rows["fact-1"].consolidated_at == when
+
+
+@pytest.mark.parametrize(
+    ("scopes", "moved"),
+    [("shared", False), ([["team"]], False), ("combined", True), (None, True), ("per_tag", True)],
+)
+async def test_relabel_reports_only_memories_whose_scopes_move(scopes, moved):
+    store = InMemoryMemories({})
+    store.rows["fact-1"] = StoredMemory(
+        unit_id="fact-1",
+        text="a fact",
+        fact_type="world",
+        document_id="doc-1",
+        tags=["team", "session:1"],
+        observation_scopes=scopes,
+    )
+
+    result = await store.relabel_document_memories(
+        conn=None,
+        fq_table=None,
+        bank_id="bank-x",
+        document_id="doc-1",
+        tags=["team", "session:2"],
+        metadata={},
+        observation_scopes=scopes,
+        final_tags=lambda _old: ["team", "session:2"],
+    )
+
+    assert result.rescoped_unit_ids == (["fact-1"] if moved else [])
+
+
+async def test_relabel_with_unchanged_labels_patches_nothing():
+    """#5614: a patch moves `updated_at`, which consolidation reads as "this fact was edited" — so
+    re-sending a document with the same tags, metadata and scopes must patch no memory, and a real
+    change must still patch it."""
+    store = InMemoryMemories({})
+    store.rows["fact-1"] = StoredMemory(
+        unit_id="fact-1",
+        text="a fact",
+        fact_type="world",
+        document_id="doc-1",
+        tags=["team"],
+        metadata={"src": "v1"},
+        observation_scopes="shared",
+    )
+
+    async def _relabel(metadata):
+        return await store.relabel_document_memories(
+            conn=None,
+            fq_table=None,
+            bank_id="bank-x",
+            document_id="doc-1",
+            tags=["team"],
+            metadata=metadata,
+            observation_scopes="shared",
+            final_tags=lambda _old: ["team"],
+        )
+
+    assert (await _relabel({"src": "v1"})).updated == 0
+    assert (await _relabel({"src": "v2"})).updated == 1
 
 
 async def test_the_engine_resolves_entities_in_sql_whatever_store_is_configured(
@@ -2594,3 +3006,89 @@ async def test_the_engine_resolves_entities_in_sql_whatever_store_is_configured(
             await _teardown_memory_engine(engine)
     finally:
         set_memories(real_store)
+
+
+async def _store_owned_document(memory, request_context, store: InMemoryMemories) -> None:
+    class _Fact:
+        fact_text = "the cat sat on the mat"
+        fact_type = "world"
+        tags = ["session:1"]
+
+    await store.put_document(
+        bank_id="seam-bank", document_id="d", content_hash="h", original_text="x", chunk_texts=["x"], tags=["session:1"]
+    )
+    await store.insert_facts(conn=None, ops=None, bank_id="seam-bank", facts=[_Fact()], document_id="d")
+    await memory.ensure_bank_profile("seam-bank", request_context=request_context)
+
+
+async def test_engine_scope_patch_writes_the_store_record_and_its_memories(
+    memory, request_context, restore_default_store
+):
+    """#5309 on a store-owned bank: the record's retain params carry the new scope (what reprocess
+    replays) and the memories are rescoped, all through the seam."""
+    store = InMemoryMemories({})
+    set_memories(store)
+    await _store_owned_document(memory, request_context, store)
+
+    assert await memory.update_document("d", "seam-bank", observation_scopes="shared", request_context=request_context)
+
+    params = json.loads(store.documents["d"]["metadata"][DOC_META_RETAIN_PARAMS])
+    assert params["observation_scopes"] == "shared"
+    # The change queues consolidation, which runs inline here and adds an observation row.
+    facts = [m for m in store.rows.values() if m.fact_type == "world"]
+    # The seam carries a memory's scopes in its metadata bag (META_OBSERVATION_SCOPES).
+    assert [(m.metadata or {}).get(META_OBSERVATION_SCOPES) for m in facts] == ['"shared"']
+    assert facts[0].tags == ["session:1"], "a scope-only change keeps the tags"
+
+
+async def test_engine_scope_patch_is_refused_by_a_store_without_support(memory, request_context, restore_default_store):
+    """A store that cannot rewrite the record's params answers 400 and nothing moves — rescoping
+    the memories alone would be undone by the next reprocess."""
+
+    class _NoScopeWrites(InMemoryMemories):
+        set_document_observation_scopes = MemoriesExtension.set_document_observation_scopes
+
+    store = _NoScopeWrites({})
+    set_memories(store)
+    await _store_owned_document(memory, request_context, store)
+
+    with pytest.raises(OperationValidationError) as e:
+        await memory.update_document("d", "seam-bank", observation_scopes="shared", request_context=request_context)
+    assert e.value.status_code == 400
+    assert [(m.metadata or {}).get(META_OBSERVATION_SCOPES) for m in store.rows.values()] == [None]
+
+
+async def test_a_store_that_pages_by_position_walks_with_a_cursor_and_keeps_the_first_total():
+    """The document cursor is one token for every store (#7184). A store that only pages by
+    position resumes at the rows already served, and later pages keep the first page's total
+    even when the store's own count moves mid-walk."""
+    store = InMemoryMemories({})
+    store.documents = {f"doc-{i}": {"metadata": {}} for i in range(5)}
+    page_args = dict(
+        backend=None,
+        fq_table=None,
+        bank_id="b",
+        search_query=None,
+        tags=None,
+        tags_match="any_strict",
+        tag_groups=None,
+        time_field=None,
+        start_date=None,
+        end_date=None,
+        limit=2,
+        offset=0,
+    )
+    seen: list[str] = []
+    totals: list[int] = []
+    cursor = None
+    while True:
+        page = await store.list_documents_page(**page_args, cursor=DocumentCursor.decode(cursor) if cursor else None)
+        seen += [item["id"] for item in page["items"]]
+        totals.append(page["total"])
+        cursor = page["next_cursor"]
+        if not cursor:
+            break
+        store.documents[f"late-{len(seen)}"] = {"metadata": {}}  # the store's count moves mid-walk
+
+    assert seen[:5] == [f"doc-{i}" for i in range(5)]
+    assert totals == [5] * len(totals)

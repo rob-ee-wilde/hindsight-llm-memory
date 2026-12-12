@@ -126,9 +126,9 @@ async def _seed_fact_row(memory: MemoryEngine, bank_id: str, text: str) -> str:
     """Insert one real memory and return its id.
 
     Canned ``based_on`` entries have to name rows that actually exist: a refresh now
-    checks its stored grounding against the live memories and treats a document whose
-    citations resolve to nothing as a restored/copied bank rather than as evidence
-    about this one (see ``reflect.retractions``). Synthetic ids would trip that.
+    checks its stored grounding against the live memories and rebuilds a document whose
+    citations resolve to nothing from scratch (``grounding_gone``, see
+    ``reflect.retractions``). Synthetic ids would trip that.
     """
     from types import SimpleNamespace
 
@@ -198,6 +198,85 @@ class TestDeltaRefreshPlumbing:
         assert refreshed is not None
         assert refreshed["content"] == "# Team\n\nRegenerated from scratch.\n"
         assert len(llm_calls) == 0, "Delta merge LLM call must not happen in full mode"
+
+        await memory.delete_bank(bank_id, request_context=request_context)
+
+    async def test_full_refresh_of_a_delta_model_regenerates_and_keeps_delta(
+        self,
+        memory: MemoryEngine,
+        request_context: RequestContext,
+        patch_reflect,
+        patch_llm_call,
+    ):
+        """``mode="full"`` regenerates a delta model's content once, stamps
+        ``last_full_refreshed_at``, and leaves the trigger on delta — the next plain
+        refresh is a delta again (#4340)."""
+        bank_id = f"test-full-refresh-{uuid.uuid4().hex[:8]}"
+        await memory.ensure_bank_profile(bank_id, request_context=request_context)
+        mm = await memory.create_mental_model(
+            bank_id=bank_id,
+            name="Team Info",
+            source_query="Tell me about the team",
+            content="# Team\n\nOriginal content.",
+            trigger={"mode": "delta"},
+            request_context=request_context,
+        )
+        # A delta refresh with nothing to change: delta mode, so no full stamp.
+        patch_reflect(memory, text="ignored")
+        patch_llm_call(memory, returns=[])
+        after_delta = await memory.refresh_mental_model(
+            bank_id=bank_id, mental_model_id=mm["id"], request_context=request_context
+        )
+        assert after_delta["last_full_refreshed_at"] is None
+
+        patch_reflect(memory, text="# Team\n\nRegenerated from scratch.")
+        llm_calls = patch_llm_call(memory, returns="should-not-be-called")
+        refreshed = await memory.refresh_mental_model(
+            bank_id=bank_id, mental_model_id=mm["id"], mode="full", request_context=request_context
+        )
+
+        assert refreshed["content"] == "# Team\n\nRegenerated from scratch.\n"
+        assert len(llm_calls) == 0, "a full refresh must not run the delta merge"
+        assert refreshed["last_full_refreshed_at"] is not None
+        assert refreshed["trigger"]["mode"] == "delta"
+
+        # The next plain refresh runs the model's own mode again: with a new fact
+        # to integrate, that is the delta merge call.
+        patch_reflect(
+            memory,
+            text="ignored",
+            facts=[{"id": "obs-bob", "text": "Bob joined the team", "type": "observation", "context": None}],
+        )
+        llm_calls = patch_llm_call(memory, returns=[])
+        await memory.refresh_mental_model(bank_id=bank_id, mental_model_id=mm["id"], request_context=request_context)
+        assert len(llm_calls) == 1
+
+        await memory.delete_bank(bank_id, request_context=request_context)
+
+    async def test_a_full_refresh_over_an_empty_scope_still_counts_as_full(
+        self,
+        memory: MemoryEngine,
+        request_context: RequestContext,
+    ):
+        """Nothing in scope means the content is kept — but the run was a full one,
+        so it is recorded; otherwise a full_refresh_cron would fire every tick."""
+        bank_id = f"test-full-empty-{uuid.uuid4().hex[:8]}"
+        await memory.ensure_bank_profile(bank_id, request_context=request_context)
+        mm = await memory.create_mental_model(
+            bank_id=bank_id,
+            name="Homelab",
+            source_query="What runs in the homelab?",
+            content="# Homelab\n\nA NAS.",
+            trigger={"mode": "delta"},
+            request_context=request_context,
+        )
+
+        refreshed = await memory.refresh_mental_model(
+            bank_id=bank_id, mental_model_id=mm["id"], mode="full", request_context=request_context
+        )
+
+        assert refreshed["content"].startswith("# Homelab")
+        assert refreshed["last_full_refreshed_at"] is not None
 
         await memory.delete_bank(bank_id, request_context=request_context)
 
@@ -369,6 +448,33 @@ class TestDeltaRefreshPlumbing:
 
         await memory.delete_bank(bank_id, request_context=request_context)
 
+    async def test_refresh_reads_only_the_best_page_whole(
+        self,
+        memory: MemoryEngine,
+        request_context: RequestContext,
+        patch_reflect,
+    ):
+        """A refresh keeps the lean page budget; reflect's default raised its cost ~50% (#5787)."""
+        from hindsight_api.engine.reflect.tools import REFRESH_MENTAL_MODELS_SEARCH_MAX_TOKENS
+
+        bank_id = f"test-page-budget-{uuid.uuid4().hex[:8]}"
+        await memory.ensure_bank_profile(bank_id, request_context=request_context)
+        mm = await memory.create_mental_model(
+            bank_id=bank_id,
+            name="API Reference",
+            source_query="Document the API",
+            content="## Old\n\nOriginal.\n",
+            trigger={"mode": "full"},
+            request_context=request_context,
+        )
+        calls = patch_reflect(memory, text="# Team\n\nSomething.\n")
+
+        await memory.refresh_mental_model(bank_id=bank_id, mental_model_id=mm["id"], request_context=request_context)
+
+        assert calls[0]["reflect_search_mental_models_max_tokens_override"] == REFRESH_MENTAL_MODELS_SEARCH_MAX_TOKENS
+
+        await memory.delete_bank(bank_id, request_context=request_context)
+
     async def test_plain_text_answer_still_produces_a_document(
         self,
         memory: MemoryEngine,
@@ -443,7 +549,14 @@ class TestDeltaRefreshPlumbing:
         patch_reflect(
             memory,
             text=candidate,
-            facts=[{"id": "obs-1", "text": "Alice leads the team", "type": "observation", "context": None}],
+            facts=[
+                {
+                    "id": await _seed_fact_row(memory, bank_id, "Alice leads the team"),
+                    "text": "Alice leads the team",
+                    "type": "observation",
+                    "context": None,
+                }
+            ],
         )
         llm_calls = patch_llm_call(memory, returns=[{"op": "append_block", "section_id": "team", "text": "New note."}])
 
@@ -1145,6 +1258,60 @@ class TestDeltaRefreshPlumbing:
 
         await memory.delete_bank(bank_id, request_context=request_context)
 
+    async def test_delta_call_uses_the_mental_model_refresh_temperature(
+        self,
+        memory: MemoryEngine,
+        request_context: RequestContext,
+        patch_reflect,
+        monkeypatch,
+    ):
+        """The delta call sends ``llm_temperature_mental_model_refresh``, not the
+        consolidation temperature, so a refresh moved onto its own model (#4463) can
+        also run at that model's sampling temperature.
+        """
+        from hindsight_api.config import get_config
+        from hindsight_api.engine.reflect.delta_ops import DeltaOperationList
+
+        monkeypatch.setattr(get_config()._config, "llm_temperature_consolidation", 0.0)
+        monkeypatch.setattr(get_config()._config, "llm_temperature_mental_model_refresh", 0.65)
+
+        bank_id = f"test-delta-temperature-{uuid.uuid4().hex[:8]}"
+        await memory.ensure_bank_profile(bank_id, request_context=request_context)
+
+        mm = await memory.create_mental_model(
+            bank_id=bank_id,
+            name="Team Info",
+            source_query="Tell me about the team",
+            content="# Team\n\nAlice is the lead.\n\n## Members\n\n- Alice — lead\n",
+            trigger={"mode": "delta"},
+            request_context=request_context,
+        )
+
+        captured: dict[str, Any] = {}
+
+        async def capturing_call(*, messages, **kwargs):
+            captured["scope"] = kwargs.get("scope")
+            captured["temperature"] = kwargs.get("temperature")
+            return LLMCallResult(content=DeltaOperationList(), usage=TokenUsage())
+
+        monkeypatch.setattr(memory._mental_model_refresh_llm_config, "call", capturing_call)
+
+        # Seed the tracking column, then refresh with a new fact so the delta call fires.
+        patch_reflect(memory, text="ignored — full mode candidate")
+        await memory.refresh_mental_model(bank_id=bank_id, mental_model_id=mm["id"], request_context=request_context)
+        patch_reflect(
+            memory,
+            text="Alice is the lead. Bob joined.",
+            facts=[{"id": "obs-bob", "text": "Bob joined the team", "type": "observation", "context": None}],
+        )
+        captured.clear()
+        await memory.refresh_mental_model(bank_id=bank_id, mental_model_id=mm["id"], request_context=request_context)
+
+        assert captured["scope"] == "mental_model_delta_ops"
+        assert captured["temperature"] == 0.65
+
+        await memory.delete_bank(bank_id, request_context=request_context)
+
     async def test_delta_prompt_sends_only_new_facts_not_accumulated_history(
         self,
         memory: MemoryEngine,
@@ -1473,7 +1640,14 @@ class TestDeltaRefreshPlumbing:
         patch_reflect(
             memory,
             text="ignored",
-            facts=[{"id": "obs-seed", "text": "seed", "type": "observation", "context": None}],
+            facts=[
+                {
+                    "id": await _seed_fact_row(memory, bank_id, "seed"),
+                    "text": "seed",
+                    "type": "observation",
+                    "context": None,
+                }
+            ],
         )
         patch_llm_call(memory, returns=[])
         seeded = await memory.refresh_mental_model(
@@ -1773,22 +1947,24 @@ pytestmark_gemini = pytest.mark.skipif(
 async def gemini_memory(memory_no_llm_verify: MemoryEngine):
     """MemoryEngine wired to a real LLM for reflect + structured delta.
 
-    Prefers Gemini (the original target) but falls back to OpenAI when the
-    Gemini key is unavailable — the structured-delta architecture works
-    against either, and waiting on a single provider's key would block
-    iteration. The chosen model is logged so test failures are unambiguous
-    about which provider produced them.
+    Provider and model come from the environment (the job's main LLM), so the eval
+    measures the model the job is testing. It used to pin Gemini whenever a Gemini key
+    was set (falling back to OpenAI), which meant a job testing another model never ran
+    these evals against it.
     """
-    if _GEMINI_API_KEY:
-        provider = "gemini"
-        # gemini-2.0-flash was retired by the provider (404 NOT_FOUND); this is the
-        # model the repo's own .env and the other Gemini tests use.
-        model = os.getenv("HINDSIGHT_GEMINI_EVAL_MODEL", "gemini-3.1-flash-lite")
-        cfg = LLMConfig(provider=provider, api_key=_GEMINI_API_KEY, base_url="", model=model)
-    else:
-        provider = "openai"
-        model = os.getenv("HINDSIGHT_OPENAI_EVAL_MODEL", "gpt-4o-mini")
-        cfg = LLMConfig(provider=provider, api_key=_OPENAI_API_KEY or "", base_url="", model=model)
+    from hindsight_api.config import get_config
+
+    config = get_config()
+    provider, model = config.llm_provider, config.llm_model
+    cfg = LLMConfig(
+        provider=provider,
+        api_key=config.llm_api_key or _GEMINI_API_KEY or _OPENAI_API_KEY or "",
+        base_url=config.llm_base_url or "",
+        model=model,
+        vertexai_project_id=config.llm_vertexai_project_id,
+        vertexai_region=config.llm_vertexai_region,
+        vertexai_service_account_key=config.llm_vertexai_service_account_key,
+    )
     print(f"\n[delta-eval] using provider={provider} model={model}")
     memory_no_llm_verify._reflect_llm_config = cfg
     memory_no_llm_verify._llm_config = cfg
@@ -2228,15 +2404,31 @@ class TestDeltaRefreshGeminiEval:
             ids |= {op.get("assigned_id") for op in applied}
             return {i for i in ids if i}
 
-        def owning_section(markdown: str, line: str) -> str | None:
-            return next((s.id for s in split_markdown(markdown).sections if line in render_section(s)), None)
+        # Section ids come from the STORED structure, never from re-splitting the
+        # markdown: the ids an operation names are the stored ones, and they are not
+        # always the slug of the heading (an ``add_section`` may pass its own
+        # ``new_id``). Comparing a split-derived id against the ops' ids reported an
+        # edited section as an untouched one that drifted (#6379).
+        async def stored_document(content: str) -> StructuredDocument:
+            stored = await gemini_memory.get_mental_model(
+                bank_id=bank_id, mental_model_id=mental_model_id, request_context=request_context
+            )
+            assert stored is not None
+            structured = stored.get("structured_content")
+            assert structured is not None, "no structure was persisted"
+            doc = StructuredDocument.model_validate(structured)
+            assert content == render_document(doc), "stored markdown is not the render of the stored structure"
+            return doc
+
+        def owning_section(doc: StructuredDocument, line: str) -> str | None:
+            return next((s.id for s in doc.sections if line in render_section(s)), None)
 
         # The seeding refresh is a real delta refresh: the model may deliberately
         # rewrite sections there too, so the contract is the same as every later
         # round — a construct in a section no operation named must survive.
         first_touched = touched_sections(seeded["first"])
         for name, canary in canaries.items():
-            if owning_section(existing_markdown, canary) in first_touched:
+            if owning_section(split_markdown(existing_markdown), canary) in first_touched:
                 continue
             assert canary in previous_content.splitlines(), (
                 f"{name} was lost by the first refresh, which never named its section "
@@ -2245,7 +2437,8 @@ class TestDeltaRefreshGeminiEval:
         # Constructs the seed refresh edited away are no longer part of the contract.
         canaries = {n: c for n, c in canaries.items() if c in previous_content.splitlines()}
 
-        previous_sections = {s.id: render_section(s) for s in split_markdown(previous_content).sections}
+        previous_doc = await stored_document(previous_content)
+        previous_sections = {s.id: render_section(s) for s in previous_doc.sections}
         # Sections no operation has *ever* named must still be byte-identical at
         # the end of the run, not just between consecutive rounds.
         never_touched = dict(previous_sections)
@@ -2268,16 +2461,7 @@ class TestDeltaRefreshGeminiEval:
             content = refreshed["content"]
             where = f"round {round_index} (fact: {new_fact!r})"
 
-            stored = await gemini_memory.get_mental_model(
-                bank_id=bank_id, mental_model_id=mental_model_id, request_context=request_context
-            )
-            assert stored is not None
-            structured = stored.get("structured_content")
-            assert structured is not None, f"{where}: no structure was persisted"
-            doc = StructuredDocument.model_validate(structured)
-            assert content == render_document(doc), (
-                f"{where}: stored markdown is not the render of the stored structure"
-            )
+            doc = await stored_document(content)
 
             for line in content.splitlines():
                 if collapsed_table_rx.search(line):
@@ -2296,8 +2480,7 @@ class TestDeltaRefreshGeminiEval:
                 f"touched={sorted(i for i in touched if i)} bytes={len(content)}"
             )
 
-            current = split_markdown(content)
-            for section in current.sections:
+            for section in doc.sections:
                 if section.id in touched:
                     continue
                 before = previous_sections.get(section.id)
@@ -2312,14 +2495,15 @@ class TestDeltaRefreshGeminiEval:
             for name, canary in canaries.items():
                 if canary not in previous_lines:
                     continue  # an earlier round deliberately edited it away
-                if owning_section(previous_content, canary) in touched:
+                if owning_section(previous_doc, canary) in touched:
                     continue  # the model deliberately edited that section
                 assert canary in content.splitlines(), (
                     f"{where}: {name} disappeared from a section the model never touched.\n{content}"
                 )
 
             previous_content = content
-            previous_sections = {s.id: render_section(s) for s in current.sections}
+            previous_doc = doc
+            previous_sections = {s.id: render_section(s) for s in doc.sections}
 
         print(f"[delta-stability] final document after {len(rounds)} rounds:\n{previous_content}")
 
@@ -2330,7 +2514,7 @@ class TestDeltaRefreshGeminiEval:
             "Every section was edited at least once, so this run proves nothing about "
             "preservation — the fixture's facts have drifted too close to the seed document."
         )
-        final_by_id = {s.id: render_section(s) for s in split_markdown(previous_content).sections}
+        final_by_id = {s.id: render_section(s) for s in previous_doc.sections}
         for section_id, original in never_touched.items():
             assert final_by_id.get(section_id) == original, (
                 f"Section {section_id!r} eroded across {len(rounds)} rounds without any "

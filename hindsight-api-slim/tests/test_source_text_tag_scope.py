@@ -27,12 +27,12 @@ from unittest.mock import MagicMock
 import pytest
 
 from hindsight_api.engine.memories.base import MemoriesExtension
-from hindsight_api.engine.memory_engine import Budget, MemoryEngine
+from hindsight_api.engine.memory_engine import MemoryEngine
 from hindsight_api.engine.providers.mock_llm import MockLLM
 from hindsight_api.engine.reflect.tools import tool_expand
-from hindsight_api.engine.response_models import LLMToolCall, LLMToolCallResult
-from hindsight_api.engine.search.tags import TagGroupLeaf, TagGroupNot
-from hindsight_api.engine.source_scope import ids_passing, tag_filter_is_active, visible_document_ids
+from hindsight_api.engine.response_models import Budget, LLMToolCall, LLMToolCallResult
+from hindsight_api.engine.search.tags import TagGroupLeaf, TagGroupNot, tag_filter_active
+from hindsight_api.engine.source_scope import ids_passing, visible_document_ids
 
 # ---------------------------------------------------------------------------
 # The matcher
@@ -59,8 +59,8 @@ _DOCS = {
         ([], "exact", None, True),
     ],
 )
-def test_tag_filter_is_active(tags, match, groups, active):
-    assert tag_filter_is_active(tags, match, groups) is active
+def test_tag_filter_active(tags, match, groups, active):
+    assert tag_filter_active(tags, match, groups) is active
 
 
 @pytest.mark.parametrize(
@@ -228,6 +228,9 @@ def _mem(tags: list[str], document_id: str | None, chunk: bool = True) -> dict:
         "fact_type": "world",
         "context": None,
         "tags": tags,
+        "occurred_start": None,
+        "occurred_end": None,
+        "mentioned_at": None,
     }
 
 
@@ -614,7 +617,8 @@ async def test_reflect_expand_does_not_quote_a_hidden_document(memory, shared_ba
     expanded = _expand_results(seen)
     assert expanded, "setup: the reflect loop never ran expand, so nothing was tested"
     item = expanded[-1]["results"][0]
-    assert item["memory_id"] == rule_id and item["source_withheld"]
+    # The model reads the rule under the alias recall gave it (#7257), so it is checked by text.
+    assert "nobody deploys" in item["memory"]["text"] and item["source_withheld"]
     assert PRIVATE_MARK not in _all_text(seen)
 
 

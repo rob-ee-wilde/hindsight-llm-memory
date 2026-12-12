@@ -80,6 +80,28 @@ async def test_an_edit_is_marked_as_such(client, curated_bank):
     assert edited.state == "valid"
 
 
+async def test_redating_a_mention_moves_it_on_the_mention_clock(client, curated_bank):
+    """A memory retained from a backfill carries the ingest time as its mention,
+    which is wrong for material written years earlier. Correcting `mentioned_at`
+    on that one memory has to move it on the mention clock the time window reads,
+    and leave its neighbour where it was."""
+    target = await _memory_named(client, curated_bank, "cello")
+
+    await client.memory.update_memory(curated_bank, target.id, {"mentioned_at": "2019-05-01T12:00:00Z"})
+
+    in_2019 = await client.memory.list_memories(
+        curated_bank,
+        time_field="mentioned_at",
+        start_date="2019-01-01T00:00:00Z",
+        end_date="2020-01-01T00:00:00Z",
+        limit=100,
+    )
+    assert [item.text for item in in_2019.items] == [CELLO]
+    assert in_2019.total == 1
+    assert in_2019.items[0].mentioned_at.startswith("2019-05-01T12:00:00")
+    assert in_2019.items[0].edited_at is not None
+
+
 async def test_an_invalidated_memory_stops_answering_recalls(client, curated_bank):
     target = await _memory_named(client, curated_bank, "cello")
 
@@ -122,3 +144,40 @@ async def test_curating_one_memory_leaves_its_neighbour_alone(client, curated_ba
 
     response = await client.arecall(bank_id=curated_bank, query="Where does Alice live?")
     assert BERLIN in [r.text for r in response.results]
+
+
+async def test_the_curated_memory_comes_back_typed(client, curated_bank):
+    """A caller that curates a memory reads the outcome straight off the answer,
+    and can fetch that one memory later by id with its paper trail. Both answers
+    used to be an untyped object in every generated client (#6550), so a typed
+    caller had to cast and check each curation field by hand."""
+    target = await _memory_named(client, curated_bank, "cello")
+
+    before = await client.memory.get_memory(curated_bank, target.id)
+    assert before.id == target.id
+    assert before.text == target.text
+    assert before.type == target.fact_type
+    assert "Alice" in before.entities
+    assert before.state == "valid"
+    assert before.invalidation_reason is None
+
+    patched = await client.memory.update_memory(
+        curated_bank, target.id, {"state": "invalidated", "reason": "Alice never played the cello"}
+    )
+    assert patched.id == target.id
+    assert patched.text == target.text
+    assert patched.state == "invalidated"
+    assert patched.invalidation_reason == "Alice never played the cello"
+    assert patched.invalidated_at is not None
+
+    # Read back later by id: still there, with the reason and the time it was retracted.
+    fetched = await client.memory.get_memory(curated_bank, target.id)
+    assert fetched.text == target.text
+    assert fetched.state == "invalidated"
+    assert fetched.invalidation_reason == "Alice never played the cello"
+    assert fetched.invalidated_at == patched.invalidated_at
+
+    # Reverting is the same round trip the other way: the answer says it is valid again.
+    restored = await client.memory.update_memory(curated_bank, target.id, {"state": "valid"})
+    assert restored.state == "valid"
+    assert restored.invalidation_reason is None

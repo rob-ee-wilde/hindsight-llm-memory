@@ -30,60 +30,7 @@ from ...search.tags import (
     tag_filter_active,
 )
 from ...time_filter import MEMORY_TIME_FIELDS, build_time_clause
-
-
-def _entity_rows_for_units_sql(*, ops, fq_table, unit_ids_placeholder: int) -> str:
-    """SQL SELECT producing ``(unit_id, entity_id, canonical_name)`` rows for
-    the given unit IDs.
-
-    Direct rows come from ``unit_entities``. Observations rarely carry
-    direct rows there; their entity association lives transitively through
-    their source memories (``source_memory_ids`` on PG, the
-    ``observation_sources`` junction on Oracle). When an observation has
-    no direct entity rows the SELECT inherits its source memories'
-    entities, so the result is the same set callers would get from
-    ``get_memory_unit``.
-
-    ``unit_ids_placeholder`` is the 1-based parameter index that holds the
-    ``uuid[]`` of unit IDs. The placeholder is referenced twice — both
-    sides of the UNION need it — so callers should not reuse the slot.
-    """
-    ue = fq_table("unit_entities")
-    ents = fq_table("entities")
-    mu = fq_table("memory_units")
-    p = unit_ids_placeholder
-
-    direct = (
-        f"SELECT ue.unit_id, e.id AS entity_id, e.canonical_name "
-        f"FROM {ue} ue "
-        f"JOIN {ents} e ON e.id = ue.entity_id "
-        f"WHERE ue.unit_id = ANY(${p}::uuid[])"
-    )
-
-    if ops.uses_observation_sources_table:
-        os_t = fq_table("observation_sources")
-        inherited = (
-            f"SELECT os.observation_id AS unit_id, e.id AS entity_id, e.canonical_name "
-            f"FROM {os_t} os "
-            f"JOIN {ue} src_ue ON src_ue.unit_id = os.source_id "
-            f"JOIN {ents} e ON e.id = src_ue.entity_id "
-            f"WHERE os.observation_id = ANY(${p}::uuid[]) "
-            f"AND NOT EXISTS (SELECT 1 FROM {ue} d WHERE d.unit_id = os.observation_id)"
-        )
-    else:
-        inherited = (
-            f"SELECT obs.id AS unit_id, e.id AS entity_id, e.canonical_name "
-            f"FROM {mu} obs "
-            f"CROSS JOIN LATERAL unnest(obs.source_memory_ids) AS src_id "
-            f"JOIN {ue} src_ue ON src_ue.unit_id = src_id "
-            f"JOIN {ents} e ON e.id = src_ue.entity_id "
-            f"WHERE obs.id = ANY(${p}::uuid[]) "
-            f"AND obs.fact_type = 'observation' "
-            f"AND obs.source_memory_ids IS NOT NULL "
-            f"AND NOT EXISTS (SELECT 1 FROM {ue} d WHERE d.unit_id = obs.id)"
-        )
-
-    return f"({direct}) UNION ({inherited})"
+from .graph import _entity_rows_for_units_sql, _ops_for
 
 
 async def list_memory_units(
@@ -284,6 +231,9 @@ async def list_memory_units(
         if is_archived
         else "NULL::text AS invalidation_reason, NULL::timestamptz AS invalidated_at"
     )
+    # `id` last makes the order total. Facts written in one batch share their
+    # timestamps, and Postgres may order tied rows differently from one query to
+    # the next, so without it OFFSET pages overlap and skip rows.
     units = await conn.fetch(
         f"""
         SELECT id, text, event_date, context, fact_type, document_id,
@@ -292,13 +242,14 @@ async def list_memory_units(
                updated_at, source_memory_ids, {curation_cols}
         FROM {source_table}
         {where_clause}
-        ORDER BY {window.order_by or "mentioned_at DESC NULLS LAST, created_at DESC"}
+        ORDER BY {window.order_by or "mentioned_at DESC NULLS LAST, created_at DESC, id"}
         LIMIT {limit_param} OFFSET {offset_param}
     """,
         *query_params,
     )
 
-    # Get entity information for these units
+    # Get entity information for these units. Names are sorted so the list
+    # agrees with get_memory_unit, which sorts the same way (#6271).
     if units:
         unit_ids = [row["id"] for row in units]
         unit_entities = await conn.fetch(
@@ -307,7 +258,7 @@ async def list_memory_units(
             FROM {fq_table("unit_entities")} ue
             JOIN {fq_table("entities")} e ON ue.entity_id = e.id
             WHERE ue.unit_id = ANY($1::uuid[])
-            ORDER BY ue.unit_id
+            ORDER BY ue.unit_id, e.canonical_name
         """,
             unit_ids,
         )
@@ -385,7 +336,7 @@ async def get_memory_unit(*, conn, ops, fq_table, bank_id: str, unit_id: str) ->
     select_cols = (
         "id, text, context, event_date, occurred_start, occurred_end, "
         "mentioned_at, fact_type, document_id, chunk_id, tags, metadata, source_memory_ids, "
-        "observation_scopes, edited_at"
+        "observation_scopes, edited_at, consolidated_at, consolidation_failed_at"
     )
     row = await conn.fetchrow(
         f"SELECT {select_cols}, NULL::text AS invalidation_reason, NULL::timestamptz AS invalidated_at "
@@ -410,7 +361,8 @@ async def get_memory_unit(*, conn, ops, fq_table, bank_id: str, unit_id: str) ->
     # observation→source_memory_ids inheritance fallback in SQL, so a
     # single query covers direct rows and inherited ones.
     entities_rows = await conn.fetch(
-        _entity_rows_for_units_sql(ops=ops, fq_table=fq_table, unit_ids_placeholder=1),
+        # Same order as the listing, so the two reads agree (#6271).
+        _entity_rows_for_units_sql(ops=ops, fq_table=fq_table, unit_ids_placeholder=1) + " ORDER BY canonical_name",
         [row["id"]],
     )
     entities = [r["canonical_name"] for r in entities_rows]
@@ -436,6 +388,10 @@ async def get_memory_unit(*, conn, ops, fq_table, bank_id: str, unit_id: str) ->
         "invalidation_reason": row["invalidation_reason"],
         "invalidated_at": row["invalidated_at"].isoformat() if row["invalidated_at"] else None,
         "edited_at": row["edited_at"].isoformat() if row["edited_at"] else None,
+        "consolidated_at": row["consolidated_at"].isoformat() if row["consolidated_at"] else None,
+        "consolidation_failed_at": (
+            row["consolidation_failed_at"].isoformat() if row["consolidation_failed_at"] else None
+        ),
     }
 
     # For observations, include source_memory_ids
@@ -582,36 +538,119 @@ def _entity_list_item(row: Any) -> dict[str, Any]:
     }
 
 
-def visible_entity_stats_sql(fq_table, tag_clause_sql: str) -> str:
-    """``SELECT entity_id, mention_count, first_seen, last_seen`` over the memories a tag filter lets through.
+# How many postings the wanted entities may have before a scoped entity read stops
+# narrowing to them. See visible_entity_mentions_sql.
+FEW_POSTINGS = 5000
 
-    The stored ``entities.mention_count`` / ``first_seen`` / ``last_seen`` count every
-    memory in the bank, so a tag-filtered read that returned them would tell the
-    reader how much out-of-scope memories mention an entity (#5031). These are
-    recomputed from the visible memories instead. An entity with no visible memory
-    has no row, which is what hides it.
 
-    Dates use the same per-memory date retain stamps on the entity —
-    ``occurred_start``, falling back to ``mentioned_at`` (``event_date`` as a last
-    resort, it is never null).
+def visible_entity_mentions_sql(fq_table, ops, tag_clause_sql: str, few_entities_sql: str | None = None) -> str:
+    """``SELECT unit_id, entity_id, seen_at`` — one row per entity a tag-matching memory mentions.
+
+    The one rowset every tag-filtered entity read aggregates (list, detail, graph), so they
+    agree on what "mentioned by a visible memory" means. Direct mentions come from
+    ``unit_entities``; an observation with no direct rows inherits its source memories'
+    entities (``source_memory_ids`` on PG, the ``observation_sources`` junction on
+    Oracle), the same rule :func:`_entity_rows_for_units_sql` applies when a memory is
+    rendered. Without it, an entity only observations mention would vanish under a filter.
+
+    ``seen_at`` is the per-memory date retain stamps on the entity — ``occurred_start``,
+    falling back to ``mentioned_at`` (``event_date`` as a last resort, it is never null).
 
     ``$1`` must be the bank id. ``tag_clause_sql`` is a :func:`build_tag_filter_clause`
     clause built WITHOUT a table alias: the Oracle rewriter turns ``tags && :n`` into
     a ``JSON_TABLE`` probe by matching a bare column name, so ``mu.tags`` would come
     out as ``mu.EXISTS(...)``. That is why the filter runs on an unaliased subquery.
+
+    ``few_entities_sql`` (a subquery or parameter yielding entity ids) is a speed hint
+    for a read that wants only those entities, a name search or a detail view (#6330).
+    When they have at most ``FEW_POSTINGS`` postings, only their mentions are read,
+    found from those postings rather than from every visible memory. Past that, the
+    rowset is the unnarrowed one: a broad search (20k matching entities on 300k
+    memories) ran for minutes when walked from its postings, against under a second
+    for reading everything. Either way the caller keeps its own filter on the
+    entities it wants.
     """
-    return f"""
-        SELECT ue.entity_id,
-               COUNT(*) AS mention_count,
-               MIN(vu.seen_at) AS first_seen,
-               MAX(vu.seen_at) AS last_seen
-        FROM {fq_table("unit_entities")} ue
-        JOIN (
-            SELECT id, COALESCE(occurred_start, mentioned_at, event_date) AS seen_at
+    ue = fq_table("unit_entities")
+    sources = "" if ops.uses_observation_sources_table else ", source_memory_ids"
+    visible = f"""(
+            SELECT id, fact_type, COALESCE(occurred_start, mentioned_at, event_date) AS seen_at{sources}
             FROM {fq_table("memory_units")}
             WHERE bank_id = $1 {tag_clause_sql}
-        ) vu ON vu.id = ue.unit_id
-        GROUP BY ue.entity_id
+        )"""
+    if ops.uses_observation_sources_table:
+        sources_join = (
+            f"FROM {visible} vu "
+            f"JOIN {fq_table('observation_sources')} os ON os.observation_id = vu.id "
+            f"JOIN {ue} src_ue ON src_ue.unit_id = os.source_id"
+        )
+    else:
+        sources_join = (
+            f"FROM {visible} vu "
+            f"CROSS JOIN LATERAL unnest(vu.source_memory_ids) AS src_id JOIN {ue} src_ue ON src_ue.unit_id = src_id"
+        )
+
+    def mentions_sql(gate: str = "1 = 1", narrow: bool = False) -> str:
+        def only(col: str) -> str:
+            return f"AND {col} IN ({few_entities_sql})" if narrow else ""
+
+        cites = ""
+        if narrow and not ops.uses_observation_sources_table:
+            # PG can only reach the observations citing a posting by unnesting every
+            # visible one, unless it asks the GIN index on source_memory_ids: one `&&`
+            # probe with all the postings gathered up front. (A join probing once per
+            # posting was costed blind by the planner, which scanned every observation.)
+            # Oracle's junction is an equi-join the planner already starts from postings.
+            cites = (
+                f"AND vu.source_memory_ids && ARRAY(SELECT unit_id FROM {ue} WHERE entity_id IN ({few_entities_sql}))"
+            )
+        return f"""
+        SELECT ue.unit_id, ue.entity_id, vu.seen_at
+        FROM {ue} ue
+        JOIN {visible} vu ON vu.id = ue.unit_id
+        WHERE {gate} {only("ue.entity_id")}
+        UNION
+        SELECT vu.id AS unit_id, src_ue.entity_id, vu.seen_at
+        {sources_join}
+        WHERE {gate}
+          AND vu.fact_type = 'observation'
+          AND NOT EXISTS (SELECT 1 FROM {ue} d WHERE d.unit_id = vu.id)
+          {only("src_ue.entity_id")}
+          {cites}
+        """
+
+    if not few_entities_sql:
+        return mentions_sql()
+    # The gate is uncorrelated, so PG and Oracle evaluate it once and skip the branch
+    # it disables; exactly one of the two produces rows.
+    # ponytail: fixed cap measured on 300k memories (#6330); move to a planner-visible
+    # choice if a junction table ever replaces source_memory_ids on PG.
+    few = f"""(SELECT COUNT(*) FROM (
+            SELECT 1 FROM {ue} WHERE entity_id IN ({few_entities_sql}) FETCH FIRST {FEW_POSTINGS + 1} ROWS ONLY
+        ) capped) <= {FEW_POSTINGS}"""
+    return f"""
+        SELECT * FROM ({mentions_sql(few, narrow=True)}) narrowed
+        UNION ALL
+        SELECT * FROM ({mentions_sql(f"NOT ({few})")}) everything
+    """
+
+
+def visible_entity_stats_sql(fq_table, ops, tag_clause_sql: str, few_entities_sql: str | None = None) -> str:
+    """``SELECT entity_id, mention_count, first_seen, last_seen`` over the memories a tag filter lets through.
+
+    The stored ``entities.mention_count`` / ``first_seen`` / ``last_seen`` count every
+    memory in the bank, so a tag-filtered read that returned them would tell the
+    reader how much out-of-scope memories mention an entity (#5031). These are
+    recomputed from :func:`visible_entity_mentions_sql` instead. An entity with no
+    visible mention has no row, which is what hides it. ``few_entities_sql`` is the
+    speed hint described on :func:`visible_entity_mentions_sql`.
+    """
+    return f"""
+        SELECT vm.entity_id,
+               COUNT(*) AS mention_count,
+               MIN(vm.seen_at) AS first_seen,
+               MAX(vm.seen_at) AS last_seen
+        FROM ({visible_entity_mentions_sql(fq_table, ops, tag_clause_sql, few_entities_sql)}) vm
+        GROUP BY vm.entity_id
     """
 
 
@@ -632,19 +671,22 @@ async def _list_entities_tag_filtered(
     Counts, dates and the ordering all come from the matching memories, never from
     the stored totals. This is a GROUP BY over the bank's postings rather than a
     read of the materialised counters, so it costs more — the unfiltered list keeps
-    the fast path.
+    the fast path. A name search counts only the entities it matches.
     """
     built = build_tag_filter_clause(tags, tags_match, tag_groups, param_offset=2)
     params: list[Any] = [bank_id, *built.params]
     search_clause = ""
+    matching_ids_sql = None
     if search:
         params.append(f"%{search}%")
         search_clause = f"AND canonical_name ILIKE ${len(params)}"
+        # Count only the entities the name matches, not every entity in scope.
+        matching_ids_sql = f"SELECT id FROM {fq_table('entities')} WHERE bank_id = $1 {search_clause}"
     # The stats are aggregated first and joined after, rather than grouping the
     # entities row directly: Oracle cannot GROUP BY the `metadata` JSON column.
     from_sql = f"""
         FROM {fq_table("entities")} e
-        JOIN ({visible_entity_stats_sql(fq_table, built.sql)}) s ON s.entity_id = e.id
+        JOIN ({visible_entity_stats_sql(fq_table, _ops_for(conn), built.sql, matching_ids_sql)}) s ON s.entity_id = e.id
         WHERE e.bank_id = $1 {search_clause}
     """
 
@@ -670,4 +712,10 @@ async def _list_entities_tag_filtered(
     }
 
 
-__all__ = ["get_memory_unit", "list_entities", "list_memory_units", "visible_entity_stats_sql"]
+__all__ = [
+    "get_memory_unit",
+    "list_entities",
+    "list_memory_units",
+    "visible_entity_mentions_sql",
+    "visible_entity_stats_sql",
+]

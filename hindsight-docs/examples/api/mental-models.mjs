@@ -92,6 +92,15 @@ for (const mm of mentalModels.items) {
 }
 // [/docs:list-mental-models]
 
+// [docs:search-mental-models]
+// Hybrid search (full-text + vector) over every mental model, the ones behind pages included
+const results = await client.searchMentalModels(BANK_ID, 'team communication', { limit: 5 });
+
+for (const hit of results.results) {
+    console.log(`${hit.score.toFixed(3)}  ${hit.name}: ${hit.snippet}`);
+}
+// [/docs:search-mental-models]
+
 const mentalModelId = mentalModels.items[0]?.id;
 if (!mentalModelId) {
     console.log('mental-models.mjs: All examples passed (no mental models created yet)');
@@ -114,6 +123,13 @@ const refreshResult = await client.refreshMentalModel(BANK_ID, mentalModelId);
 
 console.log(`Refresh operation ID: ${refreshResult.operation_id}`);
 // [/docs:refresh-mental-model]
+
+// [docs:full-refresh-mental-model]
+// Rewrite the content from scratch this once; the model keeps its mode
+const fullResult = await client.refreshMentalModel(BANK_ID, mentalModelId, { mode: "full" });
+
+console.log(`Full refresh operation ID: ${fullResult.operation_id}`);
+// [/docs:full-refresh-mental-model]
 
 // [docs:clear-mental-model]
 // Clear a mental model's content, then refresh for a full re-synthesis

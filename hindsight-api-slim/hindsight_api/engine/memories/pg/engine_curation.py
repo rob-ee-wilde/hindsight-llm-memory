@@ -17,10 +17,15 @@ from typing import Any
 
 from ...search.tags import TagsMatch, build_tag_filter_clause, tag_filter_active
 from ..base import BankContentCounts, MemoryLocation, StoredMemory, TypedMemoryScope
-from .curation import visible_entity_stats_sql
+from .curation import visible_entity_mentions_sql, visible_entity_stats_sql
+from .graph import _ops_for
 
 # Ids per DELETE in the bulk delete, so one statement's parameter array stays bounded.
 _DELETE_CHUNK_SIZE = 10_000
+
+# Ids per UPDATE when requeueing failed consolidation, so each statement ends well inside the
+# query timeout even while consolidation holds rows of the same bank (#6020).
+REQUEUE_BATCH_SIZE = 1_000
 
 
 async def locate_memory(*, conn, fq_table: Callable[[str], str], unit_id: str) -> MemoryLocation | None:
@@ -161,6 +166,12 @@ async def purge_bank_rows(*, conn, fq_table: Callable[[str], str], bank_id: str)
 
     # Delete entities (cascades to unit_entities, entity_cooccurrences, memory_links with entity_id)
     await conn.execute(f"DELETE FROM {fq_table('entities')} WHERE bank_id = $1", bank_id)
+
+    # The maintenance queues name units and entities by id with no FK to either, so
+    # nothing cascades: the units and entities they point at are gone, and their rows
+    # would otherwise outlive the bank.
+    await conn.execute(f"DELETE FROM {fq_table('graph_maintenance_queue')} WHERE bank_id = $1", bank_id)
+    await conn.execute(f"DELETE FROM {fq_table('entity_maintenance_queue')} WHERE bank_id = $1", bank_id)
     return legacy_files
 
 
@@ -188,27 +199,41 @@ async def clear_observations_and_requeue(*, conn, fq_table: Callable[[str], str]
 
 
 async def requeue_failed_consolidation(*, conn, fq_table: Callable[[str], str], bank_id: str) -> int:
-    """Clear the failure (and consolidated) marker on a bank's failed sources; how many."""
-    count = await conn.fetchval(
+    """Clear the failure (and consolidated) marker on a bank's failed sources; how many.
+
+    One lock-free read finds the ids, then short updates clear them a slice at a time. A single
+    bank-wide UPDATE outlived the query timeout on big or busy banks (it waits on every row an
+    in-flight consolidation holds) and answered 500 after it had committed (#6020). Each slice
+    commits on its own, so a timeout part-way leaves the cleared rows cleared and a retry
+    finishes the rest."""
+    rows = await conn.fetch(
         f"""
-        SELECT COUNT(*) FROM {fq_table("memory_units")}
+        SELECT id FROM {fq_table("memory_units")}
         WHERE bank_id = $1
           AND consolidation_failed_at IS NOT NULL
           AND fact_type IN ('experience', 'world')
+        ORDER BY id
         """,
         bank_id,
     )
-    # Bookkeeping only: `updated_at` stays put (see META_UPDATED_AT).
-    await conn.execute(
-        f"""
-        UPDATE {fq_table("memory_units")}
-        SET consolidation_failed_at = NULL, consolidated_at = NULL
-        WHERE bank_id = $1
-          AND consolidation_failed_at IS NOT NULL
-          AND fact_type IN ('experience', 'world')
-        """,
-        bank_id,
-    )
+    ids = [r["id"] for r in rows]
+    count = 0
+    for start in range(0, len(ids), REQUEUE_BATCH_SIZE):
+        # Bookkeeping only: `updated_at` stays put (see META_UPDATED_AT). The re-check of
+        # `consolidation_failed_at` skips a row a concurrent run cleared since the read.
+        status = await conn.execute(
+            f"""
+            UPDATE {fq_table("memory_units")}
+            SET consolidation_failed_at = NULL, consolidated_at = NULL,
+                consolidation_outage_failures = NULL, consolidation_outage_at = NULL
+            WHERE bank_id = $1
+              AND id = ANY($2::uuid[])
+              AND consolidation_failed_at IS NOT NULL
+            """,
+            bank_id,
+            ids[start : start + REQUEUE_BATCH_SIZE],
+        )
+        count += int(status.split()[-1])
     return count
 
 
@@ -305,7 +330,8 @@ async def _tag_filtered_entity_graph_edges(
     bank's postings, which is why only a tag-filtered read pays it.
 
     The tag clause filters an unaliased subquery for the reason given on
-    :func:`visible_entity_stats_sql` (the Oracle rewriter needs a bare column).
+    :func:`visible_entity_mentions_sql` (the Oracle rewriter needs a bare column),
+    which is also where an observation inherits its sources' entities.
     """
     built = build_tag_filter_clause(tags, tags_match, tag_groups, param_offset=2)
     params: list[Any] = [bank_id, *built.params, min_count, limit]
@@ -313,15 +339,7 @@ async def _tag_filtered_entity_graph_edges(
     limit_param = len(params)
     return await conn.fetch(
         f"""
-        WITH ve AS (
-            SELECT ue.unit_id, ue.entity_id, vu.seen_at
-            FROM {fq_table("unit_entities")} ue
-            JOIN (
-                SELECT id, COALESCE(occurred_start, mentioned_at, event_date) AS seen_at
-                FROM {fq_table("memory_units")}
-                WHERE bank_id = $1 {built.sql}
-            ) vu ON vu.id = ue.unit_id
-        ),
+        WITH ve AS ({visible_entity_mentions_sql(fq_table, _ops_for(conn), built.sql)}),
         pairs AS (
             -- One row per unordered pair, smaller id first, like the materialized table.
             SELECT a.entity_id AS entity_id_1,
@@ -493,13 +511,14 @@ async def get_entity_detail(
     """
     if tag_filter_active(tags, tags_match, tag_groups):
         built = build_tag_filter_clause(tags, tags_match, tag_groups, param_offset=2)
+        entity_id_param = f"${len(built.params) + 2}"
         # Inner join on the stats: no matching memory, no row.
         entity_row = await conn.fetchrow(
             f"""
             SELECT e.id, e.canonical_name, s.mention_count, s.first_seen, s.last_seen, e.metadata
             FROM {fq_table("entities")} e
-            JOIN ({visible_entity_stats_sql(fq_table, built.sql)}) s ON s.entity_id = e.id
-            WHERE e.bank_id = $1 AND e.id = ${len(built.params) + 2}
+            JOIN ({visible_entity_stats_sql(fq_table, _ops_for(conn), built.sql, entity_id_param)}) s ON s.entity_id = e.id
+            WHERE e.bank_id = $1 AND e.id = {entity_id_param}
             """,
             bank_id,
             *built.params,

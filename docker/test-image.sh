@@ -9,13 +9,13 @@
 #   ./docker/test-image.sh <image> [target]
 #
 # Arguments:
-#   image   - Docker image to test (e.g., hindsight-api:test, ghcr.io/vectorize-io/hindsight:latest)
+#   image   - Docker image to test (e.g., hindsight-api:test, images.hindsight.ai/hindsight:latest)
 #   target  - Optional: 'cp-only' for control plane, otherwise assumes API image (default: api)
 #
 # Environment variables:
 #   HINDSIGHT_API_LLM_API_KEY                   - Required for API/standalone images (LLM verification)
 #   HINDSIGHT_API_LLM_PROVIDER                  - LLM provider (default: openai)
-#   HINDSIGHT_API_LLM_MODEL                     - LLM model (default: gpt-4o-mini)
+#   HINDSIGHT_API_LLM_MODEL                     - LLM model (default: gpt-6-luna)
 #   HINDSIGHT_API_EMBEDDINGS_PROVIDER           - Embeddings provider (optional, for slim images: openai, cohere, tei)
 #   HINDSIGHT_API_EMBEDDINGS_OPENAI_API_KEY     - OpenAI API key for embeddings (optional)
 #   HINDSIGHT_API_RERANKER_PROVIDER             - Reranker provider (optional, for slim images: cohere, tei)
@@ -28,7 +28,7 @@
 #   ./docker/test-image.sh hindsight-api:test
 #
 #   # Test a released image
-#   ./docker/test-image.sh ghcr.io/vectorize-io/hindsight:latest
+#   ./docker/test-image.sh images.hindsight.ai/hindsight:latest
 #
 #   # Test control plane image
 #   ./docker/test-image.sh hindsight-control-plane:test cp-only
@@ -64,7 +64,7 @@ TARGET="${2:-api}"
 TIMEOUT="${SMOKE_TEST_TIMEOUT:-120}"
 CONTAINER_NAME="${SMOKE_TEST_CONTAINER_NAME:-hindsight-smoke-test}"
 LLM_PROVIDER="${HINDSIGHT_API_LLM_PROVIDER:-openai}"
-LLM_MODEL="${HINDSIGHT_API_LLM_MODEL:-gpt-4o-mini}"
+LLM_MODEL="${HINDSIGHT_API_LLM_MODEL:-gpt-6-luna}"
 
 # Validate arguments
 if [ -z "$IMAGE" ]; then
@@ -74,7 +74,7 @@ if [ -z "$IMAGE" ]; then
     echo ""
     echo "Examples:"
     echo "  $0 hindsight-api:test"
-    echo "  $0 ghcr.io/vectorize-io/hindsight:latest"
+    echo "  $0 images.hindsight.ai/hindsight:latest"
     echo "  $0 hindsight-control-plane:test cp-only"
     exit 2
 fi
@@ -123,6 +123,14 @@ echo ""
 # Remove any existing container with the same name
 docker rm -f "$CONTAINER_NAME" 2>/dev/null || true
 
+# The long HF download timeout is for the model preload at build time only. Baked
+# into the image as an ENV, it makes a blocked huggingface.co check at startup
+# outlast the 300s watchdog, which then kills a healthy container (#6494).
+if docker image inspect --format '{{json .Config.Env}}' "$IMAGE" | grep -q 'HF_HUB_DOWNLOAD_TIMEOUT='; then
+    echo -e "${RED}Image sets HF_HUB_DOWNLOAD_TIMEOUT at runtime; keep it inside the build RUN step${NC}"
+    exit 1
+fi
+
 # Start container based on target type
 echo "Starting container..."
 if [ "$TARGET" = "cp-only" ]; then
@@ -137,6 +145,12 @@ else
         DOCKER_CMD="$DOCKER_CMD -e HINDSIGHT_API_LLM_API_KEY=${HINDSIGHT_API_LLM_API_KEY}"
     fi
     DOCKER_CMD="$DOCKER_CMD -e HINDSIGHT_API_LLM_MODEL=$LLM_MODEL"
+    if [ -n "${HINDSIGHT_API_LLM_BASE_URL:-}" ]; then
+        DOCKER_CMD="$DOCKER_CMD -e HINDSIGHT_API_LLM_BASE_URL=${HINDSIGHT_API_LLM_BASE_URL}"
+    fi
+    if [ -n "${HINDSIGHT_API_LLM_OPENAI_COMPATIBLE_JSON_MODE:-}" ]; then
+        DOCKER_CMD="$DOCKER_CMD -e HINDSIGHT_API_LLM_OPENAI_COMPATIBLE_JSON_MODE=${HINDSIGHT_API_LLM_OPENAI_COMPATIBLE_JSON_MODE}"
+    fi
 
     # Add Vertex AI config if provider is vertexai
     if [ "$LLM_PROVIDER" = "vertexai" ]; then
@@ -167,6 +181,15 @@ else
     if [ -n "${HINDSIGHT_API_COHERE_API_KEY:-}" ]; then
         DOCKER_CMD="$DOCKER_CMD -e HINDSIGHT_API_COHERE_API_KEY=${HINDSIGHT_API_COHERE_API_KEY}"
     fi
+
+    # Optional retry tuning, so CI can ride out a provider blip (#6186).
+    for var in HINDSIGHT_API_LLM_MAX_RETRIES HINDSIGHT_API_LLM_INITIAL_BACKOFF \
+        HINDSIGHT_API_EMBEDDINGS_MAX_RETRIES HINDSIGHT_API_EMBEDDINGS_MAX_BACKOFF HINDSIGHT_API_EMBEDDINGS_RETRY_BUDGET \
+        HINDSIGHT_API_RERANKER_MAX_RETRIES HINDSIGHT_API_RERANKER_MAX_BACKOFF HINDSIGHT_API_RERANKER_RETRY_BUDGET; do
+        if [ -n "${!var:-}" ]; then
+            DOCKER_CMD="$DOCKER_CMD -e $var=${!var}"
+        fi
+    done
 
     DOCKER_CMD="$DOCKER_CMD -p ${HEALTH_PORT}:${HEALTH_PORT}"
     if [ -n "$CP_PORT" ]; then

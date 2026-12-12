@@ -20,6 +20,7 @@ from ...search.retrieval import tokenize_query
 from ...search.tags import TagGroup, TagsMatch, build_tag_groups_where_clause, build_tags_where_clause_simple
 from ...search.types import RetrievalResult
 from ...sql import create_sql_dialect
+from ...stored_dates import finite_utc
 from ..base import GRAPH_SEED_LIMIT, SemanticBm25Result
 
 logger = logging.getLogger(__name__)
@@ -163,29 +164,27 @@ async def retrieve_semantic_bm25_combined_sql(
         updated_range_clause += f" AND updated_at < ${_next_idx}"
         _next_idx += 1
 
-    # --- Semantic UNION ALL arms (one per fact_type) ---
-    # Each arm has its own ORDER BY ... LIMIT, enabling the partial HNSW indexes
-    # per fact_type instead of forcing a full sequential scan.
-    arms = [
-        dialect.build_semantic_arm(
-            table=table,
-            cols=cols,
-            fact_type=ft,
-            embedding_param="$1",
-            bank_id_param="$2",
-            fetch_limit=semantic_fetch,
-            min_similarity=sem_min,
-            tags_clause=tags_clause,
-            groups_clause=groups_clause,
-            extra_where=updated_range_clause,
-        )
-        for ft in fact_types
-    ]
+    # --- Semantic UNION ALL arms (one per fact_type on PostgreSQL) ---
+    # Each PG arm has its own ORDER BY ... LIMIT, enabling the partial HNSW indexes
+    # per fact_type instead of forcing a full sequential scan. Oracle ranks every
+    # fact_type in one scan instead (see OracleDialect.build_semantic_arms).
+    arms = dialect.build_semantic_arms(
+        table=table,
+        cols=cols,
+        fact_types=fact_types,
+        embedding_param="$1",
+        bank_id_param="$2",
+        fetch_limit=semantic_fetch,
+        min_similarity=sem_min,
+        tags_clause=tags_clause,
+        groups_clause=groups_clause,
+        extra_where=updated_range_clause,
+    )
 
     # --- BM25 UNION ALL arms (one per fact_type, only when tokens present) ---
     if _include_bm25:
         text_ext = config.text_search_extension
-        # Shared with knowledge search (search_knowledge_pages) so the two BM25
+        # Shared with page search (search_pages) so the two BM25
         # paths cannot drift apart on query shape again — see build_bm25_query_text.
         bm25_text_param: str = await build_bm25_query_text(
             conn,
@@ -254,21 +253,18 @@ async def retrieve_semantic_bm25_combined_sql(
             if created_before is not None:
                 fb_updated_clause += f" AND updated_at < ${fb_next_idx}"
                 fb_next_idx += 1
-            fb_arms = [
-                dialect.build_semantic_arm(
-                    table=table,
-                    cols=cols,
-                    fact_type=ft,
-                    embedding_param="$1",
-                    bank_id_param="$2",
-                    fetch_limit=semantic_fetch,
-                    min_similarity=sem_min,
-                    tags_clause=fb_tags_clause,
-                    groups_clause=fb_groups_clause,
-                    extra_where=fb_updated_clause,
-                )
-                for ft in fact_types
-            ]
+            fb_arms = dialect.build_semantic_arms(
+                table=table,
+                cols=cols,
+                fact_types=fact_types,
+                embedding_param="$1",
+                bank_id_param="$2",
+                fetch_limit=semantic_fetch,
+                min_similarity=sem_min,
+                tags_clause=fb_tags_clause,
+                groups_clause=fb_groups_clause,
+                extra_where=fb_updated_clause,
+            )
             fb_query = "\nUNION ALL\n".join(fb_arms)
             fb_params: list = [query_emb_str, bank_id]
             if tags:
@@ -319,7 +315,41 @@ _TEMPORAL_DECAY = 0.7  # per-hop decay on a propagated temporal score
 
 def _coalesce_date(row: Any) -> datetime | None:
     """The unit's effective time — matches COALESCE(occurred_start, mentioned_at, occurred_end)."""
-    return row["occurred_start"] or row["mentioned_at"] or row["occurred_end"]
+    return finite_utc(row["occurred_start"]) or finite_utc(row["mentioned_at"]) or finite_utc(row["occurred_end"])
+
+
+def _window_proximity(when: datetime, start_date: datetime, end_date: datetime) -> float:
+    """How close `when` is to the asked window, in [0, 1]: 1.0 anywhere inside it, decaying
+    linearly with distance to the nearest edge and reaching 0 at half the window's length.
+
+    Distance is to the window, not its midpoint: a date-only fact (stored at midnight) on the
+    asked day is as on-time as one stored at noon (#7280)."""
+    if start_date <= when <= end_date:
+        return 1.0
+    half_window_days = (end_date - start_date).total_seconds() / 86400 / 2
+    # A zero-length window has no scale to decay over: only its own instant is on time.
+    # (The midpoint form returned 1.0 for every fact here.)
+    if half_window_days <= 0:
+        return 0.0
+    edge = start_date if when < start_date else end_date
+    days_outside = abs((when - edge).total_seconds()) / 86400
+    return 1.0 - min(days_outside / half_window_days, 1.0)
+
+
+def _row_proximity(row: Any, start_date: datetime, end_date: datetime) -> float | None:
+    """How close a unit's time is to the asked window, or None when it has no date.
+
+    A unit with both occurred ends is a span: on time if the span overlaps the window, else
+    scored from its nearest end. Scoring the span's midpoint instead gave "in Lisbon all of
+    June" 0 for "what did I do on June 22?" (#7332). Otherwise the one known end, else when
+    it was mentioned."""
+    start, end = finite_utc(row["occurred_start"]), finite_utc(row["occurred_end"])
+    if start is not None and end is not None:
+        if start <= end_date and end >= start_date:
+            return 1.0
+        return _window_proximity(end if end < start_date else start, start_date, end_date)
+    when = start or end or finite_utc(row["mentioned_at"])
+    return _window_proximity(when, start_date, end_date) if when is not None else None
 
 
 def _select_with_temporal_coverage(
@@ -349,8 +379,6 @@ def _select_with_temporal_coverage(
         d = _coalesce_date(row)
         if d is None or span <= 0:
             return 0
-        if d.tzinfo is None:
-            d = d.replace(tzinfo=UTC)
         frac = (d - start_date).total_seconds() / span
         return max(0, min(int(frac * n_buckets), n_buckets - 1))
 
@@ -519,10 +547,6 @@ async def retrieve_temporal_combined_sql(
         for ft, rows in pool_by_ft.items()
     }
 
-    # Calculate shared temporal parameters
-    total_days = (end_date - start_date).total_seconds() / 86400
-    mid_date = start_date + (end_date - start_date) / 2
-
     # Process each fact type (spreading needs to stay per fact type due to link filtering)
     results_by_ft: dict[str, list[RetrievalResult]] = {}
 
@@ -553,22 +577,8 @@ async def retrieve_temporal_combined_sql(
             visited.add(unit_id)
 
             # Calculate temporal proximity
-            best_date = None
-            if ep["occurred_start"] is not None and ep["occurred_end"] is not None:
-                best_date = ep["occurred_start"] + (ep["occurred_end"] - ep["occurred_start"]) / 2
-            elif ep["occurred_start"] is not None:
-                best_date = ep["occurred_start"]
-            elif ep["occurred_end"] is not None:
-                best_date = ep["occurred_end"]
-            elif ep["mentioned_at"] is not None:
-                best_date = ep["mentioned_at"]
-
-            if best_date:
-                if best_date.tzinfo is None:
-                    best_date = best_date.replace(tzinfo=UTC)
-                days_from_mid = abs((best_date - mid_date).total_seconds() / 86400)
-                temporal_proximity = 1.0 - min(days_from_mid / (total_days / 2), 1.0) if total_days > 0 else 1.0
-            else:
+            temporal_proximity = _row_proximity(ep, start_date, end_date)
+            if temporal_proximity is None:
                 temporal_proximity = 0.5
 
             ep_result = RetrievalResult.from_db_row(dict(ep))
@@ -676,24 +686,8 @@ async def retrieve_temporal_combined_sql(
                 visited.add(neighbor_id)
                 budget_remaining -= 1
 
-                neighbor_best_date = None
-                if n["occurred_start"] is not None and n["occurred_end"] is not None:
-                    neighbor_best_date = n["occurred_start"] + (n["occurred_end"] - n["occurred_start"]) / 2
-                elif n["occurred_start"] is not None:
-                    neighbor_best_date = n["occurred_start"]
-                elif n["occurred_end"] is not None:
-                    neighbor_best_date = n["occurred_end"]
-                elif n["mentioned_at"] is not None:
-                    neighbor_best_date = n["mentioned_at"]
-
-                if neighbor_best_date:
-                    if neighbor_best_date.tzinfo is None:
-                        neighbor_best_date = neighbor_best_date.replace(tzinfo=UTC)
-                    days_from_mid = abs((neighbor_best_date - mid_date).total_seconds() / 86400)
-                    neighbor_temporal_proximity = (
-                        1.0 - min(days_from_mid / (total_days / 2), 1.0) if total_days > 0 else 1.0
-                    )
-                else:
+                neighbor_temporal_proximity = _row_proximity(n, start_date, end_date)
+                if neighbor_temporal_proximity is None:
                     neighbor_temporal_proximity = 0.3
 
                 combined_temporal = max(neighbor_temporal_proximity, propagated_temporal(n))

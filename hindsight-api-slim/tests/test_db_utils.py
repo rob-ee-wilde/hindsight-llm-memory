@@ -20,8 +20,9 @@ import logging
 from contextlib import asynccontextmanager
 
 import pytest
+from asyncpg.exceptions import DeadlockDetectedError
 
-from hindsight_api.engine.db_utils import _backoff_delay, acquire_with_retry, retry_with_backoff
+from hindsight_api.engine.db_utils import _backoff_delay, acquire_with_retry, is_deadlock, retry_with_backoff
 
 
 class _FakeConnection:
@@ -168,3 +169,78 @@ async def test_retry_with_backoff_logs_name_exception_with_empty_str(monkeypatch
     assert op_lines, "the retry path logged nothing at all"
     for line in op_lines:
         assert "InterfaceError" in line, f"log line dropped the exception class: {line!r}"
+
+
+class _FakeAsyncpgPool:
+    """Raw asyncpg.Pool stand-in for the legacy acquire path."""
+
+    async def acquire(self) -> _FakeConnection:
+        return _FakeConnection()
+
+    async def release(self, conn: _FakeConnection) -> None:
+        conn.released += 1
+
+    def get_size(self) -> int:
+        return 5
+
+    def get_idle_size(self) -> int:
+        return 0
+
+
+@pytest.mark.parametrize("pool_factory", [_FakeBackend, _FakeAsyncpgPool], ids=["backend", "legacy-asyncpg"])
+@pytest.mark.parametrize(
+    ("threshold", "warns"),
+    [(0.05, True), (0.1, False), (0.0, False)],
+    ids=["default-warns", "raised-threshold-silent", "zero-disables"],
+)
+@pytest.mark.asyncio
+async def test_slow_acquire_warning_honours_configured_threshold(monkeypatch, caplog, pool_factory, threshold, warns):
+    """A 64 ms acquire (a cold TLS connection to Aurora Serverless) warns only above the configured threshold."""
+    from types import SimpleNamespace
+
+    clock = iter([100.0, 100.064])
+    # Swap the module's ``time`` binding, not ``time.perf_counter`` itself, so only this module sees the fake clock.
+    monkeypatch.setattr("hindsight_api.engine.db_utils.time", SimpleNamespace(perf_counter=lambda: next(clock)))
+    monkeypatch.setattr(
+        "hindsight_api.engine.db_utils._get_raw_config",
+        lambda: SimpleNamespace(db_pool_slow_acquire_threshold_seconds=threshold),
+    )
+
+    with caplog.at_level(logging.WARNING, logger="hindsight_api.engine.db_utils"):
+        async with acquire_with_retry(pool_factory()):
+            pass
+
+    assert any("Slow acquire" in r.getMessage() for r in caplog.records) is warns
+
+
+@pytest.mark.asyncio
+async def test_retry_if_limits_which_errors_are_retried(monkeypatch):
+    """``retry_if=is_deadlock`` re-runs a deadlock victim but leaves a timeout to the caller.
+
+    The retain write step relies on this (#7218): a deadlock is retried in place with the
+    facts already extracted, a timeout still fails the task so the worker's spaced retry
+    handles it without adding load to a struggling database.
+    """
+    monkeypatch.setattr("hindsight_api.engine.db_utils._backoff_delay", lambda *a, **k: 0.0)
+    calls = 0
+
+    async def deadlocks_once() -> str:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            raise DeadlockDetectedError("deadlock detected")
+        return "written"
+
+    assert await retry_with_backoff(deadlocks_once, retry_if=is_deadlock) == "written"
+    assert calls == 2
+
+    calls = 0
+
+    async def times_out() -> None:
+        nonlocal calls
+        calls += 1
+        raise asyncio.TimeoutError()
+
+    with pytest.raises(asyncio.TimeoutError):
+        await retry_with_backoff(times_out, retry_if=is_deadlock)
+    assert calls == 1, "a timeout must not be retried in place"

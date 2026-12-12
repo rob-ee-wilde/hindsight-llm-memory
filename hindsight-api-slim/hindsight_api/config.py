@@ -4,6 +4,7 @@ Centralized configuration for Hindsight API.
 All environment variables and their defaults are defined here.
 """
 
+import importlib.util
 import json
 import logging
 import os
@@ -11,7 +12,8 @@ import re
 import sys
 from dataclasses import dataclass, field, fields
 from datetime import datetime, timezone
-from typing import Any, Literal, Union, cast
+from typing import Any, Literal, Protocol, Union, cast, overload
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from dotenv import find_dotenv, load_dotenv
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
@@ -110,6 +112,12 @@ def static(default_value):
     return field(default=default_value, metadata={"hierarchical": False})
 
 
+# Config keys that were renamed: old name -> new name. Old names keep working
+# everywhere a key is read (env-style overrides, tenant overrides, stored bank
+# config, config PATCH bodies), so no stored row needs migrating. Remove in 2.x.
+_RENAMED_CONFIG_KEYS = {"knowledge_page_default_trigger": "page_default_trigger"}
+
+
 # Configuration key normalization utilities
 def normalize_config_key(key: str) -> str:
     """
@@ -128,7 +136,8 @@ def normalize_config_key(key: str) -> str:
     """
     if key.startswith("HINDSIGHT_API_"):
         key = key[len("HINDSIGHT_API_") :]
-    return key.lower()
+    key = key.lower()
+    return _RENAMED_CONFIG_KEYS.get(key, key)
 
 
 def normalize_config_dict(config: dict[str, Any]) -> dict[str, Any]:
@@ -155,6 +164,7 @@ ENV_READ_DATABASE_URL = "HINDSIGHT_API_READ_DATABASE_URL"
 ENV_READ_DB_POOL_MIN_SIZE = "HINDSIGHT_API_READ_DB_POOL_MIN_SIZE"
 ENV_READ_DB_POOL_MAX_SIZE = "HINDSIGHT_API_READ_DB_POOL_MAX_SIZE"
 ENV_MIGRATION_DATABASE_URL = "HINDSIGHT_API_MIGRATION_DATABASE_URL"
+ENV_DATABASE_CONNECT_HOOK = "HINDSIGHT_API_DATABASE_CONNECT_HOOK"
 ENV_DATABASE_SCHEMA = "HINDSIGHT_API_DATABASE_SCHEMA"
 ENV_LLM_PROVIDER = "HINDSIGHT_API_LLM_PROVIDER"
 ENV_LLM_API_KEY = "HINDSIGHT_API_LLM_API_KEY"
@@ -189,13 +199,12 @@ ENV_LLM_STRICT_SCHEMA = "HINDSIGHT_API_LLM_STRICT_SCHEMA"
 ENV_LLM_STRICT_SCHEMA_RETAIN = "HINDSIGHT_API_LLM_STRICT_SCHEMA_RETAIN"
 ENV_LLM_STRICT_SCHEMA_REFLECT = "HINDSIGHT_API_LLM_STRICT_SCHEMA_REFLECT"
 ENV_LLM_STRICT_SCHEMA_CONSOLIDATION = "HINDSIGHT_API_LLM_STRICT_SCHEMA_CONSOLIDATION"
-ENV_LLM_SUPPORTS_MAX_ITEMS = "HINDSIGHT_API_LLM_SUPPORTS_MAX_ITEMS"
 ENV_LLM_SUPPORTS_STRING_PATTERN = "HINDSIGHT_API_LLM_SUPPORTS_STRING_PATTERN"
-# Route structured output through a forced function tool instead of the
+# Give the structured-output schema in the prompt instead of the
 # OpenAI-style ``response_format`` on the LiteLLM-backed providers (``litellm``,
 # ``litellmrouter``, ``bedrock``). Off by default; see
-# DEFAULT_LLM_STRUCTURED_OUTPUT_FORCED_TOOL.
-ENV_LLM_STRUCTURED_OUTPUT_FORCED_TOOL = "HINDSIGHT_API_LLM_STRUCTURED_OUTPUT_FORCED_TOOL"
+# DEFAULT_LLM_STRUCTURED_OUTPUT_IN_PROMPT.
+ENV_LLM_STRUCTURED_OUTPUT_IN_PROMPT = "HINDSIGHT_API_LLM_STRUCTURED_OUTPUT_IN_PROMPT"
 # Whether the configured LLM accepts image parts in a user message. Tri-state:
 # unset lets each provider answer for itself (see LLMInterface.supports_vision),
 # while an explicit true/false overrides it in both directions. The escape hatch
@@ -203,13 +212,48 @@ ENV_LLM_STRUCTURED_OUTPUT_FORCED_TOOL = "HINDSIGHT_API_LLM_STRUCTURED_OUTPUT_FOR
 # identify — and the off switch for an endpoint that rejects images despite its
 # model name.
 ENV_LLM_VISION = "HINDSIGHT_API_LLM_VISION"
+# The same override for one model only, so turning images on for a vision model behind a
+# gateway does not also claim the text-only reflect model reads them (#7069). Unset: falls
+# back to ENV_LLM_VISION.
+ENV_VLM_VISION = "HINDSIGHT_API_VLM_VISION"
+ENV_REFLECT_LLM_VISION = "HINDSIGHT_API_REFLECT_LLM_VISION"
+# Whether the LiteLLM-backed providers (``litellm``, ``litellmrouter``, ``bedrock``) mark the
+# prompt for the provider's prompt cache and keep one reply shape across a tool conversation.
+# Tri-state like ENV_LLM_VISION: unset turns it on for a model named "claude"; true/false
+# overrides that, e.g. true for a Bedrock application inference profile ARN of a Claude model.
+ENV_LLM_LITELLM_PROMPT_CACHE = "HINDSIGHT_API_LLM_LITELLM_PROMPT_CACHE"
 # Whether the backend honours OpenAI's ``response_format={"type": "json_object"}``.
-# Tri-state like ENV_LLM_VISION: unset lets the provider decide (LM Studio, Ollama
-# and Volcano say no; llama.cpp follows HINDSIGHT_API_LLAMACPP_NO_GRAMMAR; the rest
-# say yes). When false, the soft path sends the schema in the prompt only. Needed
+# Tri-state like ENV_LLM_VISION: unset lets the provider decide (LM Studio, Ollama,
+# Volcano and z.ai say no; llama.cpp follows HINDSIGHT_API_LLAMACPP_NO_GRAMMAR; the
+# rest say yes). When false, the soft path sends the schema in the prompt only. Needed
 # for ``provider=openai`` pointed at a local server that can't constrain output and
 # instead rewrites the prompt in ways a thinking model can loop on (issue #4935).
 ENV_LLM_OPENAI_COMPATIBLE_JSON_MODE = "HINDSIGHT_API_LLM_OPENAI_COMPATIBLE_JSON_MODE"
+# On that soft path, ask the backend to enforce the response schema itself
+# (``response_format={"type": "json_schema", ..., "strict": false}``) instead of
+# ``json_object``, which only promises some JSON object. For a backend that
+# grammar-constrains any schema (vLLM, llama.cpp). Gemma 4 on vLLM is why: under
+# json_object, long nested replies (mental-model delta ops, consolidation) closed
+# the list early and repeated keys until the token cap (6 of 663 delta-ops replays);
+# enforced, 1 of 663, and 0 of 190 consolidation replays. The schema stays in the prompt: a grammar
+# forces only the required fields, and without the text Gemma never wrote the
+# optional ones it was not told about (retain's event dates on 0 of 390 facts, 252
+# of 402 with it). An earlier version left the text out, after retain went empty
+# with it; that was the whitespace below, not the text. Not the strict path: that
+# sends a rewritten schema (every field required, no defaults), which did worse.
+ENV_LLM_OPENAI_COMPATIBLE_ENFORCE_SCHEMA = "HINDSIGHT_API_LLM_OPENAI_COMPATIBLE_ENFORCE_SCHEMA"
+# HINDSIGHT_API_LLM_OPENAI_COMPATIBLE_JSON_MODE for retain's fact extraction only,
+# falling back to the global value. Retain is the one answer that may legally be
+# empty, and under any decoding constraint -- json_object or the enforced schema --
+# Gemma 4 on vLLM took that exit on content full of facts: 17 to 39 of 120 hard
+# replays came back {"facts": []}. The cause is vLLM's
+# --structured-outputs-config.disable_any_whitespace: Gemma writes JSON across
+# lines, and the newline it wants right after '"facts": [' (probability ~1) is not
+# allowed, so ']' wins. Allowing whitespace fixed retain (0 of 120) but let a delta-ops
+# reply loop on newlines to the token cap (1 of 663), the loop that flag exists to stop,
+# so retain decodes unconstrained instead: 126/126 over three eval runs with
+# ENFORCE_SCHEMA on for everything else. Consolidation and refresh need no such switch.
+ENV_RETAIN_LLM_OPENAI_COMPATIBLE_JSON_MODE = "HINDSIGHT_API_RETAIN_LLM_OPENAI_COMPATIBLE_JSON_MODE"
 ENV_LLM_SEND_BANK_AS_USER = "HINDSIGHT_API_LLM_SEND_BANK_AS_USER"
 ENV_LLM_OLLAMA_NUM_CTX = "HINDSIGHT_API_LLM_OLLAMA_NUM_CTX"
 
@@ -225,6 +269,10 @@ ENV_LLM_TEMPERATURE_VERIFICATION = "HINDSIGHT_API_LLM_TEMPERATURE_VERIFICATION"
 ENV_LLM_TEMPERATURE_RETAIN = "HINDSIGHT_API_LLM_TEMPERATURE_RETAIN"
 ENV_LLM_TEMPERATURE_REFLECT = "HINDSIGHT_API_LLM_TEMPERATURE_REFLECT"
 ENV_LLM_TEMPERATURE_CONSOLIDATION = "HINDSIGHT_API_LLM_TEMPERATURE_CONSOLIDATION"
+# The mental-model refresh's structured edit calls (delta and retraction ops).
+# Unset, it takes the resolved consolidation temperature, which those calls used
+# before it existed; see _resolve_inherited_temperature.
+ENV_LLM_TEMPERATURE_MENTAL_MODEL_REFRESH = "HINDSIGHT_API_LLM_TEMPERATURE_MENTAL_MODEL_REFRESH"
 
 # Multi-LLM strategy. Extra LLMs are configured by index alongside the unindexed
 # primary (e.g. HINDSIGHT_API_LLM_1_PROVIDER, HINDSIGHT_API_LLM_2_PROVIDER, ...),
@@ -249,7 +297,7 @@ ENV_LLM_LITELLMROUTER_CONFIG = "HINDSIGHT_API_LLM_LITELLMROUTER_CONFIG"
 DEFAULT_LLM_TEMPERATURE_VERIFICATION = 0.0  # connection check
 DEFAULT_LLM_TEMPERATURE_RETAIN = 0.1  # fact extraction
 DEFAULT_LLM_TEMPERATURE_REFLECT = 0.9  # reflect "thinking"
-DEFAULT_LLM_TEMPERATURE_CONSOLIDATION = 0.0  # mental-model delta / dedup
+DEFAULT_LLM_TEMPERATURE_CONSOLIDATION = 0.0  # dedup; mental-model delta/retraction unless overridden
 
 # Defaults for service tiers
 DEFAULT_LLM_GROQ_SERVICE_TIER = "auto"  # "on_demand", "flex", or "auto"
@@ -322,6 +370,19 @@ def _resolve_operation_temperature(operation_env: str, default: float) -> float 
     return _parse_temperature(raw)
 
 
+def _resolve_inherited_temperature(operation_env: str, inherited: float | None) -> float | None:
+    """Resolve a temperature that inherits another operation's when unset: per-op env -> ``inherited``.
+
+    ``inherited`` is that operation's already-resolved value, so the global env and
+    the omit sentinels reach this one through it, and leaving ``operation_env`` unset
+    changes nothing.
+    """
+    raw = os.getenv(operation_env)
+    if raw is None:
+        return inherited
+    return _parse_temperature(raw)
+
+
 def _resolve_operation_strict_schema(operation_env: str) -> bool:
     """Resolve a per-operation strict-schema flag: per-op env -> global env -> default.
 
@@ -335,6 +396,43 @@ def _resolve_operation_strict_schema(operation_env: str) -> bool:
     if raw is None:
         return DEFAULT_LLM_STRICT_SCHEMA
     return raw.strip().lower() in ("true", "1")
+
+
+OBSERVATION_SCOPES_MODES = ("combined", "per_tag", "all_combinations", "shared")
+
+
+def validate_observation_scopes(value: object, name: str) -> None:
+    """Reject an ``observation_scopes`` value retain would not accept: a mode, or a list of tag lists.
+
+    Shared by the env parser (so a typo stops start-up instead of failing every consolidation
+    later) and the bank-config API.
+    """
+    if isinstance(value, str) and value in OBSERVATION_SCOPES_MODES:
+        return
+    if isinstance(value, list) and all(
+        isinstance(scope, list) and all(isinstance(tag, str) for tag in scope) for scope in value
+    ):
+        return
+    raise ValueError(
+        f"{name} must be one of {', '.join(OBSERVATION_SCOPES_MODES)} or a list of tag lists "
+        f'(e.g. [["topic:*"]]), got {value!r}'
+    )
+
+
+def _parse_observation_scopes_env(raw: str | None) -> str | list | None:
+    """A mode name (``combined``, ``shared`` ...) as-is, or a JSON scope list (``[["topic:*"]]``)."""
+    if not raw or not raw.strip():
+        return None
+    raw = raw.strip()
+    if raw.startswith("["):
+        try:
+            value = json.loads(raw)
+        except json.JSONDecodeError as e:
+            raise ValueError(f"Invalid {ENV_DEFAULT_OBSERVATION_SCOPES}: invalid JSON: {e}") from e
+    else:
+        value = raw
+    validate_observation_scopes(value, ENV_DEFAULT_OBSERVATION_SCOPES)
+    return value
 
 
 def _parse_boolean_env(env_name: str, default: bool) -> bool:
@@ -399,6 +497,13 @@ ENV_VLM_PROVIDER = "HINDSIGHT_API_VLM_PROVIDER"
 ENV_VLM_API_KEY = "HINDSIGHT_API_VLM_API_KEY"
 ENV_VLM_MODEL = "HINDSIGHT_API_VLM_MODEL"
 ENV_VLM_BASE_URL = "HINDSIGHT_API_VLM_BASE_URL"
+ENV_VLM_REASONING_EFFORT = "HINDSIGHT_API_VLM_REASONING_EFFORT"
+ENV_VLM_EXTRA_BODY = "HINDSIGHT_API_VLM_EXTRA_BODY"
+ENV_VLM_CACHE_AFFINITY = "HINDSIGHT_API_VLM_CACHE_AFFINITY"
+ENV_VLM_TIMEOUT = "HINDSIGHT_API_VLM_TIMEOUT"
+ENV_VLM_MAX_RETRIES = "HINDSIGHT_API_VLM_MAX_RETRIES"
+ENV_VLM_INITIAL_BACKOFF = "HINDSIGHT_API_VLM_INITIAL_BACKOFF"
+ENV_VLM_MAX_BACKOFF = "HINDSIGHT_API_VLM_MAX_BACKOFF"
 ENV_RETAIN_LLM_MAX_CONCURRENT = "HINDSIGHT_API_RETAIN_LLM_MAX_CONCURRENT"
 ENV_RETAIN_LLM_MAX_RETRIES = "HINDSIGHT_API_RETAIN_LLM_MAX_RETRIES"
 ENV_RETAIN_LLM_INITIAL_BACKOFF = "HINDSIGHT_API_RETAIN_LLM_INITIAL_BACKOFF"
@@ -469,6 +574,20 @@ ENV_MENTAL_MODEL_REFRESH_LLM_EXTRA_BODY = "HINDSIGHT_API_MENTAL_MODEL_REFRESH_LL
 ENV_MENTAL_MODEL_REFRESH_LLM_CACHE_AFFINITY = "HINDSIGHT_API_MENTAL_MODEL_REFRESH_LLM_CACHE_AFFINITY"
 
 ENV_EMBEDDINGS_PROVIDER = "HINDSIGHT_API_EMBEDDINGS_PROVIDER"
+
+# Per-side embeddings (optional). Recall queries embed through the QUERY side, everything
+# that is stored (retain, consolidation, imports, pages) through the PASSAGE side
+# (facts, observations and mental models).
+# A side is "the main embeddings config, with any HINDSIGHT_API_<SIDE>_EMBEDDINGS_<X> laid
+# over HINDSIGHT_API_EMBEDDINGS_<X>" — the same inherit-then-specialize shape as the
+# per-operation LLM settings (HINDSIGHT_API_RETAIN_LLM_*), but over every embeddings
+# variable, so either side can switch provider (local on one side, remote on the other).
+EMBEDDINGS_SIDE_QUERY = "QUERY"
+EMBEDDINGS_SIDE_PASSAGE = "PASSAGE"
+# The knowledge banks' text embedder ("text" provider), when it is not the memory banks' own:
+# HINDSIGHT_API_KB_TEXT_EMBEDDINGS_<X> for any HINDSIGHT_API_EMBEDDINGS_<X>.
+EMBEDDINGS_SIDE_KB_TEXT = "KB_TEXT"
+_ENV_EMBEDDINGS_PREFIX = "HINDSIGHT_API_EMBEDDINGS_"
 # Provider-agnostic asymmetric prefixes: applied client-side by every provider that
 # is plain text-in/vector-out (tei, litellm, litellm-sdk, openai-compatible). Providers
 # with a native asymmetry mechanism (local, zeroentropy) ignore them; onnx has its own
@@ -478,6 +597,7 @@ ENV_EMBEDDINGS_PASSAGE_PREFIX = "HINDSIGHT_API_EMBEDDINGS_PASSAGE_PREFIX"
 ENV_EMBEDDINGS_LOCAL_MODEL = "HINDSIGHT_API_EMBEDDINGS_LOCAL_MODEL"
 ENV_EMBEDDINGS_LOCAL_FORCE_CPU = "HINDSIGHT_API_EMBEDDINGS_LOCAL_FORCE_CPU"
 ENV_EMBEDDINGS_LOCAL_TRUST_REMOTE_CODE = "HINDSIGHT_API_EMBEDDINGS_LOCAL_TRUST_REMOTE_CODE"
+ENV_EMBEDDINGS_LOCAL_MAX_CONCURRENT = "HINDSIGHT_API_EMBEDDINGS_LOCAL_MAX_CONCURRENT"
 ENV_EMBEDDINGS_ONNX_MODEL_ID = "HINDSIGHT_API_EMBEDDINGS_ONNX_MODEL_ID"
 ENV_EMBEDDINGS_ONNX_MODEL_PATH = "HINDSIGHT_API_EMBEDDINGS_ONNX_MODEL_PATH"
 ENV_EMBEDDINGS_ONNX_TOKENIZER_NAME_OR_PATH = "HINDSIGHT_API_EMBEDDINGS_ONNX_TOKENIZER_NAME_OR_PATH"
@@ -500,6 +620,7 @@ ENV_EMBEDDINGS_OPENAI_MODEL = "HINDSIGHT_API_EMBEDDINGS_OPENAI_MODEL"
 ENV_EMBEDDINGS_OPENAI_BASE_URL = "HINDSIGHT_API_EMBEDDINGS_OPENAI_BASE_URL"
 ENV_EMBEDDINGS_OPENAI_BATCH_SIZE = "HINDSIGHT_API_EMBEDDINGS_OPENAI_BATCH_SIZE"
 ENV_EMBEDDINGS_OPENAI_DIMENSIONS = "HINDSIGHT_API_EMBEDDINGS_OPENAI_DIMENSIONS"
+ENV_EMBEDDINGS_OPENAI_EXTRA_BODY = "HINDSIGHT_API_EMBEDDINGS_OPENAI_EXTRA_BODY"
 
 # How many embedding requests a remote provider keeps in flight for one encode()
 # call. Applies to every remote provider, not just one.
@@ -552,6 +673,7 @@ ENV_RERANKER_OPENROUTER_BASE_URL = "HINDSIGHT_API_RERANKER_OPENROUTER_BASE_URL"
 # Requesty configuration (OpenAI-compatible gateway; embeddings)
 ENV_REQUESTY_API_KEY = "HINDSIGHT_API_REQUESTY_API_KEY"
 ENV_EMBEDDINGS_REQUESTY_API_KEY = "HINDSIGHT_API_EMBEDDINGS_REQUESTY_API_KEY"
+ENV_EMBEDDINGS_HINDSIGHT_API_KEY = "HINDSIGHT_API_EMBEDDINGS_HINDSIGHT_API_KEY"
 ENV_EMBEDDINGS_REQUESTY_MODEL = "HINDSIGHT_API_EMBEDDINGS_REQUESTY_MODEL"
 
 # ZeroEntropy configuration (embeddings)
@@ -562,6 +684,13 @@ ENV_EMBEDDINGS_ZEROENTROPY_DIMENSIONS = "HINDSIGHT_API_EMBEDDINGS_ZEROENTROPY_DI
 ENV_EMBEDDINGS_ZEROENTROPY_ENCODING_FORMAT = "HINDSIGHT_API_EMBEDDINGS_ZEROENTROPY_ENCODING_FORMAT"
 ENV_EMBEDDINGS_ZEROENTROPY_LATENCY = "HINDSIGHT_API_EMBEDDINGS_ZEROENTROPY_LATENCY"
 ENV_EMBEDDINGS_ZEROENTROPY_BATCH_SIZE = "HINDSIGHT_API_EMBEDDINGS_ZEROENTROPY_BATCH_SIZE"
+
+# NVIDIA NIM embeddings (OpenAI-shaped /embeddings plus a required input_type)
+ENV_EMBEDDINGS_NVIDIA_API_KEY = "HINDSIGHT_API_EMBEDDINGS_NVIDIA_API_KEY"
+ENV_EMBEDDINGS_NVIDIA_MODEL = "HINDSIGHT_API_EMBEDDINGS_NVIDIA_MODEL"
+ENV_EMBEDDINGS_NVIDIA_BASE_URL = "HINDSIGHT_API_EMBEDDINGS_NVIDIA_BASE_URL"
+ENV_EMBEDDINGS_NVIDIA_DIMENSIONS = "HINDSIGHT_API_EMBEDDINGS_NVIDIA_DIMENSIONS"
+ENV_EMBEDDINGS_NVIDIA_BATCH_SIZE = "HINDSIGHT_API_EMBEDDINGS_NVIDIA_BATCH_SIZE"
 
 # Deprecated: Legacy shared Cohere API key (for backward compatibility)
 ENV_COHERE_API_KEY = "HINDSIGHT_API_COHERE_API_KEY"
@@ -574,7 +703,10 @@ ENV_EMBEDDINGS_LITELLM_DIMENSIONS = "HINDSIGHT_API_EMBEDDINGS_LITELLM_DIMENSIONS
 ENV_RERANKER_LITELLM_API_BASE = "HINDSIGHT_API_RERANKER_LITELLM_API_BASE"
 ENV_RERANKER_LITELLM_API_KEY = "HINDSIGHT_API_RERANKER_LITELLM_API_KEY"
 ENV_RERANKER_LITELLM_MODEL = "HINDSIGHT_API_RERANKER_LITELLM_MODEL"
+# Deprecated alias of ENV_RERANKER_MAX_TOKENS_PER_CANDIDATE, folded into it at load time.
 ENV_RERANKER_LITELLM_MAX_TOKENS_PER_DOC = "HINDSIGHT_API_RERANKER_LITELLM_MAX_TOKENS_PER_DOC"
+# Provider-agnostic per-candidate truncation cap (tokens, see ENV_TOKENIZER_ENCODING).
+ENV_RERANKER_MAX_TOKENS_PER_CANDIDATE = "HINDSIGHT_API_RERANKER_MAX_TOKENS_PER_CANDIDATE"
 
 # LiteLLM SDK configuration (direct API access, no proxy needed)
 ENV_EMBEDDINGS_LITELLM_SDK_API_KEY = "HINDSIGHT_API_EMBEDDINGS_LITELLM_SDK_API_KEY"
@@ -611,6 +743,7 @@ ENV_RERANKER_TEI_BATCH_SIZE = "HINDSIGHT_API_RERANKER_TEI_BATCH_SIZE"
 ENV_RERANKER_TEI_MAX_CONCURRENT = "HINDSIGHT_API_RERANKER_TEI_MAX_CONCURRENT"
 ENV_RERANKER_TEI_HTTP_TIMEOUT = "HINDSIGHT_API_RERANKER_TEI_HTTP_TIMEOUT"
 ENV_RERANKER_COHERE_TIMEOUT = "HINDSIGHT_API_RERANKER_COHERE_TIMEOUT"
+ENV_RERANKER_COHERE_MAX_CONCURRENT = "HINDSIGHT_API_RERANKER_COHERE_MAX_CONCURRENT"
 ENV_RERANKER_OPENROUTER_TIMEOUT = "HINDSIGHT_API_RERANKER_OPENROUTER_TIMEOUT"
 ENV_RERANKER_ZEROENTROPY_TIMEOUT = "HINDSIGHT_API_RERANKER_ZEROENTROPY_TIMEOUT"
 ENV_RERANKER_SILICONFLOW_TIMEOUT = "HINDSIGHT_API_RERANKER_SILICONFLOW_TIMEOUT"
@@ -643,8 +776,18 @@ ENV_RERANKER_SILICONFLOW_API_KEY = "HINDSIGHT_API_RERANKER_SILICONFLOW_API_KEY"
 ENV_RERANKER_SILICONFLOW_MODEL = "HINDSIGHT_API_RERANKER_SILICONFLOW_MODEL"
 ENV_RERANKER_SILICONFLOW_BASE_URL = "HINDSIGHT_API_RERANKER_SILICONFLOW_BASE_URL"
 
-# TypeSafe configuration (reranker only; typed-question API, not a /rerank endpoint)
+# NVIDIA NIM configuration (reranker only; native /retrieval/<model>/reranking endpoint)
+ENV_RERANKER_NVIDIA_API_KEY = "HINDSIGHT_API_RERANKER_NVIDIA_API_KEY"
+ENV_RERANKER_NVIDIA_MODEL = "HINDSIGHT_API_RERANKER_NVIDIA_MODEL"
+ENV_RERANKER_NVIDIA_BASE_URL = "HINDSIGHT_API_RERANKER_NVIDIA_BASE_URL"
+ENV_RERANKER_NVIDIA_TIMEOUT = "HINDSIGHT_API_RERANKER_NVIDIA_TIMEOUT"
+ENV_RERANKER_NVIDIA_BATCH_SIZE = "HINDSIGHT_API_RERANKER_NVIDIA_BATCH_SIZE"
+ENV_RERANKER_NVIDIA_MAX_CONCURRENT = "HINDSIGHT_API_RERANKER_NVIDIA_MAX_CONCURRENT"
+
+# TypeSafe configuration (reranker only; typed-question API, not a /rerank endpoint).
+# Deprecated: set up the shared decision model (ENV_DECISION_MODEL_* below) instead.
 ENV_RERANKER_TYPESAFE_API_KEY = "HINDSIGHT_API_RERANKER_TYPESAFE_API_KEY"
+ENV_RERANKER_HINDSIGHT_API_KEY = "HINDSIGHT_API_RERANKER_HINDSIGHT_API_KEY"
 ENV_RERANKER_TYPESAFE_MODEL = "HINDSIGHT_API_RERANKER_TYPESAFE_MODEL"
 ENV_RERANKER_TYPESAFE_BASE_URL = "HINDSIGHT_API_RERANKER_TYPESAFE_BASE_URL"
 ENV_RERANKER_TYPESAFE_TIMEOUT = "HINDSIGHT_API_RERANKER_TYPESAFE_TIMEOUT"
@@ -660,6 +803,22 @@ ENV_RERANKER_GOOGLE_MODEL = "HINDSIGHT_API_RERANKER_GOOGLE_MODEL"
 ENV_RERANKER_GOOGLE_PROJECT_ID = "HINDSIGHT_API_RERANKER_GOOGLE_PROJECT_ID"
 ENV_RERANKER_GOOGLE_SERVICE_ACCOUNT_KEY = "HINDSIGHT_API_RERANKER_GOOGLE_SERVICE_ACCOUNT_KEY"
 
+# Decision model (TypeSafe System One): set up once, shared by every operation that supports
+# one. Separate from the deprecated typesafe reranker above, which keeps its own settings. Each operation may override provider/key/model/URL with
+# HINDSIGHT_API_{RECALL,REFLECT,CONSOLIDATION}_DECISION_MODEL_* (see _decision_model_env).
+ENV_DECISION_MODEL_PROVIDER = "HINDSIGHT_API_DECISION_MODEL_PROVIDER"
+ENV_DECISION_MODEL_API_KEY = "HINDSIGHT_API_DECISION_MODEL_API_KEY"
+ENV_DECISION_MODEL_MODEL = "HINDSIGHT_API_DECISION_MODEL_MODEL"
+ENV_DECISION_MODEL_BASE_URL = "HINDSIGHT_API_DECISION_MODEL_BASE_URL"
+ENV_DECISION_MODEL_TIMEOUT = "HINDSIGHT_API_DECISION_MODEL_TIMEOUT"
+ENV_DECISION_MODEL_MAX_CONCURRENT = "HINDSIGHT_API_DECISION_MODEL_MAX_CONCURRENT"
+ENV_DECISION_MODEL_MAX_REQUEST_TOKENS = "HINDSIGHT_API_DECISION_MODEL_MAX_REQUEST_TOKENS"
+ENV_DECISION_MODEL_VISION = "HINDSIGHT_API_DECISION_MODEL_VISION"
+ENV_DECISION_MODEL_TOKENIZER = "HINDSIGHT_API_DECISION_MODEL_TOKENIZER"
+ENV_RECALL_DECISION_MODEL_PRUNE = "HINDSIGHT_API_RECALL_DECISION_MODEL_PRUNE"
+ENV_RECALL_DECISION_MODEL_DEDUP = "HINDSIGHT_API_RECALL_DECISION_MODEL_DEDUP"
+ENV_RECALL_DECISION_MODEL_FALLBACK = "HINDSIGHT_API_RECALL_DECISION_MODEL_FALLBACK"
+
 ENV_VECTOR_EXTENSION = "HINDSIGHT_API_VECTOR_EXTENSION"
 ENV_ANN_ITERATIVE_SCAN = "HINDSIGHT_API_ANN_ITERATIVE_SCAN"
 ENV_ANN_MAX_SCAN_TUPLES = "HINDSIGHT_API_ANN_MAX_SCAN_TUPLES"
@@ -668,6 +827,7 @@ ENV_TEXT_SEARCH_EXTENSION_NATIVE_LANGUAGE = "HINDSIGHT_API_TEXT_SEARCH_EXTENSION
 ENV_TEXT_SEARCH_EXTENSION_PG_SEARCH_TOKENIZER = "HINDSIGHT_API_TEXT_SEARCH_EXTENSION_PG_SEARCH_TOKENIZER"
 ENV_TEXT_SEARCH_EXTENSION_PG_SEARCH_FUNCTION_SCHEMA = "HINDSIGHT_API_TEXT_SEARCH_EXTENSION_PG_SEARCH_FUNCTION_SCHEMA"
 ENV_LLM_OUTPUT_LANGUAGE = "HINDSIGHT_API_LLM_OUTPUT_LANGUAGE"
+ENV_QUERY_ANALYZER = "HINDSIGHT_API_QUERY_ANALYZER"
 ENV_QUERY_ANALYZER_LANGUAGES = "HINDSIGHT_API_QUERY_ANALYZER_LANGUAGES"
 
 ENV_HOST = "HINDSIGHT_API_HOST"
@@ -687,6 +847,7 @@ ENV_MCP_ENABLED = "HINDSIGHT_API_MCP_ENABLED"
 ENV_MCP_ENABLED_TOOLS = "HINDSIGHT_API_MCP_ENABLED_TOOLS"
 ENV_MCP_STATELESS = "HINDSIGHT_API_MCP_STATELESS"
 ENV_MCP_INSTRUCTIONS = "HINDSIGHT_API_MCP_INSTRUCTIONS"
+ENV_MCP_SERVER_INSTRUCTIONS = "HINDSIGHT_API_MCP_SERVER_INSTRUCTIONS"
 ENV_MCP_AUTH_TOKEN = "HINDSIGHT_API_MCP_AUTH_TOKEN"
 ENV_ENABLE_BANK_CONFIG_API = "HINDSIGHT_API_ENABLE_BANK_CONFIG_API"
 ENV_ENABLE_BANK_LLM_HEALTH = "HINDSIGHT_API_ENABLE_BANK_LLM_HEALTH"
@@ -705,9 +866,12 @@ ENV_ADMISSION_REFLECT_MAX_IN_FLIGHT = "HINDSIGHT_API_ADMISSION_REFLECT_MAX_IN_FL
 ENV_ADMISSION_REFLECT_MAX_WAIT_MS = "HINDSIGHT_API_ADMISSION_REFLECT_MAX_WAIT_MS"
 ENV_ADMISSION_RETAIN_MAX_IN_FLIGHT = "HINDSIGHT_API_ADMISSION_RETAIN_MAX_IN_FLIGHT"
 ENV_ADMISSION_RETAIN_MAX_WAIT_MS = "HINDSIGHT_API_ADMISSION_RETAIN_MAX_WAIT_MS"
+ENV_ADMISSION_KB_SEARCH_MAX_IN_FLIGHT = "HINDSIGHT_API_ADMISSION_KB_SEARCH_MAX_IN_FLIGHT"
+ENV_ADMISSION_KB_SEARCH_MAX_WAIT_MS = "HINDSIGHT_API_ADMISSION_KB_SEARCH_MAX_WAIT_MS"
 ENV_RECALL_CONNECTION_BUDGET = "HINDSIGHT_API_RECALL_CONNECTION_BUDGET"
 ENV_RECALL_MAX_QUERY_TOKENS = "HINDSIGHT_API_RECALL_MAX_QUERY_TOKENS"
 ENV_RECALL_DIAGNOSTIC_PHASES = "HINDSIGHT_API_RECALL_DIAGNOSTIC_PHASES"
+ENV_RECALL_TRACE_RERANKER_PROVIDER = "HINDSIGHT_API_RECALL_TRACE_RERANKER_PROVIDER"
 ENV_RECALL_PHASE_SAMPLE_EVERY = "HINDSIGHT_API_RECALL_PHASE_SAMPLE_EVERY"
 ENV_GZIP_MIN_SIZE = "HINDSIGHT_API_GZIP_MIN_SIZE"
 ENV_LOOP_LAG_REPORT_SECONDS = "HINDSIGHT_API_LOOP_LAG_REPORT_SECONDS"
@@ -750,6 +914,14 @@ ENV_DB_ACQUIRE_WARN_THRESHOLD_MS = "HINDSIGHT_API_DB_ACQUIRE_WARN_THRESHOLD_MS"
 # (HINDSIGHT_API_<OP>LLM_<n>_CODEX_HOME) so a chain can span two profiles.
 ENV_LLM_CODEX_HOME = "HINDSIGHT_API_LLM_CODEX_HOME"
 
+# chatgpt provider (Sign in with ChatGPT) credential directory: holds
+# credentials.json and this host's host_id. Server-level only.
+ENV_LLM_CHATGPT_HOME = "HINDSIGHT_API_LLM_CHATGPT_HOME"
+
+# claude-code provider: a settings file (e.g. an apiKeyHelper) the spawned CLI
+# loads despite its isolation (issue #6500). Server-level only.
+ENV_LLM_CLAUDE_CODE_SETTINGS = "HINDSIGHT_API_LLM_CLAUDE_CODE_SETTINGS"
+
 # xai-oauth provider. The token store is written by the `login` entrypoint and read on
 # every call; the rest exist so a deployment can point at a different OAuth app.
 ENV_XAI_OAUTH_TOKEN_PATH = "HINDSIGHT_API_XAI_OAUTH_TOKEN_PATH"
@@ -787,6 +959,7 @@ ENV_LLM_DEBUG_DUMP_4XX = "HINDSIGHT_API_LLM_DEBUG_DUMP_4XX"
 ENV_RETAIN_MAX_COMPLETION_TOKENS = "HINDSIGHT_API_RETAIN_MAX_COMPLETION_TOKENS"
 ENV_RETAIN_CHUNK_SIZE = "HINDSIGHT_API_RETAIN_CHUNK_SIZE"
 ENV_RETAIN_STRUCTURED_CHUNK_SIZE = "HINDSIGHT_API_RETAIN_STRUCTURED_CHUNK_SIZE"
+ENV_RETAIN_CHUNK_CONTEXT_TOKENS = "HINDSIGHT_API_RETAIN_CHUNK_CONTEXT_TOKENS"
 ENV_RETAIN_EXTRACT_CAUSAL_LINKS = "HINDSIGHT_API_RETAIN_EXTRACT_CAUSAL_LINKS"
 ENV_RETAIN_OPTIONAL_FACT_DIMENSIONS = "HINDSIGHT_API_RETAIN_OPTIONAL_FACT_DIMENSIONS"
 ENV_RETAIN_EXTRACTION_MODE = "HINDSIGHT_API_RETAIN_EXTRACTION_MODE"
@@ -840,13 +1013,63 @@ ENV_FILE_PARSER_IRIS_ORG_ID = "HINDSIGHT_API_FILE_PARSER_IRIS_ORG_ID"
 ENV_FILE_PARSER_LLAMA_PARSE_API_KEY = "HINDSIGHT_API_FILE_PARSER_LLAMA_PARSE_API_KEY"
 ENV_FILE_CONVERSION_MAX_BATCH_SIZE_MB = "HINDSIGHT_API_FILE_CONVERSION_MAX_BATCH_SIZE_MB"
 ENV_FILE_CONVERSION_MAX_BATCH_SIZE = "HINDSIGHT_API_FILE_CONVERSION_MAX_BATCH_SIZE"
+# Knowledge banks: multimodal document search (hindsight_api/knowledge/), no LLM anywhere
+ENV_KB_EMBEDDINGS_PROVIDER = "HINDSIGHT_API_KB_EMBEDDINGS_PROVIDER"
+ENV_KB_EMBEDDINGS_MODEL = "HINDSIGHT_API_KB_EMBEDDINGS_MODEL"
+ENV_KB_EMBEDDINGS_API_KEY = "HINDSIGHT_API_KB_EMBEDDINGS_API_KEY"
+ENV_KB_EMBEDDINGS_DIMENSIONS = "HINDSIGHT_API_KB_EMBEDDINGS_DIMENSIONS"
+ENV_KB_EMBEDDINGS_BASE_URL = "HINDSIGHT_API_KB_EMBEDDINGS_BASE_URL"
+ENV_KB_EMBEDDINGS_MODALITIES = "HINDSIGHT_API_KB_EMBEDDINGS_MODALITIES"
+ENV_KB_EMBEDDINGS_DEVICE = "HINDSIGHT_API_KB_EMBEDDINGS_DEVICE"
+ENV_KB_EMBEDDINGS_BATCH_SIZE = "HINDSIGHT_API_KB_EMBEDDINGS_BATCH_SIZE"
+ENV_KB_EMBEDDINGS_MAX_IN_FLIGHT = "HINDSIGHT_API_KB_EMBEDDINGS_MAX_IN_FLIGHT"
+# Knowledge-bank search's reranker: any endpoint speaking Cohere's rerank API ({model, query,
+# documents} in, {results: [{index, relevance_score}]} out). Unset URL: search keeps its own order.
+ENV_KB_RERANKER_URL = "HINDSIGHT_API_KB_RERANKER_URL"
+ENV_KB_RERANKER_API_KEY = "HINDSIGHT_API_KB_RERANKER_API_KEY"
+ENV_KB_RERANKER_MODEL = "HINDSIGHT_API_KB_RERANKER_MODEL"
+ENV_KB_RERANKER_MAX_TOKENS = "HINDSIGHT_API_KB_RERANKER_MAX_TOKENS"
+ENV_KB_RERANKER_TOKENIZER = "HINDSIGHT_API_KB_RERANKER_TOKENIZER"
+ENV_KB_RERANKER_IMAGES = "HINDSIGHT_API_KB_RERANKER_IMAGES"
+ENV_KB_RERANKER_QUERY_IMAGES = "HINDSIGHT_API_KB_RERANKER_QUERY_IMAGES"
+# Whether a search that leaves enable_reranking unset is reranked; false: only an explicit true reranks.
+ENV_KB_ENABLE_RERANKING = "HINDSIGHT_API_KB_ENABLE_RERANKING"
+# Media types (document, image, audio, video, text) this server refuses to ingest, comma-separated,
+# whatever its embedder could embed: e.g. "video,audio" to skip the cost of decoding clips.
+ENV_KB_DISABLED_MEDIA_TYPES = "HINDSIGHT_API_KB_DISABLED_MEDIA_TYPES"
+ENV_KB_IMAGE_TOKENS = "HINDSIGHT_API_KB_IMAGE_TOKENS"
+ENV_KB_MAX_FILE_MB = "HINDSIGHT_API_KB_MAX_FILE_MB"
+ENV_KB_MAX_FILE_MB_BY_MEDIA_TYPE = "HINDSIGHT_API_KB_MAX_FILE_MB_BY_MEDIA_TYPE"
+ENV_KB_MAX_IMAGE_MEGAPIXELS = "HINDSIGHT_API_KB_MAX_IMAGE_MEGAPIXELS"
+ENV_KB_WORKER_MEMORY_MB = "HINDSIGHT_API_KB_WORKER_MEMORY_MB"
+ENV_KB_MAX_MEDIA_SECONDS = "HINDSIGHT_API_KB_MAX_MEDIA_SECONDS"
+ENV_KB_MAX_VIDEO_WORK_SECONDS = "HINDSIGHT_API_KB_MAX_VIDEO_WORK_SECONDS"
+ENV_KB_MAX_PDF_PAGES = "HINDSIGHT_API_KB_MAX_PDF_PAGES"
+ENV_KB_AUDIO_WINDOW_SECONDS = "HINDSIGHT_API_KB_AUDIO_WINDOW_SECONDS"
+ENV_KB_VIDEO_WINDOW_SECONDS = "HINDSIGHT_API_KB_VIDEO_WINDOW_SECONDS"
+ENV_KB_MEDIA_OVERLAP_SECONDS = "HINDSIGHT_API_KB_MEDIA_OVERLAP_SECONDS"
+ENV_KB_PDF_PAGE_PIXELS = "HINDSIGHT_API_KB_PDF_PAGE_PIXELS"
+ENV_KB_PDF_TEXT_WEIGHT = "HINDSIGHT_API_KB_PDF_TEXT_WEIGHT"
+ENV_KB_PDF_BANDS = "HINDSIGHT_API_KB_PDF_BANDS"
+ENV_KB_KEYWORD_WEIGHT = "HINDSIGHT_API_KB_KEYWORD_WEIGHT"
+ENV_KB_TEXT_PASSAGE_TOKENS = "HINDSIGHT_API_KB_TEXT_PASSAGE_TOKENS"
+ENV_KB_INGEST_CHILD_BYTES = "HINDSIGHT_API_KB_INGEST_CHILD_BYTES"
+ENV_KB_INGEST_MEMORY_BUDGET_MB = "HINDSIGHT_API_KB_INGEST_MEMORY_BUDGET_MB"
+ENV_KB_STORE_EXTENSION = "HINDSIGHT_API_KB_STORE_EXTENSION"
+# Knowledge-bank ingestion strategies (knowledge/ingest_strategy.py): named mappings of file types to
+# the extension that pre-processes them (JSON, {name: {file_type: {"extension": "module:Class",
+# "settings": {...}}}}), and the one an ingest uses unless its item names another. Server-wide only.
+ENV_KB_INGEST_STRATEGIES = "HINDSIGHT_API_KB_INGEST_STRATEGIES"
+ENV_KB_INGEST_DEFAULT_STRATEGY = "HINDSIGHT_API_KB_INGEST_DEFAULT_STRATEGY"
 ENV_ENABLE_FILE_UPLOAD_API = "HINDSIGHT_API_ENABLE_FILE_UPLOAD_API"
 ENV_FILE_DELETE_AFTER_RETAIN = "HINDSIGHT_API_FILE_DELETE_AFTER_RETAIN"
 ENV_STORE_DOCUMENT_TEXT = "HINDSIGHT_API_STORE_DOCUMENT_TEXT"
+ENV_DEFAULT_TIMEZONE = "HINDSIGHT_API_DEFAULT_TIMEZONE"
 
 # Document transfer (export/import documents between banks without re-running the LLM)
 ENV_ENABLE_DOCUMENT_EXPORT_API = "HINDSIGHT_API_ENABLE_DOCUMENT_EXPORT_API"
 ENV_ENABLE_DOCUMENT_IMPORT_API = "HINDSIGHT_API_ENABLE_DOCUMENT_IMPORT_API"
+ENV_ENABLE_KB = "HINDSIGHT_API_ENABLE_KB"
 
 # Observations settings (consolidated knowledge from facts)
 ENV_ENABLE_OBSERVATIONS = "HINDSIGHT_API_ENABLE_OBSERVATIONS"
@@ -864,16 +1087,21 @@ ENV_CONSOLIDATION_SOURCE_FACTS_MAX_TOKENS_PER_OBSERVATION = (
 )
 ENV_CONSOLIDATION_RECALL_BUDGET = "HINDSIGHT_API_CONSOLIDATION_RECALL_BUDGET"
 ENV_CONSOLIDATION_MAX_ATTEMPTS = "HINDSIGHT_API_CONSOLIDATION_MAX_ATTEMPTS"
+ENV_CONSOLIDATION_MAX_OUTAGE_RETRIES = "HINDSIGHT_API_CONSOLIDATION_MAX_OUTAGE_RETRIES"
+ENV_CONSOLIDATION_USE_DECISION_MODEL = "HINDSIGHT_API_CONSOLIDATION_USE_DECISION_MODEL"
 ENV_OBSERVATIONS_MISSION = "HINDSIGHT_API_OBSERVATIONS_MISSION"
 ENV_MAX_OBSERVATIONS_PER_SCOPE = "HINDSIGHT_API_MAX_OBSERVATIONS_PER_SCOPE"
 ENV_OBSERVATION_SCOPE_LIMITS = "HINDSIGHT_API_OBSERVATION_SCOPE_LIMITS"
+ENV_DEFAULT_OBSERVATION_SCOPES = "HINDSIGHT_API_DEFAULT_OBSERVATION_SCOPES"
 ENV_CONSOLIDATION_STRATEGIES = "HINDSIGHT_API_CONSOLIDATION_STRATEGIES"
 ENV_ENABLE_OBSERVATION_HISTORY = "HINDSIGHT_API_ENABLE_OBSERVATION_HISTORY"
 ENV_OBSERVATION_HISTORY_MAX_ENTRIES = "HINDSIGHT_API_OBSERVATION_HISTORY_MAX_ENTRIES"
 ENV_ENABLE_MENTAL_MODEL_HISTORY = "HINDSIGHT_API_ENABLE_MENTAL_MODEL_HISTORY"
 ENV_MENTAL_MODEL_HISTORY_MAX_ENTRIES = "HINDSIGHT_API_MENTAL_MODEL_HISTORY_MAX_ENTRIES"
 ENV_MENTAL_MODEL_MIN_REFRESH_INTERVAL_SECONDS = "HINDSIGHT_API_MENTAL_MODEL_MIN_REFRESH_INTERVAL_SECONDS"
-ENV_KNOWLEDGE_PAGE_DEFAULT_TRIGGER = "HINDSIGHT_API_KNOWLEDGE_PAGE_DEFAULT_TRIGGER"
+ENV_PAGE_DEFAULT_TRIGGER = "HINDSIGHT_API_PAGE_DEFAULT_TRIGGER"
+# Deprecated name of ENV_PAGE_DEFAULT_TRIGGER, still read as a fallback. Remove in 2.x.
+ENV_PAGE_DEFAULT_TRIGGER_DEPRECATED = "HINDSIGHT_API_KNOWLEDGE_PAGE_DEFAULT_TRIGGER"
 ENV_REFLECT_DEFAULT_OPTIONS = "HINDSIGHT_API_REFLECT_DEFAULT_OPTIONS"
 
 # Webhook configuration (global, static - server-level only)
@@ -913,6 +1141,7 @@ ENV_DB_POOL_MIN_SIZE = "HINDSIGHT_API_DB_POOL_MIN_SIZE"
 ENV_DB_POOL_MAX_SIZE = "HINDSIGHT_API_DB_POOL_MAX_SIZE"
 ENV_DB_COMMAND_TIMEOUT = "HINDSIGHT_API_DB_COMMAND_TIMEOUT"
 ENV_DB_ACQUIRE_TIMEOUT = "HINDSIGHT_API_DB_ACQUIRE_TIMEOUT"
+ENV_DB_POOL_SLOW_ACQUIRE_THRESHOLD_SECONDS = "HINDSIGHT_API_DB_POOL_SLOW_ACQUIRE_THRESHOLD_SECONDS"
 ENV_DB_STATEMENT_TIMEOUT = "HINDSIGHT_API_DB_STATEMENT_TIMEOUT"
 ENV_DB_MAX_PARALLEL_WORKERS_PER_GATHER = "HINDSIGHT_API_DB_MAX_PARALLEL_WORKERS_PER_GATHER"
 ENV_DB_SESSION_SETUP_ON_ACQUIRE = "HINDSIGHT_API_DB_SESSION_SETUP_ON_ACQUIRE"
@@ -933,6 +1162,7 @@ ENV_WORKER_MAX_RETRIES = "HINDSIGHT_API_WORKER_MAX_RETRIES"
 ENV_WORKER_TASK_RETRY_BACKOFF_SECONDS = "HINDSIGHT_API_WORKER_TASK_RETRY_BACKOFF_SECONDS"
 ENV_WORKER_HTTP_PORT = "HINDSIGHT_API_WORKER_HTTP_PORT"
 ENV_WORKER_MAX_SLOTS = "HINDSIGHT_API_WORKER_MAX_SLOTS"
+ENV_WORKER_SHUTDOWN_DRAIN_SECONDS = "HINDSIGHT_API_WORKER_SHUTDOWN_DRAIN_SECONDS"
 # How long a task shed for store backpressure is held before it is retried.
 ENV_BACKPRESSURE_DEFER_SECONDS = "HINDSIGHT_API_BACKPRESSURE_DEFER_SECONDS"
 ENV_OPERATION_RETENTION_DAYS = "HINDSIGHT_API_OPERATION_RETENTION_DAYS"
@@ -960,6 +1190,7 @@ WORKER_SLOT_TYPE_DEFAULTS: dict[str, int] = {
     "import_bank": 0,
     "export_bank": 0,
     "clone_bank": 0,
+    "knowledge_ingest": 0,
 }
 
 
@@ -1007,13 +1238,22 @@ ENV_CONSOLIDATION_WALL_TIMEOUT = "HINDSIGHT_API_CONSOLIDATION_WALL_TIMEOUT"
 
 # Reflect agent settings
 ENV_REFLECT_MAX_ITERATIONS = "HINDSIGHT_API_REFLECT_MAX_ITERATIONS"
-ENV_REFLECT_PROMPT_CACHE_ENABLED = "HINDSIGHT_API_REFLECT_PROMPT_CACHE_ENABLED"
+ENV_REFLECT_USE_DECISION_MODEL = "HINDSIGHT_API_REFLECT_USE_DECISION_MODEL"
+ENV_MENTAL_MODEL_REFRESH_USE_DECISION_MODEL = "HINDSIGHT_API_MENTAL_MODEL_REFRESH_USE_DECISION_MODEL"
+ENV_MENTAL_MODEL_DELTA_USE_DECISION_MODEL = "HINDSIGHT_API_MENTAL_MODEL_DELTA_USE_DECISION_MODEL"
+ENV_MENTAL_MODEL_DELTA_GATE_MAX_MEMORIES = "HINDSIGHT_API_MENTAL_MODEL_DELTA_GATE_MAX_MEMORIES"
 ENV_REFLECT_MAX_CONTEXT_TOKENS = "HINDSIGHT_API_REFLECT_MAX_CONTEXT_TOKENS"
 ENV_REFLECT_WALL_TIMEOUT = "HINDSIGHT_API_REFLECT_WALL_TIMEOUT"
 ENV_REFLECT_MISSION = "HINDSIGHT_API_REFLECT_MISSION"
 ENV_REFLECT_SOURCE_FACTS_MAX_TOKENS = "HINDSIGHT_API_REFLECT_SOURCE_FACTS_MAX_TOKENS"
 ENV_REFLECT_MAX_COMPLETION_TOKENS = "HINDSIGHT_API_REFLECT_MAX_COMPLETION_TOKENS"
+ENV_REFLECT_KB_SEARCH_MEDIA_TYPES = "HINDSIGHT_API_REFLECT_KB_SEARCH_MEDIA_TYPES"
+ENV_REFLECT_KB_SEARCH_IMAGES = "HINDSIGHT_API_REFLECT_KB_SEARCH_IMAGES"
+ENV_REFLECT_KB_SEARCH_MAX_IMAGES = "HINDSIGHT_API_REFLECT_KB_SEARCH_MAX_IMAGES"
+ENV_REFLECT_KB_SEARCH_APPLY_TAGS = "HINDSIGHT_API_REFLECT_KB_SEARCH_APPLY_TAGS"
+ENV_REFLECT_KB_SEARCH_BUDGET = "HINDSIGHT_API_REFLECT_KB_SEARCH_BUDGET"
 ENV_RECALL_INCLUDE_CHUNKS = "HINDSIGHT_API_RECALL_INCLUDE_CHUNKS"
+ENV_RECALL_PREFER_OBSERVATIONS = "HINDSIGHT_API_RECALL_PREFER_OBSERVATIONS"
 ENV_RECALL_MAX_TOKENS = "HINDSIGHT_API_RECALL_MAX_TOKENS"
 ENV_RECALL_CHUNKS_MAX_TOKENS = "HINDSIGHT_API_RECALL_CHUNKS_MAX_TOKENS"
 
@@ -1042,6 +1282,7 @@ ENV_RECALL_BUDGET_MAX = "HINDSIGHT_API_RECALL_BUDGET_MAX"
 ENV_BM25_MIN_SCORE = "HINDSIGHT_API_BM25_MIN_SCORE"
 ENV_BM25_MAX_QUERY_TERMS = "HINDSIGHT_API_BM25_MAX_QUERY_TERMS"
 ENV_BM25_SELECTIVE_TERMS = "HINDSIGHT_API_BM25_SELECTIVE_TERMS"
+ENV_TEXT_SEARCH_EXTENSION_NATIVE_MAX_TERM_DOC_FREQ = "HINDSIGHT_API_TEXT_SEARCH_EXTENSION_NATIVE_MAX_TERM_DOC_FREQ"
 ENV_RECALL_MAX_CANDIDATES_PER_SOURCE = "HINDSIGHT_API_RECALL_MAX_CANDIDATES_PER_SOURCE"
 # Per-strategy recall boost. Prioritises specific retrieval arms (semantic,
 # bm25, graph, temporal) on recall via a human priority level — e.g.
@@ -1059,6 +1300,7 @@ ENV_RECALL_STRATEGY_BOOSTS = "HINDSIGHT_API_RECALL_STRATEGY_BOOSTS"
 ENV_RECENCY_DECAY_FUNCTION = "HINDSIGHT_API_RECENCY_DECAY_FUNCTION"
 ENV_RECENCY_DECAY_LINEAR_WINDOW_DAYS = "HINDSIGHT_API_RECENCY_DECAY_LINEAR_WINDOW_DAYS"
 ENV_RECENCY_DECAY_HALFLIFE_DAYS = "HINDSIGHT_API_RECENCY_DECAY_HALFLIFE_DAYS"
+ENV_RECENCY_ALPHA = "HINDSIGHT_API_RECENCY_ALPHA"
 
 # Audit log settings
 # AUDIT_LOG_ENABLED is the deployment-wide default and is overridable per bank
@@ -1074,14 +1316,17 @@ ENV_FAIL_ON_EXTRACTION_ERRORS = "HINDSIGHT_API_FAIL_ON_EXTRACTION_ERRORS"
 # LLM request tracing settings
 ENV_LLM_TRACE_ENABLED = "HINDSIGHT_API_LLM_TRACE_ENABLED"
 ENV_LLM_TRACE_SCOPES = "HINDSIGHT_API_LLM_TRACE_SCOPES"
+ENV_LLM_TRACE_EXCLUDE_SCOPES = "HINDSIGHT_API_LLM_TRACE_EXCLUDE_SCOPES"
 ENV_LLM_TRACE_RETENTION_DAYS = "HINDSIGHT_API_LLM_TRACE_RETENTION_DAYS"
 ENV_LLM_TRACE_MAX_CHARS = "HINDSIGHT_API_LLM_TRACE_MAX_CHARS"
+ENV_LLM_TRACE_DELETE_WITH_DOCUMENT = "HINDSIGHT_API_LLM_TRACE_DELETE_WITH_DOCUMENT"
 
 # Background maintenance settings
 ENV_CONSOLIDATION_RECONCILE_INTERVAL_SECONDS = "HINDSIGHT_API_CONSOLIDATION_RECONCILE_INTERVAL_SECONDS"
 ENV_MENTAL_MODEL_REFRESH_TICK_SECONDS = "HINDSIGHT_API_MENTAL_MODEL_REFRESH_TICK_SECONDS"
 ENV_RETENTION_SWEEP_INTERVAL_SECONDS = "HINDSIGHT_API_RETENTION_SWEEP_INTERVAL_SECONDS"
 ENV_OPERATION_CLEANUP_INTERVAL_SECONDS = "HINDSIGHT_API_OPERATION_CLEANUP_INTERVAL_SECONDS"
+ENV_ATTACHMENT_SWEEP_INTERVAL_SECONDS = "HINDSIGHT_API_ATTACHMENT_SWEEP_INTERVAL_SECONDS"
 ENV_MAINTENANCE_START_JITTER_SECONDS = "HINDSIGHT_API_MAINTENANCE_START_JITTER_SECONDS"
 ENV_VECTOR_INDEX_MIN_ROWS = "HINDSIGHT_API_VECTOR_INDEX_MIN_ROWS"
 ENV_VECTOR_INDEX_MAINTENANCE_MIN_INTERVAL_SECONDS = "HINDSIGHT_API_VECTOR_INDEX_MAINTENANCE_MIN_INTERVAL_SECONDS"
@@ -1099,14 +1344,14 @@ DEFAULT_LLM_PROVIDER = "openai"
 
 # Provider-specific default models
 PROVIDER_DEFAULT_MODELS = {
-    "openai": "gpt-4o-mini",
+    "openai": "gpt-6-luna",
     "openai-responses": "gpt-5.6",
-    "anthropic": "claude-haiku-4-5",
-    "gemini": "gemini-3.5-flash",
+    "anthropic": "claude-haiku-5-5",
+    "gemini": "gemini-3.8-flash",
     "groq": "openai/gpt-oss-120b",
     "minimax": "MiniMax-M3",
     "deepseek": "deepseek-v4-flash",
-    "zai": "glm-4.5-flash",
+    "zai": "glm-5.3-flash",
     "opencode-go": "deepseek-v4-flash",
     "atlas": "deepseek-ai/deepseek-v4-pro",
     "meta": "muse-spark-1.3",
@@ -1115,22 +1360,24 @@ PROVIDER_DEFAULT_MODELS = {
     "llamacpp": "gemma-4-e2b-it",
     "lmstudio": "local-model",
     "vertexai": "google/gemini-3.1-flash-lite",
-    "openai-codex": "gpt-5.4-mini",
-    "claude-code": "claude-sonnet-4-5-20250929",
+    "openai-codex": "gpt-5.6-luna",
+    "chatgpt": "gpt-6-luna",
+    "claude-code": "claude-sonnet-5-5",
     "cursor": "auto",
+    "antigravity": "gemini-3.8-flash-low",
     "github-copilot": "gpt-5.6-terra",
     "mock": "mock-model",
     "none": "none",
-    "litellm": "gpt-4o-mini",
+    "litellm": "gpt-6-luna",
     "bedrock": "us.amazon.nova-2-lite-v1:0",
     "volcano": "doubao-pro-32k",
     "openrouter": "qwen/qwen3.5-9b",
-    "requesty": "openai/gpt-4o-mini",
-    "fireworks": "accounts/fireworks/models/llama-v3p1-8b-instruct",
+    "requesty": "openai/gpt-6-luna",
+    "fireworks": "accounts/fireworks/models/deepseek-v4-flash",
     "nous": "deepseek/deepseek-v4-flash",
     "xai-oauth": "grok-4.5",
 }
-DEFAULT_LLM_MODEL = "gpt-4o-mini"  # Fallback if provider not in table
+DEFAULT_LLM_MODEL = "gpt-6-luna"  # Fallback if provider not in table
 # Built-in llama.cpp defaults
 DEFAULT_LLAMACPP_GPU_LAYERS = -1  # -1 = offload all layers to GPU (Metal/CUDA)
 DEFAULT_LLAMACPP_CONTEXT_SIZE = 8192
@@ -1145,7 +1392,6 @@ DEFAULT_LLAMACPP_EXTRA_ARGS = None  # Space-separated extra CLI args for llama.c
 # (prose preambles, markdown fences, invalid JSON) — wedging retain/consolidation
 # on parse retries.
 DEFAULT_LLM_STRICT_SCHEMA = False
-DEFAULT_LLM_SUPPORTS_MAX_ITEMS = True
 
 # True = the backend accepts the JSON Schema ``pattern`` keyword in a
 # structured-output schema. Retain uses it to constrain occurred_start /
@@ -1153,23 +1399,23 @@ DEFAULT_LLM_SUPPORTS_MAX_ITEMS = True
 # reasoning inside the timestamp string and burning its whole completion budget.
 # Default False because provider support is narrow and failure is a hard 400 at
 # request time, not a degraded response: Bedrock validates schemas against an
-# allowlist that does not include ``pattern`` and rejects the request outright
-# (the same reason DEFAULT_LLM_SUPPORTS_MAX_ITEMS exists), and OpenAI errors on
-# any unsupported keyword when ``strict`` is set. Backends that neither enforce
+# allowlist that does not include ``pattern`` and rejects the request outright,
+# and OpenAI errors on any unsupported keyword when ``strict`` is set. Backends that neither enforce
 # nor reject it (native Anthropic tool schemas) gain nothing from it either --
 # only grammar-constrained backends that accept it do, so it is opt-in.
 DEFAULT_LLM_SUPPORTS_STRING_PATTERN = False
 
-# True = ask LiteLLM-backed providers for structured output via a single forced
-# function tool (the response schema becomes the tool's parameters) instead of
-# the OpenAI-style ``response_format``. Needed where the backend rejects the
-# response_format route outright — notably Bedrock Claude, whose Converse layer
-# refuses the translated ``outputConfig`` ("Extra inputs are not permitted") while
-# accepting the identical schema as a tool (issue #3300). Verified region-dependent:
+# True = give LiteLLM-backed providers the structured-output schema in the prompt and
+# parse the reply, instead of the OpenAI-style ``response_format``. Needed where the
+# backend rejects the response_format route outright — notably Bedrock Claude, whose
+# Converse layer refuses the translated ``outputConfig`` ("Extra inputs are not
+# permitted", issue #3300). It used to send the schema as a single forced function
+# tool, which Bedrock accepted; Hindsight sends no tools any more
+# (providers/tools_via_schema.py), and the prompt is what every CLI provider already uses. Verified region-dependent:
 # ap-southeast-2 / au.* rejects it, us-east-1 / us.* accepts it, so this is opt-in
 # rather than keyed off the provider. Default False keeps ``response_format``, which
 # every other LiteLLM backend handles natively.
-DEFAULT_LLM_STRUCTURED_OUTPUT_FORCED_TOOL = False
+DEFAULT_LLM_STRUCTURED_OUTPUT_IN_PROMPT = False
 
 DEFAULT_LLM_MAX_CONCURRENT = 32
 DEFAULT_LLM_MAX_RETRIES = 3  # Max retry attempts for LLM API calls
@@ -1207,6 +1453,12 @@ DEFAULT_LLM_SEND_BANK_AS_USER = False  # Opt-in: tag provider calls with user=<b
 # Codex credentials directory (None = CODEX_HOME, else ~/.codex)
 DEFAULT_LLM_CODEX_HOME = None
 
+# chatgpt credentials directory (None = ~/.hindsight/chatgpt)
+DEFAULT_LLM_CHATGPT_HOME = None
+
+# claude-code settings file (None = the CLI loads no settings file)
+DEFAULT_LLM_CLAUDE_CODE_SETTINGS = None
+
 # Vertex AI defaults
 DEFAULT_LLM_VERTEXAI_PROJECT_ID = None  # Required for Vertex AI
 DEFAULT_LLM_VERTEXAI_REGION = "us-central1"
@@ -1219,6 +1471,7 @@ DEFAULT_EMBEDDINGS_PROVIDER = "local"
 DEFAULT_EMBEDDINGS_LOCAL_MODEL = "BAAI/bge-small-en-v1.5"
 DEFAULT_EMBEDDINGS_LOCAL_FORCE_CPU = False  # Force CPU mode for local embeddings
 DEFAULT_EMBEDDINGS_LOCAL_TRUST_REMOTE_CODE = False  # Security: disabled by default, required for some models
+DEFAULT_EMBEDDINGS_LOCAL_MAX_CONCURRENT = 4  # Threads that run the local model; each keeps its own native pools (#6110)
 DEFAULT_EMBEDDINGS_ONNX_MODEL_ID = "intfloat/multilingual-e5-small"
 DEFAULT_EMBEDDINGS_ONNX_FILE = "onnx/model.onnx"
 DEFAULT_EMBEDDINGS_ONNX_MAX_TOKENS = 512
@@ -1279,13 +1532,13 @@ DEFAULT_EMBEDDING_DIMENSION = 384
 
 DEFAULT_RERANKER_PROVIDER = "local"
 DEFAULT_RERANKER_SEND_BANK_AS_HEADER = False
-DEFAULT_RERANKER_LOCAL_MODEL = "cross-encoder/ms-marco-MiniLM-L-6-v2"
+DEFAULT_RERANKER_LOCAL_MODEL = "hindsight-ai/hs-rerank-1"
 DEFAULT_RERANKER_LOCAL_FORCE_CPU = False  # Force CPU mode for local reranker
 DEFAULT_RERANKER_LOCAL_MAX_CONCURRENT = 4  # Limit concurrent CPU-bound reranking to prevent thrashing
 DEFAULT_RERANKER_LOCAL_TRUST_REMOTE_CODE = (
     False  # Security: disabled by default, required for some models like jina-reranker-v2
 )
-DEFAULT_RERANKER_LOCAL_FP16 = False  # FP16 inference: opt-in, faster on CUDA (not CPU)
+DEFAULT_RERANKER_LOCAL_FP16 = False  # FP16 inference: opt-in; faster on CUDA, halves memory on CPU
 DEFAULT_RERANKER_LOCAL_BUCKET_BATCHING = False  # Length-sorted bucket batching: opt-in, 36-54% speedup
 DEFAULT_RERANKER_LOCAL_BATCH_SIZE = 32  # Batch size for local reranker predict() calls
 # Wall-clock ceiling for scoring ONE recall's candidates on an in-process model.
@@ -1300,9 +1553,13 @@ DEFAULT_RERANKER_TEI_HTTP_TIMEOUT = 30.0  # HTTP timeout for TEI reranker reques
 # HTTP timeout (seconds) for remote rerank providers. Defaults match the previous
 # hardcoded constructor defaults so unset envs keep current behavior.
 DEFAULT_RERANKER_COHERE_TIMEOUT = 60.0
+# In-flight rerank requests per process. Excess requests queue locally, so the request
+# timeout measures server time rather than time spent behind other recalls.
+DEFAULT_RERANKER_COHERE_MAX_CONCURRENT = 16
 DEFAULT_RERANKER_OPENROUTER_TIMEOUT = 60.0
 DEFAULT_RERANKER_ZEROENTROPY_TIMEOUT = 60.0
 DEFAULT_RERANKER_SILICONFLOW_TIMEOUT = 60.0
+DEFAULT_RERANKER_NVIDIA_TIMEOUT = 60.0
 DEFAULT_RERANKER_TYPESAFE_TIMEOUT = 60.0
 DEFAULT_RERANKER_ALIBABA_TIMEOUT = 60.0
 DEFAULT_RERANKER_LITELLM_TIMEOUT = 60.0
@@ -1333,6 +1590,13 @@ DEFAULT_BM25_MAX_QUERY_TERMS = 16
 # better for recall at no extra cost when stats exist; set False to opt out of
 # the catalog read and cap by position instead. Ignored when the cap is 0.
 DEFAULT_BM25_SELECTIVE_TERMS = True
+# Drop native BM25 query terms whose tenant-wide document frequency (share of
+# rows containing the term, from pg_stats) is above this ceiling, whatever the
+# query length — the cap above only prunes queries longer than the cap, so a
+# short query of common words still matches (and ts_rank_cd-ranks) a large share
+# of the bank and can push PostgreSQL off the GIN index (#6953). The rarest term
+# is always kept so the query never goes empty. 1.0 keeps every term (off).
+DEFAULT_TEXT_SEARCH_EXTENSION_NATIVE_MAX_TERM_DOC_FREQ = 1.0
 # Per-source candidate cap applied to each retrieval arm (semantic, BM25, graph,
 # temporal) before RRF, so a single over-expanding backend cannot fill the
 # reranker's global candidate budget on its own. 0 disables the cap.
@@ -1349,6 +1613,8 @@ DEFAULT_RECENCY_DECAY_FUNCTION = "linear"
 DEFAULT_RECENCY_DECAY_LINEAR_WINDOW_DAYS = 365.0
 # Exponential: age (days) at which the recency signal is neutral (0.5).
 DEFAULT_RECENCY_DECAY_HALFLIFE_DAYS = 90.0
+# How much recency can move a recall score: at most ±(alpha/2). 0.2 → ±10%.
+DEFAULT_RECENCY_ALPHA = 0.2
 # Retrieval arms that can be boosted; mirrors fusion.py source_names.
 RECALL_STRATEGY_NAMES = ("semantic", "bm25", "graph", "temporal")
 # User-facing priority levels. Kept in sync with recall_boost.BOOST_LEVELS by a
@@ -1357,6 +1623,53 @@ RECALL_STRATEGY_NAMES = ("semantic", "bm25", "graph", "temporal")
 RECALL_BOOST_LEVELS = ("low", "medium", "high")
 # Level applied when a strategy is listed without one (e.g. "graph" or "graph:").
 DEFAULT_RECALL_BOOST_LEVEL = "medium"
+
+
+_KB_MEDIA_TYPES = ("document", "image", "audio", "video", "text")
+
+
+def _parse_kb_media_types(raw: str | None, env: str = ENV_KB_DISABLED_MEDIA_TYPES) -> frozenset[str]:
+    names = frozenset(n.strip().lower() for n in (raw or "").split(",") if n.strip())
+    unknown = names - set(_KB_MEDIA_TYPES)
+    if unknown:
+        raise ValueError(
+            f"{env}: unknown media types {', '.join(sorted(unknown))} (expected some of {', '.join(_KB_MEDIA_TYPES)})"
+        )
+    return names
+
+
+def _parse_kb_size_limits(raw: str | None) -> dict[str, int]:
+    """HINDSIGHT_API_KB_MAX_FILE_MB_BY_MEDIA_TYPE: ``video=2000,image=50`` -> {"video": 2000, "image": 50}."""
+    limits: dict[str, int] = {}
+    for part in (raw or "").split(","):
+        if not part.strip():
+            continue
+        name, _, value = part.partition("=")
+        name = name.strip().lower()
+        if name not in _KB_MEDIA_TYPES or not value.strip().isdigit() or int(value) < 1:
+            raise ValueError(
+                f"{ENV_KB_MAX_FILE_MB_BY_MEDIA_TYPE}: expected <media type>=<MB> pairs with media types among "
+                f"{', '.join(_KB_MEDIA_TYPES)}, got {part.strip()!r}"
+            )
+        limits[name] = int(value)
+    return limits
+
+
+def _parse_reflect_kb_search_budget(raw: str | None) -> str:
+    budget = (raw or DEFAULT_REFLECT_KB_SEARCH_BUDGET).strip().lower()
+    if budget not in ("low", "mid", "high"):
+        raise ValueError(f"{ENV_REFLECT_KB_SEARCH_BUDGET}: expected low, mid or high, got {raw!r}")
+    return budget
+
+
+def _parse_ingest_strategies(raw: str | None) -> dict | None:
+    """HINDSIGHT_API_KB_INGEST_STRATEGIES: a JSON object of strategy name -> its file-type mapping (an object)."""
+    if not raw:
+        return None
+    parsed = json.loads(raw)
+    if not isinstance(parsed, dict) or not all(isinstance(v, dict) for v in parsed.values()):
+        raise ValueError(f"{ENV_KB_INGEST_STRATEGIES} must be a JSON object of strategy name -> file-type mapping")
+    return parsed
 
 
 def _parse_strategy_boosts(raw: str | None) -> dict[str, str]:
@@ -1403,6 +1716,15 @@ DEFAULT_RERANKER_FLASHRANK_CPU_MEM_ARENA = False  # Disable ONNX CPU memory aren
 # costs gigabytes and can OOM the container (issue #3355). Matches the local
 # reranker's default batch size.
 DEFAULT_RERANKER_FLASHRANK_BATCH_SIZE = 32
+# ONNX reranker. The model defaults to the local provider's, whose HF repo ships onnx/model.onnx.
+DEFAULT_RERANKER_ONNX_FILE = "onnx/model.onnx"
+DEFAULT_RERANKER_ONNX_MAX_TOKENS = 512
+DEFAULT_RERANKER_ONNX_BATCH_SIZE = 32  # Pairs per forward pass; bounds peak memory like FlashRank's
+DEFAULT_RERANKER_ONNX_THREADS = 0  # Threads per pass; 0 = the native thread cap (OMP_NUM_THREADS)
+# One pass at a time: a pass already spreads over every thread, so a second concurrent
+# one adds contention, not throughput, and the CPU ceiling stays `threads` cores.
+DEFAULT_RERANKER_ONNX_MAX_CONCURRENT = 1
+DEFAULT_RERANKER_ONNX_CPU_MEM_ARENA = False  # Arena never shrinks; off keeps RSS bounded
 
 DEFAULT_EMBEDDINGS_COHERE_MODEL = "embed-english-v3.0"
 DEFAULT_RERANKER_COHERE_MODEL = "rerank-english-v3.0"
@@ -1431,8 +1753,28 @@ DEFAULT_RERANKER_ZEROENTROPY_MODEL = "zerank-2"
 DEFAULT_RERANKER_SILICONFLOW_MODEL = "BAAI/bge-reranker-v2-m3"
 DEFAULT_RERANKER_SILICONFLOW_BASE_URL = "https://api.siliconflow.cn/v1"
 
+# The model id is part of the reranking path, so it keeps its "nvidia/" namespace.
+DEFAULT_RERANKER_NVIDIA_MODEL = "nvidia/llama-nemotron-rerank-vl-1b-v2"
+DEFAULT_RERANKER_NVIDIA_BASE_URL = "https://ai.api.nvidia.com/v1"
+# The hosted ranking API rejects more than 512 passages per request.
+DEFAULT_RERANKER_NVIDIA_BATCH_SIZE = 512
+DEFAULT_RERANKER_NVIDIA_MAX_CONCURRENT = 8
+
+DEFAULT_EMBEDDINGS_NVIDIA_MODEL = "nvidia/llama-nemotron-embed-vl-1b-v2"
+DEFAULT_EMBEDDINGS_NVIDIA_BASE_URL = "https://integrate.api.nvidia.com/v1"
+# The model's native size is 2048; 1024 (a Matryoshka step it accepts) keeps the
+# provider inside pgvector HNSW's 2000-dimension index limit out of the box.
+DEFAULT_EMBEDDINGS_NVIDIA_DIMENSIONS = 1024
+DEFAULT_EMBEDDINGS_NVIDIA_BATCH_SIZE = 100
+
 DEFAULT_RERANKER_TYPESAFE_MODEL = "jev-latest"
 DEFAULT_RERANKER_TYPESAFE_BASE_URL = "https://api.typesafe.ai"
+# Hindsight Inference: embeddings (OpenAI-compatible /v1/embeddings), reranking (Cohere-style
+# /v1/rerank) and the decision model (System One). hs-rerank-1 reranks and hs-decide-1-flash decides.
+# Keys come from the provider's own *_HINDSIGHT_API_KEY or `hindsight-admin cloud login`.
+HINDSIGHT_INFERENCE_URL = "https://inference.hindsight.ai"
+DEFAULT_EMBEDDINGS_HINDSIGHT_MODEL = "hs-embed-1"
+DEFAULT_RERANKER_HINDSIGHT_MODEL = "hs-rerank-1"
 DEFAULT_RERANKER_TYPESAFE_MAX_CONCURRENT = 24
 # Off by default: dropping changes what recall returns, so it is opt-in.
 DEFAULT_RERANKER_TYPESAFE_PRUNE_CANDIDATES = False
@@ -1440,6 +1782,78 @@ DEFAULT_RERANKER_TYPESAFE_PRUNE_CANDIDATES = False
 DEFAULT_RERANKER_ALIBABA_MODEL = "qwen3-rerank"
 
 DEFAULT_RERANKER_GOOGLE_MODEL = "semantic-ranker-default-004"
+
+DecisionModelOperation = Literal["recall", "reflect", "consolidation"]
+DECISION_MODEL_OPERATIONS: tuple[DecisionModelOperation, ...] = ("recall", "reflect", "consolidation")
+
+
+@dataclass(frozen=True)
+class _DecisionProviderDefaults:
+    model: str
+    #: None when the URL is per account and must be configured (Cloudflare).
+    base_url: str | None
+    #: The vocabulary the model counts its window in; None when unknown, which counts
+    #: with HINDSIGHT_API_TOKENIZER_ENCODING.
+    tokenizer: str | None = None
+    #: Most tokens one request may carry, sized for the model's window; None takes
+    #: DEFAULT_DECISION_MODEL_MAX_REQUEST_TOKENS.
+    max_request_tokens: int | None = None
+    #: ``base_url`` fits each request to the window of the model serving it, so on that URL the
+    #: client does not split by tokens. Any other URL (the model served on your own vLLM) does not.
+    default_url_fits_requests: bool = False
+
+
+# "none": no decision model; operations that could use one keep their LLM-only path.
+# hindsight, typesafe and cloudflare speak the System One API; openai has its own Decisions API.
+# hindsight is Hindsight Inference: its key comes from HINDSIGHT_API_DECISION_MODEL_API_KEY or,
+# when unset, from `hindsight-admin cloud login`. Hindsight Inference fits each request to the
+# window of the model that serves it and merges the answers, so the whole pool goes in one request.
+# It used to split at 54k tokens there too, counted on the whole JSON body: about twice the text the
+# model reads, so pools that fit were sent as 2+ calls (#6489). The 54k still applies on a custom URL,
+# where nothing fits the request: hs-decide-1-flash has a 64k window, and the margin is for counting
+# it with o200k_base, not its own vocabulary.
+DECISION_MODEL_PROVIDER_DEFAULTS = {
+    "hindsight": _DecisionProviderDefaults(
+        model="hs-decide-1-flash",
+        base_url=HINDSIGHT_INFERENCE_URL,
+        max_request_tokens=54_000,
+        default_url_fits_requests=True,
+    ),
+    "typesafe": _DecisionProviderDefaults(model="jev-latest", base_url="https://api.typesafe.ai", tokenizer="jev"),
+    "cloudflare": _DecisionProviderDefaults(model="clef", base_url=None),
+    "openai": _DecisionProviderDefaults(model="gpt-6-luna", base_url="https://api.openai.com"),
+}
+DECISION_MODEL_PROVIDERS = ("none", *DECISION_MODEL_PROVIDER_DEFAULTS)
+# Providers whose endpoint is System One itself (<base_url>/v1/systemone): the ones reflect's
+# decision-orchestrated mode runs on (MemoryEngine._reflect_decision_model).
+SYSTEM_ONE_DECISION_MODEL_PROVIDERS = frozenset({"hindsight", "typesafe"})
+DEFAULT_DECISION_MODEL_PROVIDER = "none"
+DEFAULT_DECISION_MODEL_TIMEOUT = 60.0
+DEFAULT_DECISION_MODEL_MAX_CONCURRENT = 24
+# Most tokens one request may carry, counted on the whole JSON body. It follows the context
+# window of the model the endpoint serves (32k for jev-latest), less a margin: the endpoint
+# counted 14% more than o200k_base on the same body (42.3k vs 37.3k, 95.2k vs 83.5k), so 26k
+# here was about 29.6k there. Counted in HINDSIGHT_API_DECISION_MODEL_TOKENIZER ('jev' for
+# typesafe) the gap is smaller, and the margin is headroom for that estimate's error. A request has to hold the state and at least one question,
+# hence the floor.
+DEFAULT_DECISION_MODEL_MAX_REQUEST_TOKENS = 26_000
+# Off: images on System One are a preview ("TypeSafe-Danger-Zone-Images"), and an endpoint or
+# model that does not take them would fail every request that carries one.
+DEFAULT_DECISION_MODEL_VISION = False
+MIN_DECISION_MODEL_MAX_REQUEST_TOKENS = 1_000
+# Off by default: dropping candidates changes what recall returns, so it is opt-in.
+DEFAULT_RECALL_DECISION_MODEL_PRUNE = False
+# Off by default: it costs one more decision-model request per recall.
+DEFAULT_RECALL_DECISION_MODEL_DEDUP = False
+# Off by default: a recall ranked by the cross-encoder instead is a quieter, worse answer, so a
+# failing decision model fails the recall unless the operator chose the fallback.
+DEFAULT_RECALL_DECISION_MODEL_FALLBACK = False
+
+
+def _decision_model_env(operation: str, setting: str) -> str:
+    """Env var for one operation's decision-model override, e.g. HINDSIGHT_API_REFLECT_DECISION_MODEL_API_KEY."""
+    return f"HINDSIGHT_API_{operation.upper()}_DECISION_MODEL_{setting}"
+
 
 # Vector extension (pgvector, vchord, pgvectorscale, or AlloyDB ScaNN)
 DEFAULT_VECTOR_EXTENSION = "pgvector"  # Options: "pgvector", "vchord", "pgvectorscale", "scann"
@@ -1481,7 +1895,10 @@ DEFAULT_TEXT_SEARCH_EXTENSION_PG_SEARCH_FUNCTION_SCHEMA = "paradedb"
 DEFAULT_LITELLM_API_BASE = "http://localhost:4000"
 DEFAULT_EMBEDDINGS_LITELLM_MODEL = "text-embedding-3-small"
 DEFAULT_RERANKER_LITELLM_MODEL = "cohere/rerank-english-v3.0"
-DEFAULT_RERANKER_LITELLM_MAX_TOKENS_PER_DOC: int | None = None
+# Per-candidate truncation before rerank, applied to every provider. Off by default;
+# set it to the model's context window (or lower, to bound request size on a CPU-only
+# rerank server).
+DEFAULT_RERANKER_MAX_TOKENS_PER_CANDIDATE: int | None = None
 
 # LiteLLM SDK defaults
 DEFAULT_EMBEDDINGS_LITELLM_SDK_MODEL = "cohere/embed-english-v3.0"
@@ -1525,6 +1942,12 @@ DEFAULT_MCP_ENABLED = True
 DEFAULT_MCP_ENABLED_TOOLS: list[str] | None = None  # None = all tools enabled
 DEFAULT_MCP_STATELESS = False  # False = stateful (supports SSE/GET); True = stateless (POST-only)
 DEFAULT_MCP_INSTRUCTIONS = None
+# Text sent to MCP clients as the server instructions of the initialize response, so a
+# connecting agent learns how to use the bank without a hand-pasted prompt. Per bank.
+DEFAULT_MCP_SERVER_INSTRUCTIONS = None
+# Upper bound on mcp_server_instructions. Clients place the text in the model's context on
+# every connection, so it is kept to a size a system prompt can carry.
+MCP_SERVER_INSTRUCTIONS_MAX_CHARS = 4000
 DEFAULT_ENABLE_BANK_CONFIG_API = True
 # Dry-run extraction is a preview tool that makes a real LLM call but stores nothing. Enabled by
 # default; set HINDSIGHT_API_ENABLE_DRY_RUN_EXTRACT=false to remove the endpoint (e.g. to cap
@@ -1589,9 +2012,15 @@ DEFAULT_ADMISSION_REFLECT_MAX_WAIT_MS = 5000
 DEFAULT_ADMISSION_RETAIN_IN_FLIGHT_PER_CORE = 32
 DEFAULT_ADMISSION_RETAIN_MAX_IN_FLIGHT = 0
 DEFAULT_ADMISSION_RETAIN_MAX_WAIT_MS = 2000
+# Knowledge-bank search is a read like recall (embed the query, search, maybe rerank),
+# so it gets recall's depth and patience.
+DEFAULT_ADMISSION_KB_SEARCH_IN_FLIGHT_PER_CORE = 16
+DEFAULT_ADMISSION_KB_SEARCH_MAX_IN_FLIGHT = 0
+DEFAULT_ADMISSION_KB_SEARCH_MAX_WAIT_MS = 30000
 DEFAULT_RECALL_CONNECTION_BUDGET = 4  # Max concurrent DB connections per recall operation
 DEFAULT_RECALL_MAX_QUERY_TOKENS = 500  # Maximum tokens allowed in recall query
 DEFAULT_RECALL_DIAGNOSTIC_PHASES = True  # Record the subset (diagnostic=true) recall phase metrics
+DEFAULT_RECALL_TRACE_RERANKER_PROVIDER = False  # Name the reranker that scored a recall in its trace
 DEFAULT_RECALL_PHASE_SAMPLE_EVERY = 1  # Record 1 in N recall-phase observations; 1 records every one
 DEFAULT_GZIP_MIN_SIZE = 1024  # Min response bytes to gzip; negative disables compression
 DEFAULT_LOOP_LAG_REPORT_SECONDS = 0.0  # Event-loop lag probe report interval; 0 disables it
@@ -1634,6 +2063,8 @@ DEFAULT_BANK_STATS_CACHE_MAX_ENTRIES = 1024  # LRU bound across (schema, bank) k
 # Retain settings
 DEFAULT_RETAIN_MAX_COMPLETION_TOKENS = 64000  # Max tokens for fact extraction LLM call
 DEFAULT_RETAIN_CHUNK_SIZE = 3000  # Max chars per chunk for fact extraction
+# Tokens of each neighbouring chunk shown to extraction as read-only context (0 = off, #6645)
+DEFAULT_RETAIN_CHUNK_CONTEXT_TOKENS = 0
 DEFAULT_RETAIN_EXTRACT_CAUSAL_LINKS = True  # Extract causal links between facts
 # Let a fact leave when/where/who/why empty instead of filling them with "N/A" (#4457).
 # Off by default because it is not free: the four fields become `string | null` and the
@@ -1706,17 +2137,92 @@ DEFAULT_FILE_PARSER_MARKITDOWN_OCR_PROMPT = """You are a precise OCR transcripti
 Transcribe only the visible text in the image. Do not describe the image, summarize it, translate it, infer missing content, or add commentary. Preserve the original language, wording, numbers, punctuation, capitalization, and reading order. Reconstruct headings, lists, key-value fields, stamps, and tables as clean Markdown when the layout is clear. If text is unreadable or uncertain, write [unclear] for that span. Return only the extracted Markdown."""
 DEFAULT_FILE_CONVERSION_MAX_BATCH_SIZE_MB = 100  # Max total batch size in MB (all files combined)
 DEFAULT_FILE_CONVERSION_MAX_BATCH_SIZE = 10  # Max files per batch upload
+# Knowledge banks: one embedder per server, its modalities deciding which media types can be ingested
+# (knowledge/embedders.py). Multimodal: "local" (EmbeddingGemma 2 in-process), "gemini" / "vertex"
+# (Gemini Embedding 2), "voyage" (text, image, video), "cohere" (text, image), "openai" (any compatible
+# server). Text only: "text", any memory-bank embeddings provider (see EMBEDDINGS_SIDE_KB_TEXT).
+DEFAULT_KB_EMBEDDINGS_PROVIDER = "local"
+DEFAULT_KB_EMBEDDINGS_LOCAL_MODEL = "google/embeddinggemma-2"
+DEFAULT_KB_EMBEDDINGS_GEMINI_MODEL = "gemini-embedding-2"
+DEFAULT_KB_EMBEDDINGS_VOYAGE_MODEL = "voyage-multimodal-3.5"
+DEFAULT_KB_EMBEDDINGS_COHERE_MODEL = "embed-v4.0"
+DEFAULT_KB_EMBEDDINGS_BATCH_SIZE = 32  # 8 left a GPU embedder idle between requests; 64 ran fine on dev
+# Requests to a remote knowledge embedder in flight at once from this process, across every ingest
+# batch and search. Each batch already caps its own, but a worker runs many batches, and their sum is
+# what the embedder (and any proxy in front of it) sees: past what it takes, it answers 429 and the
+# requests only come back later. 0 removes the cap.
+DEFAULT_KB_EMBEDDINGS_MAX_IN_FLIGHT = 16
+# Tokens of hits one knowledge rerank request holds on a mid or high budget (a low one holds at most
+# DEFAULT_KB_RERANKER_LOW_TOKENS). The hits go in search order while they fit, so this is how deep the
+# rerank goes. On ViDoRe V3 with a listwise decision-model reranker and a 262k-token window, 120k beat
+# 60k and 200k (markdown hr nDCG@10 72.55 / 73.12 / 72.75) and two requests of 120k (72.61). A reranker
+# with a smaller window splits what it is sent, or refuses it: lower this to its window.
+DEFAULT_KB_RERANKER_MAX_TOKENS = 120_000
+DEFAULT_KB_RERANKER_LOW_TOKENS = 26_000
+DEFAULT_KB_IMAGE_TOKENS = 280  # EmbeddingGemma 2 vision token budget per image (70..1120)
+DEFAULT_KB_MAX_FILE_MB = 500
+# Pillow's own refusal threshold (2 x its 89 MP decompression-bomb warning): a 5 MB PNG can be 30000 x 30000
+# pixels, and decoding it is memory by pixels (3-4 bytes each, twice over while converting), not by file size.
+DEFAULT_KB_MAX_IMAGE_MEGAPIXELS = 178
+# The most memory (address space) one worker process converting an Office file or rendering a PDF may take;
+# 0 sizes it from the machine: half the container's memory limit (or of the RAM) plus 1 GB, a worker's own
+# footprint at rest. A 42 KB .xls that declares 16.7M cells grew a worker until the container ran out.
+DEFAULT_KB_WORKER_MEMORY_MB = 0
+DEFAULT_KB_MAX_MEDIA_SECONDS = 7200  # 2h of audio/video per file
+# Cutting a video costs CPU by its frames and their pixels, not by its length or size: a 500 MB file can hold
+# two hours of 4K at 60 fps, eight times the work of two hours of 1080p at 30. The limit is the work of
+# this many seconds of 1080p 30 fps video (media.py); 0 turns it off.
+DEFAULT_KB_MAX_VIDEO_WORK_SECONDS = 7200
+DEFAULT_KB_MAX_PDF_PAGES = 2000
+DEFAULT_KB_AUDIO_WINDOW_SECONDS = 60
+DEFAULT_KB_VIDEO_WINDOW_SECONDS = 30
+DEFAULT_KB_MEDIA_OVERLAP_SECONDS = 5
+DEFAULT_KB_PDF_PAGE_PIXELS = 1536  # Longest side of a rendered PDF page
+# A PDF page's score = (1 - w) * image score + w * best text score (its chunks, sentences, page text).
+# 0.6 was best on ViDoRe V3 before sentence vectors (PDF_GEMMA.md). With them, ViDoRe hr peaks at 0.7-0.8 on
+# both EmbeddingGemma 2 and Gemini Embedding 2 and is flat over 0.6-0.8: one value that holds across models.
+DEFAULT_KB_PDF_TEXT_WEIGHT = 0.7
+# Three sharper horizontal band crops per PDF page as extra vectors: +0.4 nDCG@10 for half the ingest speed.
+DEFAULT_KB_PDF_BANDS = False
+# Keyword match weight, fused for every query with a word rare enough in the bank (PDF_GEMMA.md: 0.2 best).
+DEFAULT_KB_KEYWORD_WEIGHT = 0.2
+# Structure-aware passages. 128 was best on LegalBench-RAG at a fixed budget of returned text (CHUNKING.md);
+# 256 beat it on every benchmark launch uses (EmbeddingGemma 2): SciFact 83.7 -> 84.2 nDCG@10,
+# EnterpriseRAG search 66.1 -> 67.6 (recall@10 77.1 -> 81.5), with half the passages. 512 led on
+# SciFact alone (85.6) and lost 3 points on EnterpriseRAG's per-category mean. 512 again with each text
+# titled by its opening and its best documents scored whole: LegalBench-RAG recall@5 80.9 -> 86.1 on its
+# first 50 questions per set (mergers 46.4 -> 60.7: a clause is no longer cut in two). EnterpriseRAG and
+# SciFact not yet rerun at 512 with these.
+DEFAULT_KB_TEXT_PASSAGE_TOKENS = 512
+# An async knowledge ingest is split into child operations of about this many bytes of stored files,
+# each its own worker task, so one big upload spreads across every free slot. Bytes, because the
+# passage count is only known once a file is split; a file over the budget is a child on its own.
+# A batch's memory is bounded by the budget below, not by its size, so a child can be big: 1 MiB is
+# ~3,000 text passages, or a few PDFs.
+DEFAULT_KB_INGEST_CHILD_BYTES = 1024 * 1024
+# Bytes of cut-but-uncommitted passages (text, files, vectors) one knowledge ingest batch may hold, as
+# RETAIN_MEMORY_BUDGET_MB bounds a retain: at the budget the batch commits what it has and waits. One
+# document is always held whole (its passages are replaced in one write), so a single document over the
+# budget still goes through. Budget for WORKER_MAX_SLOTS concurrent batches. 0 turns it off.
+DEFAULT_KB_INGEST_MEMORY_BUDGET_MB = 128
 DEFAULT_ENABLE_FILE_UPLOAD_API = True  # Enable file upload endpoint
 DEFAULT_FILE_DELETE_AFTER_RETAIN = True  # Delete file bytes after retain (saves storage)
 DEFAULT_STORE_DOCUMENT_TEXT = True  # Persist raw source text in documents.original_text / chunks.chunk_text
+DEFAULT_DEFAULT_TIMEZONE = "UTC"  # IANA zone a retain timestamp with no UTC offset is read in
 
 # Document transfer defaults (export/import enabled by default; gated independently)
 DEFAULT_ENABLE_DOCUMENT_EXPORT_API = True
 DEFAULT_ENABLE_DOCUMENT_IMPORT_API = True
+# Off, the knowledge bank HTTP routes answer 404, reflect ignores linked knowledge banks and the UI
+# hides them.
+DEFAULT_ENABLE_KB = True
 
 # Observations defaults (consolidated knowledge from facts)
 DEFAULT_ENABLE_OBSERVATIONS = True  # Observations enabled by default
 DEFAULT_ENABLE_AUTO_CONSOLIDATION = True  # Auto-consolidation after retain enabled by default
+# When a decision model is set up for consolidation, it settles restatements and chatter before
+# the LLM call; every other fact reaches the LLM, which alone writes observation text.
+DEFAULT_CONSOLIDATION_USE_DECISION_MODEL = True
 DEFAULT_ENABLE_OBSERVATION_HISTORY = True  # Observation history tracking enabled by default
 DEFAULT_ENABLE_MENTAL_MODEL_HISTORY = True  # Mental model history tracking enabled by default
 # Floor on how often an *automatic* mental-model refresh may run: a triggered refresh
@@ -1726,13 +2232,13 @@ DEFAULT_ENABLE_MENTAL_MODEL_HISTORY = True  # Mental model history tracking enab
 # (API/MCP/control plane) ignore it entirely. Per-model
 # `trigger.min_refresh_interval_seconds` overrides this.
 DEFAULT_MENTAL_MODEL_MIN_REFRESH_INTERVAL_SECONDS = 0
-# Trigger fields layered over the engine's built-in knowledge-page default
-# (MemoryEngine.KNOWLEDGE_PAGE_DEFAULT_TRIGGER) when a page is created; a request's
+# Trigger fields layered over the engine's built-in page default
+# (MemoryEngine.PAGE_DEFAULT_TRIGGER) when a page is created; a request's
 # own trigger still wins. JSON object, e.g. {"refresh_cron": "0 * * * *"}.
-DEFAULT_KNOWLEDGE_PAGE_DEFAULT_TRIGGER: dict | None = None
-# Reflect options applied whenever a reflect request -- or a mental model's trigger --
-# leaves them unset, e.g. {"reflect_search_observations_max_tokens": 3000}. Fields are those of
-# ReflectDefaultOptions; an explicit request/trigger value always wins.
+DEFAULT_PAGE_DEFAULT_TRIGGER: dict | None = None
+# Reflect options applied whenever a reflect request leaves them unset, e.g.
+# {"reflect_search_observations_max_tokens": 3000}. Fields are those of ReflectDefaultOptions;
+# an explicit request value always wins. Mental-model refreshes do not read it (they use their trigger).
 DEFAULT_REFLECT_DEFAULT_OPTIONS: dict | None = None
 # History (mental-model refresh snapshots and observation update snapshots) lives in
 # the dedicated mental_model_history / observation_history tables, one row per change.
@@ -1745,6 +2251,8 @@ DEFAULT_REFLECT_DEFAULT_OPTIONS: dict | None = None
 DEFAULT_MENTAL_MODEL_HISTORY_MAX_ENTRIES = 50
 DEFAULT_OBSERVATION_HISTORY_MAX_ENTRIES = 50
 DEFAULT_CONSOLIDATION_MAX_ATTEMPTS = 3  # Outer retry attempts for consolidation LLM batch calls
+# Runs a provider outage may stop on one memory before it is marked failed (#7025 follow-up)
+DEFAULT_CONSOLIDATION_MAX_OUTAGE_RETRIES = 5
 DEFAULT_CONSOLIDATION_BATCH_SIZE = 50  # Memories to load per batch (internal memory optimization)
 DEFAULT_CONSOLIDATION_MAX_MEMORIES_PER_ROUND = (
     100  # Max memories per consolidation round (0 = unlimited). Limits how long one bank holds a worker slot.
@@ -1778,6 +2286,9 @@ DEFAULT_MAX_OBSERVATIONS_PER_SCOPE = -1  # Max observations per tag scope (-1 = 
 # Per-scope overrides of the cap above: list of {"scope": [tag-globs], "limit": int}.
 # First rule whose pattern exact-covers a scope's tags wins; else the default above.
 DEFAULT_OBSERVATION_SCOPE_LIMITS: list | None = None
+# observation_scopes applied to a retained item that declares none. None keeps the
+# historical behaviour (combined: each memory's own tag set).
+DEFAULT_DEFAULT_OBSERVATION_SCOPES: str | list | None = None
 # Per-scope consolidation settings: list of
 # {"scopes": [{"tags": [tag-globs], "tags_match": "all"|"exact"}, ...], "observations_mission": str, ...}
 # (each setting optional). A strategy claims a scope when ANY of its patterns
@@ -1803,6 +2314,7 @@ DEFAULT_DB_POOL_MIN_SIZE = 5
 DEFAULT_DB_POOL_MAX_SIZE = 100
 DEFAULT_DB_COMMAND_TIMEOUT = 60  # seconds
 DEFAULT_DB_ACQUIRE_TIMEOUT = 30  # seconds
+DEFAULT_DB_POOL_SLOW_ACQUIRE_THRESHOLD_SECONDS = 0.05  # 0 disables the warning
 DEFAULT_DB_STATEMENT_TIMEOUT = 600  # seconds (Postgres statement_timeout applied on every pool connection; 0 disables)
 # Optional cap on Postgres planner parallelism for this process's pool
 # connections (SET max_parallel_workers_per_gather). None leaves the server
@@ -1836,9 +2348,11 @@ DEFAULT_DB_MAX_PARALLEL_WORKERS_PER_GATHER: int | None = None
 DEFAULT_DB_SESSION_SETUP_ON_ACQUIRE = True
 # pg_trgm similarity threshold applied on every pool connection (SET
 # pg_trgm.similarity_threshold). Governs how close a name must be for the `%`
-# operator to treat it as a candidate during entity resolution: lower catches
-# more substring-ish matches at higher CPU cost, higher is stricter and cheaper.
-DEFAULT_ENTITY_TRGM_SIMILARITY_THRESHOLD = 0.15
+# operator to treat it as a candidate during entity resolution. Never applied below
+# ENTITY_MERGE_MIN_SIMILARITY (see HindsightConfig.entity_trgm_probe_threshold). It used to
+# default to 0.15 while the merge floor is 0.3, so about half the candidates were fetched,
+# scored and always discarded (#5367). Raise it above the floor to look at fewer, closer names.
+DEFAULT_ENTITY_TRGM_SIMILARITY_THRESHOLD = 0.3
 # pg_trgm similarity at/above which two brand-new names created by the SAME retain are merged
 # into one entity (in-batch dedup — surface-form variants that would otherwise each create a
 # distinct row). pg_trgm ignores non-alphanumerics, so decoration variants score ~1.0 and
@@ -1848,14 +2362,14 @@ DEFAULT_ENTITY_TRGM_SIMILARITY_THRESHOLD = 0.15
 DEFAULT_ENTITY_INTRABATCH_MERGE_SIMILARITY = 0.5
 # Minimum pg_trgm similarity a name must have with an EXISTING entity before that entity can
 # be reused for it. The composite resolution score (name + co-occurrence + recency) has no
-# floor of its own, so without this a name the trigram probe merely admitted as a candidate
-# (>= ENTITY_TRGM_SIMILARITY_THRESHOLD, 0.15) could still be merged onto purely because the
-# bank had seen it recently alongside the same entities — attributing a new person's facts to
-# an unrelated entity (#3751). Applied as a gate, not as a replacement for the name score, so
-# anything that merges above it is unaffected. Sits between the recall threshold (0.15) and the
-# stricter same-batch fold-in cutoff (ENTITY_INTRABATCH_MERGE_SIMILARITY, 0.5). Lower it for
-# corpora of very short names, where trigram similarity is unavoidably low ("Jon"/"John" is
-# 0.29); raise it to merge only clear surface variants.
+# floor of its own, so without this a name a candidate probe merely admitted could still be
+# merged onto purely because the bank had seen it recently alongside the same entities —
+# attributing a new person's facts to an unrelated entity (#3751). Applied as a gate, not as a
+# replacement for the name score, so anything that merges above it is unaffected. Also the
+# lowest threshold the pg_trgm probe runs at; below the stricter same-batch fold-in cutoff
+# (ENTITY_INTRABATCH_MERGE_SIMILARITY, 0.5). Lower it for corpora of very short names, where
+# trigram similarity is unavoidably low ("Jon"/"John" is 0.29); raise it to merge only clear
+# surface variants.
 DEFAULT_ENTITY_MERGE_MIN_SIMILARITY = 0.3
 DEFAULT_MODEL_INIT_TIMEOUT = 300  # seconds (cap on startup model/connection init; covers first-time downloads)
 
@@ -1867,6 +2381,10 @@ DEFAULT_WORKER_MAX_RETRIES = 3  # Max retries before marking task failed
 DEFAULT_WORKER_TASK_RETRY_BACKOFF_SECONDS = 60  # Seconds between retries on transient task failure
 DEFAULT_WORKER_HTTP_PORT = 8889  # HTTP port for worker metrics/health
 DEFAULT_WORKER_MAX_SLOTS = 10  # Total concurrent tasks per worker
+# How long shutdown waits for in-flight tasks before cancelling them and handing their
+# rows back to 'pending'. Counted from SIGTERM. Drain + ~5s cancel + ~2s release must fit
+# the platform's grace period; 20s fits Kubernetes' default 30s (#6021).
+DEFAULT_WORKER_SHUTDOWN_DRAIN_SECONDS = 20.0
 # Terminal rows keep their payload and metadata for one coherent debug/retry TTL.
 # Zero retention days disables automatic pruning entirely, and is the default:
 # operation history is a user-visible audit trail, so bounding it is an opt-in
@@ -1901,18 +2419,17 @@ DEFAULT_CONSOLIDATION_WALL_TIMEOUT = 7200  # seconds (2 hours)
 
 # Reflect agent settings
 DEFAULT_REFLECT_MAX_ITERATIONS = 10  # Max tool call iterations before forcing response
-# Step-by-step context caching for the reflect tool loop (Gemini). On by default;
-# requires the global prompt cache (HINDSIGHT_API_LLM_PROMPT_CACHE_ENABLED) to also
-# be on. Set false to force reflect to run uncached even when prompt caching is on.
-#
-# Worth knowing before tuning it: Gemini bills an explicit cache's CREATION at the
-# full input rate, plus storage per token-hour, and the rolling cache each step
-# builds is read by exactly one later call. Measured on the refresh-cost eval, that
-# came to ~4.6% MORE than sending the same tokens uncached (and cache creation alone
-# was 38% of the bill on gemini-3.8-flash), while Gemini's implicit caching gives the
-# same read discount with no create or storage fee. Left on pending a cache that is
-# read more than once — `false` is the cheaper setting on Gemini today.
-DEFAULT_REFLECT_PROMPT_CACHE_ENABLED = True
+# Whether reflect (and, separately, a page refresh) is decision-orchestrated when a
+# reflect decision model is set up: the retrieval layers run in parallel rounds and the decision
+# model prunes the evidence and judges when it is enough, in place of the LLM's per-layer turns.
+# On by default, so setting up a decision model is what turns it on; a bank can opt out.
+DEFAULT_REFLECT_USE_DECISION_MODEL = True
+DEFAULT_MENTAL_MODEL_REFRESH_USE_DECISION_MODEL = True
+# A delta refresh asks the decision model which new memories could change the page, in place of reflect.
+DEFAULT_MENTAL_MODEL_DELTA_USE_DECISION_MODEL = True
+# Above this many new memories a delta refresh searches instead of asking about each: every
+# question is one decision-model request carrying the whole page.
+DEFAULT_MENTAL_MODEL_DELTA_GATE_MAX_MEMORIES = 200
 DEFAULT_REFLECT_MAX_CONTEXT_TOKENS = 100_000  # Max accumulated context tokens before forcing final prompt
 DEFAULT_REFLECT_WALL_TIMEOUT = 300  # Wall-clock timeout in seconds for the entire reflect operation (5 minutes)
 DEFAULT_REFLECT_SOURCE_FACTS_MAX_TOKENS = -1  # Token budget for source facts in search_observations (-1 = disabled)
@@ -1924,7 +2441,19 @@ DEFAULT_REFLECT_SOURCE_FACTS_MAX_TOKENS = -1  # Token budget for source facts in
 # reasoning tokens and would otherwise cut pages off mid-word (#3365). Set an integer
 # only if you want a hard cost ceiling on the synthesis call.
 DEFAULT_REFLECT_MAX_COMPLETION_TOKENS: int | None = None
+# Reflect's search of the knowledge banks a memory bank links (config `knowledge_banks`).
+# The media types it may return; None = all of them.
+DEFAULT_REFLECT_KB_SEARCH_MEDIA_TYPES: list[str] | None = None
+# Show the model the picture behind an image or PDF-page hit, when it can read images.
+DEFAULT_REFLECT_KB_SEARCH_IMAGES = True
+# The most pictures one search hands the model: each costs input tokens.
+DEFAULT_REFLECT_KB_SEARCH_MAX_IMAGES = 4
+# Filter the knowledge search by the reflect's tags, tags_match and tag_groups, as its memories are.
+DEFAULT_REFLECT_KB_SEARCH_APPLY_TAGS = True
+# How deep that search ranks before its token budget picks (the public search's `budget`): low, mid or high.
+DEFAULT_REFLECT_KB_SEARCH_BUDGET = "mid"
 DEFAULT_RECALL_INCLUDE_CHUNKS = True  # Whether internal recall (e.g. mental model refresh) returns raw chunks
+DEFAULT_RECALL_PREFER_OBSERVATIONS = False  # Default for recall prefer_observations when the request omits it
 DEFAULT_RECALL_MAX_TOKENS = 2048  # Token budget for facts returned by internal recall
 DEFAULT_RECALL_CHUNKS_MAX_TOKENS = 1000  # Token budget for raw chunks returned by internal recall
 
@@ -1942,6 +2471,10 @@ DEFAULT_ENABLE_RERANKING = True  # Cross-encoder rerank of the fused candidates
 # "fixed": thinking_budget = recall_budget_fixed_<level> (preserves legacy behavior)
 # "adaptive": thinking_budget = round(max_tokens * recall_budget_adaptive_<level>),
 #             clamped to [recall_budget_min, recall_budget_max]
+# How recall finds the dates in a query: text2date (a small multilingual model, numpy only) or
+# dateparser (the previous path: dateparser plus hand-written rules).
+QUERY_ANALYZERS = ("text2date", "dateparser")
+DEFAULT_QUERY_ANALYZER = "text2date"
 RECALL_BUDGET_FUNCTIONS = ("fixed", "adaptive")
 DEFAULT_RECALL_BUDGET_FUNCTION = "fixed"
 DEFAULT_RECALL_BUDGET_FIXED_LOW = 100
@@ -1990,8 +2523,10 @@ DEFAULT_FAIL_ON_EXTRACTION_ERRORS = (
 # LLM request tracing defaults
 DEFAULT_LLM_TRACE_ENABLED = True  # Enabled by default
 DEFAULT_LLM_TRACE_SCOPES = ""  # Empty = trace all call scopes
+DEFAULT_LLM_TRACE_EXCLUDE_SCOPES = ""  # Empty = exclude nothing
 DEFAULT_LLM_TRACE_RETENTION_DAYS = 1  # Retain trace rows for 1 day by default
 DEFAULT_LLM_TRACE_MAX_CHARS = 50000  # Truncate stored input/output beyond this many chars
+DEFAULT_LLM_TRACE_DELETE_WITH_DOCUMENT = False  # Keep a deleted document's trace rows until the retention sweep
 
 # Background maintenance defaults
 # Periodic reconcile that re-schedules consolidation for banks with eligible-but-unscheduled
@@ -2020,6 +2555,12 @@ DEFAULT_RETENTION_SWEEP_INTERVAL_SECONDS = 3600
 # retention sweeps it deletes rows whose retention is counted in days, so a slow
 # cadence costs nothing but avoids a per-tick cross-tenant probe. 0 disables it.
 DEFAULT_OPERATION_CLEANUP_INTERVAL_SECONDS = 900
+
+# How often attachments their document does not reference are deleted — the images
+# and files of a retain that failed after the API stored them. It looks only at the
+# attachments stored in the past week, so a daily run touches each one a handful of
+# times. 0 disables it.
+DEFAULT_ATTACHMENT_SWEEP_INTERVAL_SECONDS = 86400
 
 # Upper bound on the random delay applied before a process runs its first
 # maintenance tick. Every job is due on the first tick, so without this a fleet
@@ -2123,8 +2664,8 @@ class JsonFormatter(logging.Formatter):
             "logger": record.name,
         }
 
-        # Lazy import to avoid circular dependency (engine imports from config).
-        from hindsight_api.engine.memory_engine import _current_schema
+        # Imported here because schema_context reads the config default.
+        from hindsight_api.schema_context import _current_schema
 
         tenant = _current_schema.get()
         if tenant:
@@ -2317,6 +2858,31 @@ def _validate_extraction_mode(mode: str) -> str:
     return mode_lower
 
 
+def _validate_default_timezone(name: str) -> str:
+    """Return ``name`` if it is a known IANA zone, else fall back to UTC with a warning."""
+    try:
+        ZoneInfo(name)
+    except (ZoneInfoNotFoundError, ValueError):
+        logger.warning(
+            f"Invalid {ENV_DEFAULT_TIMEZONE} '{name}', must be an IANA zone name such as 'Europe/Rome'. "
+            f"Defaulting to '{DEFAULT_DEFAULT_TIMEZONE}'."
+        )
+        return DEFAULT_DEFAULT_TIMEZONE
+    return name
+
+
+def _validate_query_analyzer(name: str) -> str:
+    """Validate and normalize the recall query analyzer."""
+    name_lower = name.strip().lower()
+    if name_lower not in QUERY_ANALYZERS:
+        logger.warning(
+            f"Invalid query analyzer '{name}', must be one of {QUERY_ANALYZERS}. "
+            f"Defaulting to '{DEFAULT_QUERY_ANALYZER}'."
+        )
+        return DEFAULT_QUERY_ANALYZER
+    return name_lower
+
+
 def _validate_recall_budget_function(function: str) -> str:
     """Validate and normalize recall budget function."""
     function_lower = function.lower()
@@ -2413,6 +2979,23 @@ def _env_int(env_var: str) -> int | None:
     return int(raw) if raw else None
 
 
+def _reflect_context_budget_for(num_ctx: int, completion_cap: int | None) -> int:
+    """Reflect's context budget when it runs on Ollama with a known window (``num_ctx``).
+
+    The budget is where the loop stops gathering and synthesizes, so it must fit the window
+    Hindsight asks Ollama for (#7260). Leave room for the reply (the completion cap, or a
+    quarter of the window when uncapped), then 10% for what the estimate leaves out: tool
+    schemas, and tokenizer drift from the o200k_base count. Never above the fixed default.
+    """
+    reply = completion_cap or num_ctx // 4
+    if reply >= num_ctx:
+        logger.warning(
+            f"{ENV_REFLECT_MAX_COMPLETION_TOKENS}={reply} leaves no room in {ENV_LLM_OLLAMA_NUM_CTX}={num_ctx}: "
+            "reflect will synthesize without gathering evidence. Raise the context or lower the cap."
+        )
+    return max(1, min(DEFAULT_REFLECT_MAX_CONTEXT_TOKENS, int((num_ctx - reply) * 0.9)))
+
+
 def _env_int_or(env_var: str, default: int | None) -> int | None:
     """`_env_int` with a caller-supplied fallback. Reads the variable once, same reason.
 
@@ -2478,12 +3061,14 @@ class LLMMemberConfig:
     provider: str
     api_key: str | None
     model: str
-    base_url: str | None
-    reasoning_effort: str | None
-    extra_body: dict | None
-    default_headers: dict | None
-    bedrock_service_tier: str | None
-    gemini_service_tier: str | None
+    # Defaulted so an LLM request extension can build one from just the fields it sets;
+    # the env parser always passes every field.
+    base_url: str | None = None
+    reasoning_effort: str | None = None
+    extra_body: dict | None = None
+    default_headers: dict | None = None
+    bedrock_service_tier: str | None = None
+    gemini_service_tier: str | None = None
     cache_affinity: str | None = None
     codex_home: str | None = None
     vertexai_project_id: str | None = None
@@ -2529,7 +3114,9 @@ class LLMStrategyConfig(BaseModel):
     ``weights`` is round-robin only: positive integers, one per member (primary
     first), giving an unbalanced rotation; ``None`` means uniform. ``routes`` is
     metadata only: the first route matching an item wins, and an item matching
-    none uses the primary.
+    none uses the primary. ``cooldown_seconds`` moves a member that just failed
+    to the back of the order for that long, doubling if it fails again once
+    that is over (capped at an hour) and clearing on its next success; ``0`` turns it off.
     """
 
     model_config = ConfigDict(strict=True, extra="forbid")
@@ -2537,6 +3124,7 @@ class LLMStrategyConfig(BaseModel):
     mode: str
     weights: list[int] | None = None
     routes: list[LLMMetadataRoute] | None = None
+    cooldown_seconds: int = Field(default=60, ge=0)
 
     @field_validator("mode")
     @classmethod
@@ -2624,7 +3212,7 @@ def _parse_llm_members(prefix: str) -> list[LLMMemberConfig]:
     ``_TIMEOUT`` and ``_MAX_RETRIES`` are optional per-member overrides of the
     operation's request policy; unset means inherit it.
     """
-    from .engine.provider_auth import requires_api_key
+    from .provider_auth import requires_api_key
 
     members: list[LLMMemberConfig] = []
     index = 1
@@ -2670,6 +3258,38 @@ def _parse_llm_members(prefix: str) -> list[LLMMemberConfig]:
 
 
 @dataclass
+class OnnxRerankerConfig:
+    """Settings of the ``onnx`` reranker provider, read from ``{prefix}ONNX_*``."""
+
+    model_id: str
+    model_path: str | None
+    tokenizer_name_or_path: str | None
+    file: str
+    max_tokens: int
+    batch_size: int
+    threads: int
+    max_concurrent: int
+    cpu_mem_arena: bool
+    timeout: float
+
+    @classmethod
+    def from_env(cls, base: str) -> "OnnxRerankerConfig":
+        """Read one member's settings; the primary and indexed members differ only in ``base``."""
+        return cls(
+            model_id=_member_str(base, "ONNX_MODEL_ID", DEFAULT_RERANKER_LOCAL_MODEL),
+            model_path=_member_opt_str(base, "ONNX_MODEL_PATH"),
+            tokenizer_name_or_path=_member_opt_str(base, "ONNX_TOKENIZER_NAME_OR_PATH"),
+            file=_member_str(base, "ONNX_FILE", DEFAULT_RERANKER_ONNX_FILE),
+            max_tokens=_member_int(base, "ONNX_MAX_TOKENS", DEFAULT_RERANKER_ONNX_MAX_TOKENS),
+            batch_size=_member_int(base, "ONNX_BATCH_SIZE", DEFAULT_RERANKER_ONNX_BATCH_SIZE),
+            threads=_member_int(base, "ONNX_THREADS", DEFAULT_RERANKER_ONNX_THREADS),
+            max_concurrent=_member_int(base, "ONNX_MAX_CONCURRENT", DEFAULT_RERANKER_ONNX_MAX_CONCURRENT),
+            cpu_mem_arena=_member_bool(base, "ONNX_CPU_MEM_ARENA", DEFAULT_RERANKER_ONNX_CPU_MEM_ARENA),
+            timeout=_member_float(base, "ONNX_TIMEOUT", DEFAULT_RERANKER_LOCAL_TIMEOUT),
+        )
+
+
+@dataclass
 class RerankerMemberConfig:
     """One reranker in the failover chain.
 
@@ -2688,6 +3308,8 @@ class RerankerMemberConfig:
 
     index: int
     provider: str
+    # Provider-agnostic per-candidate token cap; None disables truncation.
+    max_tokens_per_candidate: int | None
     # local
     local_model: str
     local_force_cpu: bool
@@ -2707,6 +3329,7 @@ class RerankerMemberConfig:
     cohere_model: str
     cohere_base_url: str | None
     cohere_timeout: float
+    cohere_max_concurrent: int
     # openrouter
     openrouter_api_key: str | None
     openrouter_model: str
@@ -2717,11 +3340,11 @@ class RerankerMemberConfig:
     flashrank_cache_dir: str | None
     flashrank_cpu_mem_arena: bool
     flashrank_batch_size: int
+    onnx: OnnxRerankerConfig
     # litellm (proxy)
     litellm_api_base: str
     litellm_api_key: str | None
     litellm_model: str
-    litellm_max_tokens_per_doc: int | None
     litellm_timeout: float
     # litellm-sdk
     litellm_sdk_api_key: str | None
@@ -2738,6 +3361,13 @@ class RerankerMemberConfig:
     siliconflow_model: str
     siliconflow_base_url: str
     siliconflow_timeout: float
+    # nvidia
+    nvidia_api_key: str | None
+    nvidia_model: str
+    nvidia_base_url: str
+    nvidia_timeout: float
+    nvidia_batch_size: int
+    nvidia_max_concurrent: int
     # typesafe
     typesafe_api_key: str | None
     typesafe_model: str
@@ -2754,6 +3384,8 @@ class RerankerMemberConfig:
     google_project_id: str | None
     google_service_account_key: str | None
     google_timeout: float
+    # hindsight (None: the key `hindsight-admin cloud login` saved)
+    hindsight_api_key: str | None
 
     def env_name(self, suffix: str) -> str:
         """The env var this member reads ``suffix`` from, for error messages.
@@ -2841,6 +3473,12 @@ def _parse_reranker_members() -> list[RerankerMemberConfig]:
             RerankerMemberConfig(
                 index=index,
                 provider=provider,
+                # Generic name, falling back to the deprecated LiteLLM-specific alias.
+                max_tokens_per_candidate=_member_opt_int(
+                    base,
+                    "MAX_TOKENS_PER_CANDIDATE",
+                    _member_opt_int(base, "LITELLM_MAX_TOKENS_PER_DOC", DEFAULT_RERANKER_MAX_TOKENS_PER_CANDIDATE),
+                ),
                 local_model=_member_str(base, "LOCAL_MODEL", DEFAULT_RERANKER_LOCAL_MODEL),
                 local_force_cpu=_member_bool(base, "LOCAL_FORCE_CPU", DEFAULT_RERANKER_LOCAL_FORCE_CPU),
                 local_max_concurrent=_member_int(base, "LOCAL_MAX_CONCURRENT", DEFAULT_RERANKER_LOCAL_MAX_CONCURRENT),
@@ -2861,6 +3499,9 @@ def _parse_reranker_members() -> list[RerankerMemberConfig]:
                 cohere_model=_member_str(base, "COHERE_MODEL", DEFAULT_RERANKER_COHERE_MODEL),
                 cohere_base_url=_member_opt_str(base, "COHERE_BASE_URL"),
                 cohere_timeout=_member_float(base, "COHERE_TIMEOUT", DEFAULT_RERANKER_COHERE_TIMEOUT),
+                cohere_max_concurrent=_member_int(
+                    base, "COHERE_MAX_CONCURRENT", DEFAULT_RERANKER_COHERE_MAX_CONCURRENT
+                ),
                 openrouter_api_key=_member_opt_str(base, "OPENROUTER_API_KEY"),
                 openrouter_model=_member_str(base, "OPENROUTER_MODEL", DEFAULT_RERANKER_OPENROUTER_MODEL),
                 openrouter_base_url=_member_str(base, "OPENROUTER_BASE_URL", DEFAULT_RERANKER_OPENROUTER_BASE_URL),
@@ -2871,12 +3512,10 @@ def _parse_reranker_members() -> list[RerankerMemberConfig]:
                     base, "FLASHRANK_CPU_MEM_ARENA", DEFAULT_RERANKER_FLASHRANK_CPU_MEM_ARENA
                 ),
                 flashrank_batch_size=_member_int(base, "FLASHRANK_BATCH_SIZE", DEFAULT_RERANKER_FLASHRANK_BATCH_SIZE),
+                onnx=OnnxRerankerConfig.from_env(base),
                 litellm_api_base=_member_str(base, "LITELLM_API_BASE", DEFAULT_LITELLM_API_BASE),
                 litellm_api_key=_member_opt_str(base, "LITELLM_API_KEY"),
                 litellm_model=_member_str(base, "LITELLM_MODEL", DEFAULT_RERANKER_LITELLM_MODEL),
-                litellm_max_tokens_per_doc=_member_opt_int(
-                    base, "LITELLM_MAX_TOKENS_PER_DOC", DEFAULT_RERANKER_LITELLM_MAX_TOKENS_PER_DOC
-                ),
                 litellm_timeout=_member_float(base, "LITELLM_TIMEOUT", DEFAULT_RERANKER_LITELLM_TIMEOUT),
                 litellm_sdk_api_key=_member_opt_str(base, "LITELLM_SDK_API_KEY"),
                 litellm_sdk_model=_member_str(base, "LITELLM_SDK_MODEL", DEFAULT_RERANKER_LITELLM_SDK_MODEL),
@@ -2890,7 +3529,16 @@ def _parse_reranker_members() -> list[RerankerMemberConfig]:
                 siliconflow_model=_member_str(base, "SILICONFLOW_MODEL", DEFAULT_RERANKER_SILICONFLOW_MODEL),
                 siliconflow_base_url=_member_str(base, "SILICONFLOW_BASE_URL", DEFAULT_RERANKER_SILICONFLOW_BASE_URL),
                 siliconflow_timeout=_member_float(base, "SILICONFLOW_TIMEOUT", DEFAULT_RERANKER_SILICONFLOW_TIMEOUT),
+                nvidia_api_key=_member_opt_str(base, "NVIDIA_API_KEY"),
+                nvidia_model=_member_str(base, "NVIDIA_MODEL", DEFAULT_RERANKER_NVIDIA_MODEL),
+                nvidia_base_url=_member_str(base, "NVIDIA_BASE_URL", DEFAULT_RERANKER_NVIDIA_BASE_URL),
+                nvidia_timeout=_member_float(base, "NVIDIA_TIMEOUT", DEFAULT_RERANKER_NVIDIA_TIMEOUT),
+                nvidia_batch_size=_member_int(base, "NVIDIA_BATCH_SIZE", DEFAULT_RERANKER_NVIDIA_BATCH_SIZE),
+                nvidia_max_concurrent=_member_int(
+                    base, "NVIDIA_MAX_CONCURRENT", DEFAULT_RERANKER_NVIDIA_MAX_CONCURRENT
+                ),
                 typesafe_api_key=_member_opt_str(base, "TYPESAFE_API_KEY"),
+                hindsight_api_key=_member_opt_str(base, "HINDSIGHT_API_KEY"),
                 typesafe_model=_member_str(base, "TYPESAFE_MODEL", DEFAULT_RERANKER_TYPESAFE_MODEL),
                 typesafe_base_url=_member_str(base, "TYPESAFE_BASE_URL", DEFAULT_RERANKER_TYPESAFE_BASE_URL),
                 typesafe_timeout=_member_float(base, "TYPESAFE_TIMEOUT", DEFAULT_RERANKER_TYPESAFE_TIMEOUT),
@@ -2966,6 +3614,70 @@ def admission_in_flight_for(explicit: int, per_core: int, workers: int) -> int:
     return max(per_core, round(per_core * cores_per_worker))
 
 
+@dataclass(frozen=True)
+class DecisionModelConfig:
+    """One operation's decision model, with its overrides already applied over the global setup."""
+
+    provider: str
+    api_key: str
+    model: str
+    base_url: str
+    timeout: float
+    max_concurrent: int
+    #: None: the endpoint fits requests itself, so they are split only to stay under its body-size limit.
+    max_request_tokens: int | None
+    #: The vocabulary ``max_request_tokens`` and the reranker's caps are counted in; None
+    #: counts with HINDSIGHT_API_TOKENIZER_ENCODING.
+    tokenizer: str | None = None
+    #: Whether it is shown pictures (HINDSIGHT_API_DECISION_MODEL_VISION), for every operation.
+    vision: bool = False
+
+
+# Every embeddings variable a side may override, so a misspelt override fails loudly.
+_EMBEDDINGS_ENV_NAMES = frozenset(
+    value
+    for name, value in dict(globals()).items()
+    if name.startswith("ENV_EMBEDDINGS_") and isinstance(value, str) and value.startswith(_ENV_EMBEDDINGS_PREFIX)
+)
+
+
+class _Getenv(Protocol):
+    """``os.getenv``'s shape: a default makes the result non-None."""
+
+    @overload
+    def __call__(self, name: str, /) -> str | None: ...
+    @overload
+    def __call__(self, name: str, default: str, /) -> str: ...
+
+
+def _embeddings_side_env_prefix(side: str) -> str:
+    """``HINDSIGHT_API_QUERY_EMBEDDINGS_`` / ``HINDSIGHT_API_PASSAGE_EMBEDDINGS_``."""
+    return f"HINDSIGHT_API_{side}_EMBEDDINGS_"
+
+
+def _scoped_embeddings_getenv(side: str) -> _Getenv:
+    """An ``os.getenv`` that prefers a side's own variable over the main embeddings one.
+
+    Only ``HINDSIGHT_API_EMBEDDINGS_*`` names are scoped. The shared-key fallbacks the
+    embeddings fields also consult (``HINDSIGHT_API_LLM_API_KEY``, ``COHERE_API_KEY``, ...)
+    stay process-wide, so a side inherits them exactly like the main config does.
+    """
+    prefix = _embeddings_side_env_prefix(side)
+
+    @overload
+    def getenv(name: str, /) -> str | None: ...
+    @overload
+    def getenv(name: str, default: str, /) -> str: ...
+    def getenv(name: str, default: str | None = None, /) -> str | None:
+        if name.startswith(_ENV_EMBEDDINGS_PREFIX):
+            scoped = os.environ.get(prefix + name.removeprefix(_ENV_EMBEDDINGS_PREFIX))
+            if scoped is not None:
+                return scoped
+        return os.getenv(name, default)
+
+    return getenv
+
+
 @dataclass
 class HindsightConfig:
     """Configuration container for Hindsight API."""
@@ -2979,6 +3691,11 @@ class HindsightConfig:
     read_db_pool_min_size: int
     read_db_pool_max_size: int
     migration_database_url: str | None
+    # ``module.path:function`` naming an async callable with asyncpg.connect's
+    # signature. Every new physical connection goes through it, so rotated or
+    # short-lived credentials (RDS IAM, Secrets Manager rotation) are picked up
+    # without a restart (#6163).
+    database_connect_hook: str | None
     database_schema: str
     vector_extension: str  # "pgvector", "vchord", "pgvectorscale", or "scann"
     ann_iterative_scan: bool
@@ -2995,6 +3712,8 @@ class HindsightConfig:
     # ParadeDB pg_search function schema (default: "paradedb", e.g. "pgsearch"
     # for certain managed PostgreSQL distributions).
     text_search_extension_pg_search_function_schema: str
+    # How recall finds the dates in a query: "text2date" (default) or "dateparser".
+    query_analyzer: str
     # Restrict dateparser's language detection in the recall temporal analyzer
     # (comma-separated ISO codes, e.g. "en" or "en,zh"). Empty keeps full
     # auto-detection across all 200+ locales. Restricting is much faster and
@@ -3045,18 +3764,19 @@ class HindsightConfig:
     llm_strict_schema_retain: bool
     llm_strict_schema_reflect: bool
     llm_strict_schema_consolidation: bool
-    llm_supports_max_items: bool = field(
-        default=DEFAULT_LLM_SUPPORTS_MAX_ITEMS,
-        kw_only=True,
-    )  # Whether structured-output schemas accept JSON Schema maxItems
+    # Reflect's tool turns (every loop turn and the closing ``done``). Held to the schema
+    # unless HINDSIGHT_API_LLM_STRICT_SCHEMA_REFLECT says false: they always were, and small
+    # models need it to follow a forced turn, so the global default (false) does not reach
+    # them. A model that runs away under the grammar is taken off it with that flag (#6673).
+    llm_strict_schema_reflect_tool_turns: bool = field(default=True, kw_only=True)
     llm_supports_string_pattern: bool = field(
         default=DEFAULT_LLM_SUPPORTS_STRING_PATTERN,
         kw_only=True,
     )  # Whether structured-output schemas accept JSON Schema pattern
-    llm_structured_output_forced_tool: bool = field(
-        default=DEFAULT_LLM_STRUCTURED_OUTPUT_FORCED_TOOL,
+    llm_structured_output_in_prompt: bool = field(
+        default=DEFAULT_LLM_STRUCTURED_OUTPUT_IN_PROMPT,
         kw_only=True,
-    )  # LiteLLM-backed providers: structured output via a forced tool call, not response_format
+    )  # LiteLLM-backed providers: the structured-output schema in the prompt, not response_format
     # Tags outbound OpenAI-compatible LLM + embedding calls with `user=<bank_id>` for
     # per-bank cost attribution. Downstream cost gateways (OpenRouter usage accounting,
     # LiteLLM, Helicone) key attribution on the OpenAI `user` field. Opt-in; never
@@ -3068,9 +3788,20 @@ class HindsightConfig:
     # Tri-state override for "can this LLM read images?". None defers to the
     # provider's own answer; True/False overrides it. See ENV_LLM_VISION.
     llm_vision: bool | None = field(default=None, kw_only=True)
+    # Per-model versions of llm_vision: the model that reads retain attachments, and reflect's.
+    # None falls back to llm_vision. See ENV_VLM_VISION.
+    vlm_vision: bool | None = field(default=None, kw_only=True)
+    reflect_llm_vision: bool | None = field(default=None, kw_only=True)
+    # Tri-state override for "mark the prompt for the cache?" on LiteLLM. None defers to the
+    # model name. See ENV_LLM_LITELLM_PROMPT_CACHE.
+    llm_litellm_prompt_cache: bool | None = field(default=None, kw_only=True)
     # Tri-state override for "does the backend honour json_object?". None defers to
     # the provider's default. See ENV_LLM_OPENAI_COMPATIBLE_JSON_MODE.
     llm_openai_compatible_json_mode: bool | None = field(default=None, kw_only=True)
+    # Enforce the schema instead of json_object on the soft path. See ENV_LLM_OPENAI_COMPATIBLE_ENFORCE_SCHEMA.
+    llm_openai_compatible_enforce_schema: bool = field(default=False, kw_only=True)
+    # Retain's own override of llm_openai_compatible_json_mode. See ENV_RETAIN_LLM_OPENAI_COMPATIBLE_JSON_MODE.
+    retain_llm_openai_compatible_json_mode: bool | None = field(default=None, kw_only=True)
 
     # Per-operation sampling temperature. None means the temperature parameter is
     # omitted from the call (for models that reject explicit temperatures). See
@@ -3079,6 +3810,7 @@ class HindsightConfig:
     llm_temperature_retain: float | None
     llm_temperature_reflect: float | None
     llm_temperature_consolidation: float | None
+    llm_temperature_mental_model_refresh: float | None
 
     # LiteLLM Router chain (provider-specific; consumed by the "litellmrouter" provider).
     # List of deployment dicts evaluated in order with fallback on transient errors.
@@ -3091,6 +3823,14 @@ class HindsightConfig:
     # accepting it over the config API would let a bank point the server at an
     # arbitrary file.
     llm_codex_home: str | None
+
+    # chatgpt credential directory (None = ~/.hindsight/chatgpt). Server-level
+    # only, for the same reason as llm_codex_home.
+    llm_chatgpt_home: str | None
+
+    # claude-code settings file passed to the spawned CLI (None = none). Server-level
+    # only: an apiKeyHelper in it runs a command, so a bank must not point at one.
+    llm_claude_code_settings: str | None
 
     # Vertex AI configuration
     llm_vertexai_project_id: str | None
@@ -3129,6 +3869,13 @@ class HindsightConfig:
     vlm_api_key: str | None
     vlm_model: str | None
     vlm_base_url: str | None
+    vlm_reasoning_effort: str | None
+    vlm_extra_body: dict | None
+    vlm_cache_affinity: str | None
+    vlm_timeout: float | None
+    vlm_max_retries: int | None
+    vlm_initial_backoff: float | None
+    vlm_max_backoff: float | None
     retain_llm_max_concurrent: int | None
     retain_llm_max_retries: int | None
     retain_llm_initial_backoff: float | None
@@ -3196,6 +3943,7 @@ class HindsightConfig:
     embeddings_local_model: str
     embeddings_local_force_cpu: bool
     embeddings_local_trust_remote_code: bool
+    embeddings_local_max_concurrent: int
     embeddings_onnx_model_id: str
     embeddings_onnx_model_path: str | None
     embeddings_onnx_tokenizer_name_or_path: str | None
@@ -3247,6 +3995,8 @@ class HindsightConfig:
 
     # Reranker
     reranker_provider: str
+    # Provider-agnostic per-candidate token cap; None disables truncation.
+    reranker_max_tokens_per_candidate: int | None
     reranker_send_bank_as_header: bool
     reranker_local_model: str
     reranker_local_force_cpu: bool
@@ -3275,10 +4025,12 @@ class HindsightConfig:
     recency_decay_function: str
     recency_decay_linear_window_days: float
     recency_decay_halflife_days: float
+    recency_alpha: float
     reranker_cohere_api_key: str | None
     reranker_cohere_model: str
     reranker_cohere_base_url: str | None
     reranker_cohere_timeout: float
+    reranker_cohere_max_concurrent: int
     reranker_openrouter_api_key: str | None
     reranker_openrouter_model: str
     reranker_openrouter_base_url: str
@@ -3286,7 +4038,6 @@ class HindsightConfig:
     reranker_litellm_api_base: str
     reranker_litellm_api_key: str | None
     reranker_litellm_model: str
-    reranker_litellm_max_tokens_per_doc: int | None
     reranker_litellm_timeout: float
     reranker_litellm_sdk_api_key: str | None
     reranker_litellm_sdk_model: str
@@ -3300,6 +4051,12 @@ class HindsightConfig:
     reranker_siliconflow_model: str
     reranker_siliconflow_base_url: str
     reranker_siliconflow_timeout: float
+    reranker_nvidia_api_key: str | None
+    reranker_nvidia_model: str
+    reranker_nvidia_base_url: str
+    reranker_nvidia_timeout: float
+    reranker_nvidia_batch_size: int
+    reranker_nvidia_max_concurrent: int
     reranker_typesafe_api_key: str | None
     reranker_typesafe_model: str
     reranker_typesafe_base_url: str
@@ -3363,9 +4120,12 @@ class HindsightConfig:
     admission_reflect_max_wait_seconds: float
     admission_retain_max_in_flight: int
     admission_retain_max_wait_seconds: float
+    admission_kb_search_max_in_flight: int
+    admission_kb_search_max_wait_seconds: float
     recall_connection_budget: int
     recall_max_query_tokens: int
     recall_diagnostic_phases: bool
+    recall_trace_reranker_provider: bool
     recall_phase_sample_every: int
     gzip_min_size: int
     loop_lag_report_seconds: float
@@ -3385,6 +4145,7 @@ class HindsightConfig:
     retain_max_completion_tokens: int
     retain_chunk_size: int
     retain_structured_chunk_size: int | None
+    retain_chunk_context_tokens: int
     retain_extract_causal_links: bool
     retain_optional_fact_dimensions: bool
     retain_extraction_mode: str
@@ -3426,18 +4187,21 @@ class HindsightConfig:
     enable_file_upload_api: bool
     file_delete_after_retain: bool
     store_document_text: bool  # When False, store NULL original_text / empty chunk_text
+    default_timezone: str  # IANA zone for retain times with no UTC offset, and for times shown to the LLM
     enable_document_export_api: bool
     enable_document_import_api: bool
+    enable_kb: bool
 
     # Observations settings (consolidated knowledge from facts)
     enable_observations: bool
     enable_auto_consolidation: bool
+    consolidation_use_decision_model: bool
     enable_observation_history: bool
     observation_history_max_entries: int
     enable_mental_model_history: bool
     mental_model_history_max_entries: int
     mental_model_min_refresh_interval_seconds: int
-    knowledge_page_default_trigger: dict | None
+    page_default_trigger: dict | None
     consolidation_batch_size: int
     consolidation_dedup_threshold: float
     consolidation_max_memories_per_round: int
@@ -3449,6 +4213,7 @@ class HindsightConfig:
     consolidation_source_facts_max_tokens: int
     consolidation_source_facts_max_tokens_per_observation: int
     consolidation_max_attempts: int
+    consolidation_max_outage_retries: int
     observations_mission: str | None
     max_observations_per_scope: int
     # Per-scope observation caps overriding max_observations_per_scope.
@@ -3456,6 +4221,8 @@ class HindsightConfig:
     # DEPRECATED — superseded by consolidation_strategies below, which carries
     # the mission too. Still honoured, consulted after the strategies.
     observation_scope_limits: list | None
+    # observation_scopes for retained items that declare none (mode string, or list[list[str]] with optional globs)
+    default_observation_scopes: str | list | None
     # Per-scope consolidation settings (mission / observation cap).
     # Raw JSON shape: [{"scopes": [{"tags": ["company:*"]}], "observations_mission": "...",
     #                   "max_observations_per_scope": 20}, ...]
@@ -3484,6 +4251,9 @@ class HindsightConfig:
     enable_temporal_retrieval: bool
     enable_graph_retrieval: bool
     enable_reranking: bool
+
+    # Default for REST/MCP recall's prefer_observations when the request omits it
+    recall_prefer_observations: bool
 
     # Recall settings (used by internal recall, e.g. during mental model refresh)
     recall_include_chunks: bool
@@ -3522,6 +4292,7 @@ class HindsightConfig:
     db_pool_max_size: int
     db_command_timeout: int
     db_acquire_timeout: int
+    db_pool_slow_acquire_threshold_seconds: float
     db_statement_timeout: int
     db_max_parallel_workers_per_gather: int | None
     db_session_setup_on_acquire: bool
@@ -3538,6 +4309,7 @@ class HindsightConfig:
     worker_task_retry_backoff_seconds: int
     worker_http_port: int
     worker_max_slots: int
+    worker_shutdown_drain_seconds: float
     worker_slot_reservations: dict[str, int]
     worker_consolidation_bank_priority: dict[str, int]
     operation_retention_days: int
@@ -3550,9 +4322,12 @@ class HindsightConfig:
 
     # Reflect agent settings
     reflect_max_iterations: int
+    reflect_use_decision_model: bool
+    mental_model_refresh_use_decision_model: bool
+    mental_model_delta_use_decision_model: bool
+    mental_model_delta_gate_max_memories: int
     reflect_max_context_tokens: int
     reflect_wall_timeout: int
-    reflect_prompt_cache_enabled: bool
     reflect_max_completion_tokens: int | None
 
     # OpenTelemetry tracing configuration
@@ -3590,8 +4365,10 @@ class HindsightConfig:
     # LLM request tracing configuration (static - server-level only)
     llm_trace_enabled: bool  # Master switch for per-bank LLM request tracing
     llm_trace_scopes: list[str]  # Allowlist of call scopes to trace (empty = all)
+    llm_trace_exclude_scopes: list[str]  # Call scopes never traced; wins over the allowlist
     llm_trace_retention_days: int  # -1 = keep forever, >0 = delete after N days
     llm_trace_max_chars: int  # Truncate stored input/output beyond this many chars
+    llm_trace_delete_with_document: bool  # Deleting a document also deletes the trace rows that quote it
 
     # Background maintenance configuration (static - server-level only)
     # Interval for the periodic sweep that re-schedules consolidation for banks with
@@ -3620,6 +4397,7 @@ class HindsightConfig:
     embeddings_max_concurrent_requests: int = DEFAULT_EMBEDDINGS_MAX_CONCURRENT_REQUESTS
     embeddings_gemini_batch_size: int = DEFAULT_EMBEDDINGS_GEMINI_BATCH_SIZE
     embeddings_openai_dimensions: int | None = None
+    embeddings_openai_extra_body: dict | None = None
     embeddings_query_prefix: str = DEFAULT_EMBEDDINGS_QUERY_PREFIX
     embeddings_passage_prefix: str = DEFAULT_EMBEDDINGS_PASSAGE_PREFIX
     embeddings_zeroentropy_api_key: str | None = None
@@ -3629,6 +4407,18 @@ class HindsightConfig:
     embeddings_zeroentropy_encoding_format: str = DEFAULT_EMBEDDINGS_ZEROENTROPY_ENCODING_FORMAT
     embeddings_zeroentropy_batch_size: int = DEFAULT_EMBEDDINGS_ZEROENTROPY_BATCH_SIZE
     embeddings_zeroentropy_latency: str | None = DEFAULT_EMBEDDINGS_ZEROENTROPY_LATENCY
+    # hindsight: None falls back to the key `hindsight-admin cloud login` saved.
+    embeddings_hindsight_api_key: str | None = None
+    # Per-side embeddings configs (see EMBEDDINGS_SIDE_QUERY). None means the side uses the
+    # main embeddings config above. Static: a vector space is a deployment-wide choice.
+    query_embeddings: "HindsightConfig | None" = None
+    passage_embeddings: "HindsightConfig | None" = None
+    reranker_hindsight_api_key: str | None = None
+    embeddings_nvidia_api_key: str | None = None
+    embeddings_nvidia_model: str = DEFAULT_EMBEDDINGS_NVIDIA_MODEL
+    embeddings_nvidia_base_url: str = DEFAULT_EMBEDDINGS_NVIDIA_BASE_URL
+    embeddings_nvidia_dimensions: int = DEFAULT_EMBEDDINGS_NVIDIA_DIMENSIONS
+    embeddings_nvidia_batch_size: int = DEFAULT_EMBEDDINGS_NVIDIA_BATCH_SIZE
     file_parser_markitdown_ocr_enabled: bool = DEFAULT_FILE_PARSER_MARKITDOWN_OCR_ENABLED
     file_parser_markitdown_ocr_api_key: str | None = None
     file_parser_markitdown_ocr_base_url: str | None = None
@@ -3659,6 +4449,7 @@ class HindsightConfig:
     reranker_members: list[RerankerMemberConfig] = field(default_factory=list)
     bm25_max_query_terms: int = DEFAULT_BM25_MAX_QUERY_TERMS
     bm25_selective_terms: bool = DEFAULT_BM25_SELECTIVE_TERMS
+    text_search_extension_native_max_term_doc_freq: float = DEFAULT_TEXT_SEARCH_EXTENSION_NATIVE_MAX_TERM_DOC_FREQ
 
     # Webhook SSRF hardening (static, server-level only — deliberately NOT
     # per-bank configurable: a tenant must not be able to re-open the private
@@ -3678,6 +4469,7 @@ class HindsightConfig:
     # the lever a large deployment tunes. 0 disables the job.
     retention_sweep_interval_seconds: int = DEFAULT_RETENTION_SWEEP_INTERVAL_SECONDS
     operation_cleanup_interval_seconds: int = DEFAULT_OPERATION_CLEANUP_INTERVAL_SECONDS
+    attachment_sweep_interval_seconds: int = DEFAULT_ATTACHMENT_SWEEP_INTERVAL_SECONDS
     maintenance_start_jitter_seconds: int = DEFAULT_MAINTENANCE_START_JITTER_SECONDS
 
     # Retry/backoff applied to remote embedding API calls (see engine/remote_retry.py's RetryPolicy).
@@ -3691,6 +4483,101 @@ class HindsightConfig:
     reranker_initial_backoff: float = DEFAULT_RERANKER_INITIAL_BACKOFF
     reranker_max_backoff: float = DEFAULT_RERANKER_MAX_BACKOFF
     reranker_retry_budget: float = DEFAULT_RERANKER_RETRY_BUDGET
+
+    # Decision model: the global setup, then per-operation overrides (None = use the global
+    # value). Read through decision_model_config(), never field by field.
+    decision_model_provider: str = DEFAULT_DECISION_MODEL_PROVIDER
+    decision_model_api_key: str | None = None
+    decision_model_model: str | None = None
+    decision_model_base_url: str | None = None
+    decision_model_timeout: float = DEFAULT_DECISION_MODEL_TIMEOUT
+    decision_model_max_concurrent: int = DEFAULT_DECISION_MODEL_MAX_CONCURRENT
+    # None: the provider's default (DecisionModelConfig.max_request_tokens holds the resolved value).
+    decision_model_max_request_tokens: int | None = None
+    #: Whether the decision model is shown pictures (reflect's knowledge-bank pictures, when it
+    #: asks "is this enough?"). Server-wide, for the System One providers only.
+    decision_model_vision: bool = DEFAULT_DECISION_MODEL_VISION
+    decision_model_tokenizer: str | None = None
+    recall_decision_model_provider: str | None = None
+    recall_decision_model_api_key: str | None = None
+    recall_decision_model_model: str | None = None
+    recall_decision_model_base_url: str | None = None
+    # Recall defaults for a request that omits them, per bank: the decision reranker drops the
+    # candidates it judges no help (prune), and the ones repeating a better-ranked one (dedup).
+    recall_decision_model_prune: bool = DEFAULT_RECALL_DECISION_MODEL_PRUNE
+    recall_decision_model_dedup: bool = DEFAULT_RECALL_DECISION_MODEL_DEDUP
+    # Server-wide (one reranker serves every bank): when the decision model fails a recall's
+    # ranking, rank it with the configured HINDSIGHT_API_RERANKER_* chain instead.
+    recall_decision_model_fallback: bool = DEFAULT_RECALL_DECISION_MODEL_FALLBACK
+    reflect_decision_model_provider: str | None = None
+    reflect_decision_model_api_key: str | None = None
+    reflect_decision_model_model: str | None = None
+    reflect_decision_model_base_url: str | None = None
+    consolidation_decision_model_provider: str | None = None
+    consolidation_decision_model_api_key: str | None = None
+    consolidation_decision_model_model: str | None = None
+    consolidation_decision_model_base_url: str | None = None
+    # Knowledge banks (static, server-level: one embedding space per server)
+    kb_embeddings_provider: str = DEFAULT_KB_EMBEDDINGS_PROVIDER
+    kb_embeddings_model: str | None = None  # None: the provider's default
+    kb_embeddings_api_key: str | None = None
+    kb_embeddings_dimensions: int | None = None  # None: the model's native size
+    kb_embeddings_base_url: str | None = None  # openai provider: the server's /v1 URL
+    kb_embeddings_modalities: str = "text,image"  # openai provider: what the remote model embeds
+    kb_embeddings_device: str | None = None  # None: auto (cuda, mps, cpu)
+    kb_embeddings_batch_size: int = DEFAULT_KB_EMBEDDINGS_BATCH_SIZE
+    kb_embeddings_max_in_flight: int = DEFAULT_KB_EMBEDDINGS_MAX_IN_FLIGHT
+    kb_reranker_url: str | None = None
+    kb_reranker_api_key: str | None = None
+    kb_reranker_model: str | None = None
+    kb_reranker_max_tokens: int = DEFAULT_KB_RERANKER_MAX_TOKENS
+    # The encoding the reranker counts its window in; None: HINDSIGHT_API_TOKENIZER_ENCODING.
+    kb_reranker_tokenizer: str | None = None
+    # Send image and PDF page hits as pictures (with their text); off: by their text only, for a
+    # reranker that reads no images.
+    kb_reranker_images: bool = True
+    # Also send the picture of a search by an image as the rerank query (an image object, not a string);
+    # needs kb_reranker_images. Off: the query goes as its text, and a search with no text is not reranked.
+    kb_reranker_query_images: bool = False
+    # What a search that leaves enable_reranking unset gets; false: only an explicit true reranks.
+    kb_enable_reranking: bool = True
+    kb_disabled_media_types: frozenset[str] = frozenset()
+    #: The "text" knowledge provider's own embeddings config (HINDSIGHT_API_KB_TEXT_EMBEDDINGS_*),
+    #: or None to use the memory banks' embedder.
+    kb_text_embeddings: "HindsightConfig | None" = None
+    kb_image_tokens: int = DEFAULT_KB_IMAGE_TOKENS
+    kb_max_file_mb: int = DEFAULT_KB_MAX_FILE_MB
+    #: Per media type, in place of kb_max_file_mb (server-only, like it: a bank cannot raise either).
+    kb_max_file_mb_by_media_type: dict[str, int] = field(default_factory=dict)
+    kb_max_image_megapixels: int = DEFAULT_KB_MAX_IMAGE_MEGAPIXELS
+    kb_worker_memory_mb: int = DEFAULT_KB_WORKER_MEMORY_MB
+    kb_max_media_seconds: int = DEFAULT_KB_MAX_MEDIA_SECONDS
+    kb_max_video_work_seconds: int = DEFAULT_KB_MAX_VIDEO_WORK_SECONDS
+    kb_max_pdf_pages: int = DEFAULT_KB_MAX_PDF_PAGES
+    kb_audio_window_seconds: int = DEFAULT_KB_AUDIO_WINDOW_SECONDS
+    kb_video_window_seconds: int = DEFAULT_KB_VIDEO_WINDOW_SECONDS
+    kb_media_overlap_seconds: int = DEFAULT_KB_MEDIA_OVERLAP_SECONDS
+    kb_pdf_page_pixels: int = DEFAULT_KB_PDF_PAGE_PIXELS
+    kb_pdf_text_weight: float = DEFAULT_KB_PDF_TEXT_WEIGHT
+    kb_pdf_bands: bool = DEFAULT_KB_PDF_BANDS
+    kb_keyword_weight: float = DEFAULT_KB_KEYWORD_WEIGHT
+    kb_text_passage_tokens: int = DEFAULT_KB_TEXT_PASSAGE_TOKENS
+    kb_ingest_child_bytes: int = DEFAULT_KB_INGEST_CHILD_BYTES
+    kb_ingest_memory_budget_mb: int = DEFAULT_KB_INGEST_MEMORY_BUDGET_MB
+    kb_store_extension: str | None = None
+    kb_ingest_strategies: dict | None = None
+    kb_ingest_default_strategy: str | None = None
+    # Per bank: the knowledge banks a memory bank's reflect reads, as the authority
+    knowledge_banks: list[str] | None = None
+    # How reflect searches those knowledge banks (see DEFAULT_REFLECT_KB_SEARCH_*). Media types and
+    # tags are per bank; the pictures are the server's: what a model is shown costs the operator.
+    reflect_kb_search_media_types: list[str] | None = DEFAULT_REFLECT_KB_SEARCH_MEDIA_TYPES
+    reflect_kb_search_apply_tags: bool = DEFAULT_REFLECT_KB_SEARCH_APPLY_TAGS
+    reflect_kb_search_images: bool = DEFAULT_REFLECT_KB_SEARCH_IMAGES
+    reflect_kb_search_max_images: int = DEFAULT_REFLECT_KB_SEARCH_MAX_IMAGES
+    reflect_kb_search_budget: str = DEFAULT_REFLECT_KB_SEARCH_BUDGET
+    # Per bank: the instructions an MCP client receives in the initialize response (None = none)
+    mcp_server_instructions: str | None = DEFAULT_MCP_SERVER_INSTRUCTIONS
 
     # Class-level sets for configuration categorization
 
@@ -3729,8 +4616,10 @@ class HindsightConfig:
         "reranker_cohere_base_url",
         "reranker_openrouter_base_url",
         "embeddings_zeroentropy_base_url",
+        "embeddings_nvidia_base_url",
         "reranker_zeroentropy_base_url",
         "reranker_siliconflow_base_url",
+        "reranker_nvidia_base_url",
         "reranker_typesafe_base_url",
         # Service Account Keys
         "llm_vertexai_service_account_key",
@@ -3740,6 +4629,9 @@ class HindsightConfig:
         "embeddings_gemini_api_key",
         "embeddings_openai_api_key",
         "embeddings_zeroentropy_api_key",
+        "embeddings_nvidia_api_key",
+        "embeddings_hindsight_api_key",
+        "reranker_hindsight_api_key",
         # File storage credentials
         "file_storage_s3_access_key_id",
         "file_storage_s3_secret_access_key",
@@ -3757,6 +4649,22 @@ class HindsightConfig:
         "xai_oauth_client_id",
         "xai_oauth_token_path",
         "xai_oauth_base_url",
+        # Decision model keys and endpoints, global and per operation
+        "decision_model_api_key",
+        "decision_model_base_url",
+        "recall_decision_model_api_key",
+        "recall_decision_model_base_url",
+        "reflect_decision_model_api_key",
+        "reflect_decision_model_base_url",
+        "consolidation_decision_model_api_key",
+        "consolidation_decision_model_base_url",
+        # Knowledge-bank reranker key and endpoint
+        "kb_reranker_api_key",
+        "kb_reranker_url",
+        # chatgpt: points at a directory holding an OAuth grant.
+        "llm_chatgpt_home",
+        # claude-code: a settings file whose apiKeyHelper mints the auth key.
+        "llm_claude_code_settings",
     }
 
     # CONFIGURABLE_FIELDS: Safe behavioral settings that can be customized per-tenant/bank
@@ -3765,6 +4673,8 @@ class HindsightConfig:
     _CONFIGURABLE_FIELDS = {
         # MCP tool access control
         "mcp_enabled_tools",
+        # Instructions sent to MCP clients when they connect to the bank
+        "mcp_server_instructions",
         # Audit logging on/off, per bank. The actions allowlist and retention
         # window remain server-level and are deliberately not configurable.
         "audit_log_enabled",
@@ -3772,6 +4682,9 @@ class HindsightConfig:
         # Per-bank so a data-minimizing bank can keep only derived facts while
         # others retain the raw source for expansion/re-extraction.
         "store_document_text",
+        # The zone a retain timestamp with no UTC offset is read in. Per bank, since
+        # one server can hold banks for users in different zones.
+        "default_timezone",
         # Retention settings (behavioral)
         "retain_chunk_size",
         "retain_structured_chunk_size",
@@ -3796,6 +4709,7 @@ class HindsightConfig:
         # Consolidation settings
         "enable_observations",
         "enable_auto_consolidation",
+        "consolidation_use_decision_model",
         "consolidation_llm_batch_size",
         "consolidation_llm_parallelism",
         "consolidation_max_memories_per_round",
@@ -3804,16 +4718,23 @@ class HindsightConfig:
         "observations_mission",
         "max_observations_per_scope",
         "observation_scope_limits",
+        "default_observation_scopes",
         "consolidation_strategies",
         # Mental model settings
         "mental_model_min_refresh_interval_seconds",
-        "knowledge_page_default_trigger",
+        "page_default_trigger",
         # Reflect settings
         "reflect_mission",
+        "reflect_use_decision_model",
+        "mental_model_refresh_use_decision_model",
+        "mental_model_delta_use_decision_model",
         "reflect_source_facts_max_tokens",
         "reflect_default_options",
         # Recall settings (used by internal recall, e.g. mental model refresh)
         "recall_include_chunks",
+        "recall_prefer_observations",
+        "recall_decision_model_prune",
+        "recall_decision_model_dedup",
         "recall_max_tokens",
         "recall_chunks_max_tokens",
         # Recall budget mapping (Budget enum -> thinking_budget integer)
@@ -3834,7 +4755,17 @@ class HindsightConfig:
         "llm_gemini_safety_settings",
         # Memory Defense policy (validated against DefensePolicy schema on write)
         "memory_defense",
+        # Knowledge banks a memory bank reads as authoritative documents
+        "knowledge_banks",
+        "reflect_kb_search_media_types",
+        "reflect_kb_search_apply_tags",
     }
+
+    @property
+    def entity_trgm_probe_threshold(self) -> float:
+        """The pg_trgm threshold the entity probe actually runs at: never below the merge floor,
+        since a candidate under it can never be merged and would only cost work (#5367)."""
+        return max(self.entity_trgm_similarity_threshold, self.entity_merge_min_similarity)
 
     @property
     def file_conversion_max_batch_size_bytes(self) -> int:
@@ -3858,6 +4789,7 @@ class HindsightConfig:
         primary = RerankerMemberConfig(
             index=0,
             provider=self.reranker_provider,
+            max_tokens_per_candidate=self.reranker_max_tokens_per_candidate,
             local_model=self.reranker_local_model,
             local_force_cpu=self.reranker_local_force_cpu,
             local_max_concurrent=self.reranker_local_max_concurrent,
@@ -3874,6 +4806,7 @@ class HindsightConfig:
             cohere_model=self.reranker_cohere_model,
             cohere_base_url=self.reranker_cohere_base_url,
             cohere_timeout=self.reranker_cohere_timeout,
+            cohere_max_concurrent=self.reranker_cohere_max_concurrent,
             openrouter_api_key=self.reranker_openrouter_api_key,
             openrouter_model=self.reranker_openrouter_model,
             openrouter_base_url=self.reranker_openrouter_base_url,
@@ -3890,10 +4823,11 @@ class HindsightConfig:
             flashrank_batch_size=int(
                 os.environ.get(ENV_RERANKER_FLASHRANK_BATCH_SIZE, "").strip() or DEFAULT_RERANKER_FLASHRANK_BATCH_SIZE
             ),
+            # onnx, like flashrank, has no HindsightConfig fields — read from the env directly
+            onnx=OnnxRerankerConfig.from_env("HINDSIGHT_API_RERANKER_"),
             litellm_api_base=self.reranker_litellm_api_base,
             litellm_api_key=self.reranker_litellm_api_key,
             litellm_model=self.reranker_litellm_model,
-            litellm_max_tokens_per_doc=self.reranker_litellm_max_tokens_per_doc,
             litellm_timeout=self.reranker_litellm_timeout,
             litellm_sdk_api_key=self.reranker_litellm_sdk_api_key,
             litellm_sdk_model=self.reranker_litellm_sdk_model,
@@ -3907,7 +4841,14 @@ class HindsightConfig:
             siliconflow_model=self.reranker_siliconflow_model,
             siliconflow_base_url=self.reranker_siliconflow_base_url,
             siliconflow_timeout=self.reranker_siliconflow_timeout,
+            nvidia_api_key=self.reranker_nvidia_api_key,
+            nvidia_model=self.reranker_nvidia_model,
+            nvidia_base_url=self.reranker_nvidia_base_url,
+            nvidia_timeout=self.reranker_nvidia_timeout,
+            nvidia_batch_size=self.reranker_nvidia_batch_size,
+            nvidia_max_concurrent=self.reranker_nvidia_max_concurrent,
             typesafe_api_key=self.reranker_typesafe_api_key,
+            hindsight_api_key=self.reranker_hindsight_api_key,
             typesafe_model=self.reranker_typesafe_model,
             typesafe_base_url=self.reranker_typesafe_base_url,
             typesafe_timeout=self.reranker_typesafe_timeout,
@@ -3978,6 +4919,10 @@ class HindsightConfig:
 
     def validate(self) -> None:
         """Validate configuration values and raise errors for invalid combinations."""
+        for operation in DECISION_MODEL_OPERATIONS:
+            self.decision_model_config(operation)  # raises on an unknown provider or a missing key
+        if self.kb_reranker_url and not self.kb_reranker_model:
+            raise ValueError(f"{ENV_KB_RERANKER_MODEL} is required when {ENV_KB_RERANKER_URL} is set")
         # Validate vector_extension
         validate_extension(self.vector_extension)
 
@@ -3995,6 +4940,8 @@ class HindsightConfig:
                 f"Invalid entity_trgm_similarity_threshold: {self.entity_trgm_similarity_threshold}. "
                 "Must be greater than 0 and at most 1."
             )
+        if not (0.0 <= self.recency_alpha <= 1.0):
+            raise ValueError(f"Invalid recency_alpha: {self.recency_alpha}. Must be between 0 and 1.")
         if not (0.0 < self.entity_intrabatch_merge_similarity <= 1.0):
             raise ValueError(
                 f"Invalid entity_intrabatch_merge_similarity: {self.entity_intrabatch_merge_similarity}. "
@@ -4054,6 +5001,7 @@ class HindsightConfig:
             "graph_seed_min_similarity",
             "temporal_semantic_min_similarity",
             "semantic_link_min_similarity",
+            "text_search_extension_native_max_term_doc_freq",
         ):
             value = getattr(self, field_name)
             if not 0.0 <= value <= 1.0:
@@ -4114,14 +5062,16 @@ class HindsightConfig:
         # Warn if local ML dependencies are missing when configured.
         # Don't hard-fail here — the actual ImportError fires at model init time
         # with a clear message. This early warning catches it before startup proceeds.
-        if self.embeddings_provider == "local" or self.reranker_provider == "local":
-            try:
-                import importlib
-
-                importlib.import_module("sentence_transformers")
-            except ImportError:
+        # The main embeddings provider builds nothing when both sides replace it.
+        main_embeddings = self.embeddings_provider
+        if self.query_embeddings is not None and self.passage_embeddings is not None:
+            main_embeddings = ""
+        if main_embeddings == "local" or self.reranker_provider == "local":
+            # find_spec, not import: importing sentence_transformers pulls in torch and costs
+            # ~15 s, which every process (even `--help`) would pay just to run this check.
+            if importlib.util.find_spec("sentence_transformers") is None:
                 missing = []
-                if self.embeddings_provider == "local":
+                if main_embeddings == "local":
                     missing.append("embeddings")
                 if self.reranker_provider == "local":
                     missing.append("reranker")
@@ -4131,17 +5081,12 @@ class HindsightConfig:
                     "  1. Install local ML deps: pip install hindsight-api[local-ml]\n"
                     "  2. Use a remote provider instead:\n"
                     "     HINDSIGHT_API_EMBEDDINGS_PROVIDER=openai (or gemini, tei)\n"
-                    "     HINDSIGHT_API_RERANKER_PROVIDER=none (or tei)",
+                    "     HINDSIGHT_API_RERANKER_PROVIDER=rrf (or tei)",
                     " and ".join(missing),
                 )
 
-        if self.embeddings_provider == "onnx":
-            try:
-                import importlib
-
-                importlib.import_module("onnxruntime")
-                importlib.import_module("transformers")
-            except ImportError:
+        if main_embeddings == "onnx":
+            if importlib.util.find_spec("onnxruntime") is None or importlib.util.find_spec("transformers") is None:
                 logger.warning(
                     "ONNX embeddings provider configured, but 'onnxruntime' and/or "
                     "'transformers' is not installed. The API will fail at model init time. Either:\n"
@@ -4170,12 +5115,89 @@ class HindsightConfig:
     @classmethod
     def from_env(cls) -> "HindsightConfig":
         """Create configuration from environment variables."""
+        config = cls._read_env(os.getenv)
+        # Unset, the reflect budget follows Ollama's window when reflect or a page refresh can
+        # run on Ollama: the fixed default overran a smaller window (#7260). num_ctx only
+        # reaches the ollama provider, so other providers keep the default. Every chain
+        # member counts, since a failover member gets the same prompt; a member of a chain
+        # reflect does not use only makes the budget safer, never too big. Here rather than
+        # in _read_env, which runs again per embeddings side.
+        if _env_int_or(ENV_REFLECT_MAX_CONTEXT_TOKENS, None) is None and config.llm_ollama_num_ctx is not None:
+            reflect_provider = config.reflect_llm_provider or config.llm_provider
+            providers = [
+                reflect_provider,
+                config.mental_model_refresh_llm_provider or reflect_provider,
+                *(
+                    m.provider
+                    for m in (
+                        *config.llm_members,
+                        *config.reflect_llm_members,
+                        *config.mental_model_refresh_llm_members,
+                    )
+                ),
+            ]
+            if any(p.lower() == "ollama" for p in providers):
+                config.reflect_max_context_tokens = _reflect_context_budget_for(
+                    config.llm_ollama_num_ctx, config.reflect_max_completion_tokens
+                )
+        # Sides first: when both replace the main embeddings config, its provider never
+        # embeds anything, and validate() skips its dependency checks.
+        config.query_embeddings = cls._embeddings_side_from_env(EMBEDDINGS_SIDE_QUERY)
+        config.passage_embeddings = cls._embeddings_side_from_env(EMBEDDINGS_SIDE_PASSAGE)
+        config.kb_text_embeddings = cls._embeddings_side_from_env(EMBEDDINGS_SIDE_KB_TEXT)
+        config.validate()
+        return config
+
+    @classmethod
+    def _embeddings_side_from_env(cls, side: str) -> "HindsightConfig | None":
+        """The config one embeddings side builds its backend from, or None when the side is unset.
+
+        The whole config is read again with the side's scoped lookup. Only the embeddings
+        fields read through ``getenv`` (see ``_read_env``), so everything else matches the
+        main config, and a side goes through the same parsers, validation and legacy-key
+        fallbacks as the main embeddings config — it cannot drift from it. Validated too, so
+        a side switched to `local` or `onnx` gets the missing-dependency check the main
+        config would (a shared condition, like a local reranker, may then warn twice).
+
+        A side is on as soon as any of its variables is set, even to an empty string: once
+        on, an empty value overrides (clears) the main one, e.g. a prefix for one side only.
+        A variable that names no embeddings setting is refused rather than ignored, so a
+        typo cannot quietly build a second copy of the main backend.
+        """
+        prefix = _embeddings_side_env_prefix(side)
+        names = [name for name in os.environ if name.startswith(prefix)]
+        if not names:
+            return None
+        unknown = sorted(
+            n for n in names if _ENV_EMBEDDINGS_PREFIX + n.removeprefix(prefix) not in _EMBEDDINGS_ENV_NAMES
+        )
+        if unknown:
+            raise ValueError(
+                f"Unknown {side.lower()} embeddings variable(s) {', '.join(unknown)}: each must be "
+                f"{prefix}<X> for an existing {_ENV_EMBEDDINGS_PREFIX}<X>"
+            )
+        try:
+            side_config = cls._read_env(_scoped_embeddings_getenv(side))
+            side_config.validate()
+        except ValueError as e:
+            # The parsers name the main variable; say which side's override it came from.
+            raise ValueError(f"{e} (read for the {side.lower()} embeddings side, {prefix}*)") from e
+        return side_config
+
+    @classmethod
+    def _read_env(cls, getenv: _Getenv) -> "HindsightConfig":
+        """Build the config from the environment; the ``embeddings_*`` fields read through ``getenv``."""
         # Get provider first to determine default model
         llm_provider = os.getenv(ENV_LLM_PROVIDER, DEFAULT_LLM_PROVIDER)
         llm_model = os.getenv(ENV_LLM_MODEL) or _get_default_model_for_provider(llm_provider)
 
         # Parse per-type worker slot reservations (floors) once.
         worker_slot_reservations = _parse_worker_slot_reservations()
+
+        # Resolved once: the mental-model refresh temperature inherits it when unset.
+        llm_temperature_consolidation = _resolve_operation_temperature(
+            ENV_LLM_TEMPERATURE_CONSOLIDATION, DEFAULT_LLM_TEMPERATURE_CONSOLIDATION
+        )
 
         config = cls(
             # Database
@@ -4190,6 +5212,7 @@ class HindsightConfig:
             read_db_pool_min_size=int(os.getenv(ENV_READ_DB_POOL_MIN_SIZE, str(DEFAULT_DB_POOL_MIN_SIZE))),
             read_db_pool_max_size=int(os.getenv(ENV_READ_DB_POOL_MAX_SIZE, str(DEFAULT_DB_POOL_MAX_SIZE))),
             migration_database_url=os.getenv(ENV_MIGRATION_DATABASE_URL) or None,
+            database_connect_hook=os.getenv(ENV_DATABASE_CONNECT_HOOK) or None,
             database_schema=os.getenv(ENV_DATABASE_SCHEMA, DEFAULT_DATABASE_SCHEMA),
             vector_extension=os.getenv(ENV_VECTOR_EXTENSION, DEFAULT_VECTOR_EXTENSION).lower(),
             ann_iterative_scan=_parse_boolean_env(ENV_ANN_ITERATIVE_SCAN, DEFAULT_ANN_ITERATIVE_SCAN),
@@ -4209,6 +5232,7 @@ class HindsightConfig:
                 ENV_TEXT_SEARCH_EXTENSION_PG_SEARCH_FUNCTION_SCHEMA,
                 DEFAULT_TEXT_SEARCH_EXTENSION_PG_SEARCH_FUNCTION_SCHEMA,
             ),
+            query_analyzer=_validate_query_analyzer(os.getenv(ENV_QUERY_ANALYZER, DEFAULT_QUERY_ANALYZER)),
             query_analyzer_languages=(
                 [code.strip().lower() for code in raw.split(",") if code.strip()] or None
                 if (raw := os.getenv(ENV_QUERY_ANALYZER_LANGUAGES, "").strip())
@@ -4243,23 +5267,31 @@ class HindsightConfig:
             llm_strict_schema_retain=_resolve_operation_strict_schema(ENV_LLM_STRICT_SCHEMA_RETAIN),
             llm_strict_schema_reflect=_resolve_operation_strict_schema(ENV_LLM_STRICT_SCHEMA_REFLECT),
             llm_strict_schema_consolidation=_resolve_operation_strict_schema(ENV_LLM_STRICT_SCHEMA_CONSOLIDATION),
-            llm_supports_max_items=_parse_boolean_env(
-                ENV_LLM_SUPPORTS_MAX_ITEMS,
-                DEFAULT_LLM_SUPPORTS_MAX_ITEMS,
-            ),
+            llm_strict_schema_reflect_tool_turns=os.getenv(ENV_LLM_STRICT_SCHEMA_REFLECT, "true").strip().lower()
+            in ("true", "1"),
             llm_supports_string_pattern=_parse_boolean_env(
                 ENV_LLM_SUPPORTS_STRING_PATTERN,
                 DEFAULT_LLM_SUPPORTS_STRING_PATTERN,
             ),
-            llm_structured_output_forced_tool=_parse_boolean_env(
-                ENV_LLM_STRUCTURED_OUTPUT_FORCED_TOOL,
-                DEFAULT_LLM_STRUCTURED_OUTPUT_FORCED_TOOL,
+            llm_structured_output_in_prompt=_parse_boolean_env(
+                ENV_LLM_STRUCTURED_OUTPUT_IN_PROMPT,
+                DEFAULT_LLM_STRUCTURED_OUTPUT_IN_PROMPT,
             ),
             llm_send_bank_as_user=os.getenv(ENV_LLM_SEND_BANK_AS_USER, str(DEFAULT_LLM_SEND_BANK_AS_USER)).lower()
             in ("true", "1"),
             llm_vision=_parse_tristate_bool(ENV_LLM_VISION, os.getenv(ENV_LLM_VISION)),
+            vlm_vision=_parse_tristate_bool(ENV_VLM_VISION, os.getenv(ENV_VLM_VISION)),
+            reflect_llm_vision=_parse_tristate_bool(ENV_REFLECT_LLM_VISION, os.getenv(ENV_REFLECT_LLM_VISION)),
+            llm_litellm_prompt_cache=_parse_tristate_bool(
+                ENV_LLM_LITELLM_PROMPT_CACHE, os.getenv(ENV_LLM_LITELLM_PROMPT_CACHE)
+            ),
             llm_openai_compatible_json_mode=_parse_tristate_bool(
                 ENV_LLM_OPENAI_COMPATIBLE_JSON_MODE, os.getenv(ENV_LLM_OPENAI_COMPATIBLE_JSON_MODE)
+            ),
+            llm_openai_compatible_enforce_schema=os.getenv(ENV_LLM_OPENAI_COMPATIBLE_ENFORCE_SCHEMA, "false").lower()
+            in ("true", "1"),
+            retain_llm_openai_compatible_json_mode=_parse_tristate_bool(
+                ENV_RETAIN_LLM_OPENAI_COMPATIBLE_JSON_MODE, os.getenv(ENV_RETAIN_LLM_OPENAI_COMPATIBLE_JSON_MODE)
             ),
             llm_ollama_num_ctx=_parse_optional_positive_int(
                 ENV_LLM_OLLAMA_NUM_CTX,
@@ -4274,12 +5306,16 @@ class HindsightConfig:
             llm_temperature_reflect=_resolve_operation_temperature(
                 ENV_LLM_TEMPERATURE_REFLECT, DEFAULT_LLM_TEMPERATURE_REFLECT
             ),
-            llm_temperature_consolidation=_resolve_operation_temperature(
-                ENV_LLM_TEMPERATURE_CONSOLIDATION, DEFAULT_LLM_TEMPERATURE_CONSOLIDATION
+            llm_temperature_consolidation=llm_temperature_consolidation,
+            llm_temperature_mental_model_refresh=_resolve_inherited_temperature(
+                ENV_LLM_TEMPERATURE_MENTAL_MODEL_REFRESH, llm_temperature_consolidation
             ),
             llm_litellmrouter_config=_parse_llm_router_config(ENV_LLM_LITELLMROUTER_CONFIG),
             # Codex (ChatGPT OAuth) credentials directory
             llm_codex_home=os.getenv(ENV_LLM_CODEX_HOME) or DEFAULT_LLM_CODEX_HOME,
+            llm_chatgpt_home=os.getenv(ENV_LLM_CHATGPT_HOME, "").strip() or DEFAULT_LLM_CHATGPT_HOME,
+            llm_claude_code_settings=os.getenv(ENV_LLM_CLAUDE_CODE_SETTINGS, "").strip()
+            or DEFAULT_LLM_CLAUDE_CODE_SETTINGS,
             # Vertex AI
             llm_vertexai_project_id=os.getenv(ENV_LLM_VERTEXAI_PROJECT_ID) or DEFAULT_LLM_VERTEXAI_PROJECT_ID,
             llm_vertexai_region=os.getenv(ENV_LLM_VERTEXAI_REGION, DEFAULT_LLM_VERTEXAI_REGION),
@@ -4310,6 +5346,13 @@ class HindsightConfig:
             vlm_api_key=os.getenv(ENV_VLM_API_KEY) or None,
             vlm_model=os.getenv(ENV_VLM_MODEL) or _env_default_model(ENV_VLM_PROVIDER),
             vlm_base_url=os.getenv(ENV_VLM_BASE_URL) or None,
+            vlm_reasoning_effort=os.getenv(ENV_VLM_REASONING_EFFORT) or None,
+            vlm_extra_body=json.loads(os.getenv(ENV_VLM_EXTRA_BODY, "null")),
+            vlm_cache_affinity=os.getenv(ENV_VLM_CACHE_AFFINITY) or None,
+            vlm_timeout=_env_float(ENV_VLM_TIMEOUT),
+            vlm_max_retries=_env_int(ENV_VLM_MAX_RETRIES),
+            vlm_initial_backoff=_env_float(ENV_VLM_INITIAL_BACKOFF),
+            vlm_max_backoff=_env_float(ENV_VLM_MAX_BACKOFF),
             fireworks_account_id=os.getenv(ENV_FIREWORKS_ACCOUNT_ID) or None,
             fireworks_batch_base_url=os.getenv(ENV_FIREWORKS_BATCH_BASE_URL) or DEFAULT_FIREWORKS_BATCH_BASE_URL,
             fireworks_batch_max_wait_seconds=int(
@@ -4379,120 +5422,119 @@ class HindsightConfig:
             mental_model_refresh_llm_members=_parse_llm_members("MENTAL_MODEL_REFRESH_"),
             mental_model_refresh_llm_strategy=_parse_llm_strategy(os.getenv(ENV_MENTAL_MODEL_REFRESH_LLM_STRATEGY)),
             # Embeddings
-            embeddings_provider=os.getenv(ENV_EMBEDDINGS_PROVIDER, DEFAULT_EMBEDDINGS_PROVIDER),
+            embeddings_provider=getenv(ENV_EMBEDDINGS_PROVIDER, DEFAULT_EMBEDDINGS_PROVIDER),
             # Generic name, falling back to the deprecated LiteLLM-SDK-specific alias.
             # 0 (or any non-positive value) means "no cap" — the only way to opt out
             # now that the default is a real limit rather than None.
             embeddings_max_input_tokens=(int(v) if int(v) > 0 else None)
-            if (
-                v := os.getenv(ENV_EMBEDDINGS_MAX_INPUT_TOKENS)
-                or os.getenv(ENV_EMBEDDINGS_LITELLM_SDK_MAX_INPUT_TOKENS)
-            )
+            if (v := getenv(ENV_EMBEDDINGS_MAX_INPUT_TOKENS) or getenv(ENV_EMBEDDINGS_LITELLM_SDK_MAX_INPUT_TOKENS))
             else DEFAULT_EMBEDDINGS_MAX_INPUT_TOKENS,
-            embeddings_local_model=os.getenv(ENV_EMBEDDINGS_LOCAL_MODEL, DEFAULT_EMBEDDINGS_LOCAL_MODEL),
-            embeddings_local_force_cpu=os.getenv(
+            embeddings_local_model=getenv(ENV_EMBEDDINGS_LOCAL_MODEL, DEFAULT_EMBEDDINGS_LOCAL_MODEL),
+            embeddings_local_force_cpu=getenv(
                 ENV_EMBEDDINGS_LOCAL_FORCE_CPU, str(DEFAULT_EMBEDDINGS_LOCAL_FORCE_CPU)
             ).lower()
             in ("true", "1"),
-            embeddings_local_trust_remote_code=os.getenv(
+            embeddings_local_trust_remote_code=getenv(
                 ENV_EMBEDDINGS_LOCAL_TRUST_REMOTE_CODE, str(DEFAULT_EMBEDDINGS_LOCAL_TRUST_REMOTE_CODE)
             ).lower()
             in ("true", "1"),
-            embeddings_onnx_model_id=os.getenv(ENV_EMBEDDINGS_ONNX_MODEL_ID, DEFAULT_EMBEDDINGS_ONNX_MODEL_ID),
-            embeddings_onnx_model_path=os.getenv(ENV_EMBEDDINGS_ONNX_MODEL_PATH) or None,
-            embeddings_onnx_tokenizer_name_or_path=os.getenv(ENV_EMBEDDINGS_ONNX_TOKENIZER_NAME_OR_PATH) or None,
-            embeddings_onnx_file=os.getenv(ENV_EMBEDDINGS_ONNX_FILE, DEFAULT_EMBEDDINGS_ONNX_FILE),
+            embeddings_local_max_concurrent=int(
+                getenv(ENV_EMBEDDINGS_LOCAL_MAX_CONCURRENT, str(DEFAULT_EMBEDDINGS_LOCAL_MAX_CONCURRENT))
+            ),
+            embeddings_onnx_model_id=getenv(ENV_EMBEDDINGS_ONNX_MODEL_ID, DEFAULT_EMBEDDINGS_ONNX_MODEL_ID),
+            embeddings_onnx_model_path=getenv(ENV_EMBEDDINGS_ONNX_MODEL_PATH) or None,
+            embeddings_onnx_tokenizer_name_or_path=getenv(ENV_EMBEDDINGS_ONNX_TOKENIZER_NAME_OR_PATH) or None,
+            embeddings_onnx_file=getenv(ENV_EMBEDDINGS_ONNX_FILE, DEFAULT_EMBEDDINGS_ONNX_FILE),
             embeddings_onnx_dimensions=_parse_optional_positive_int(
                 ENV_EMBEDDINGS_ONNX_DIMENSIONS,
-                os.getenv(ENV_EMBEDDINGS_ONNX_DIMENSIONS),
+                getenv(ENV_EMBEDDINGS_ONNX_DIMENSIONS),
             ),
             embeddings_onnx_max_tokens=_parse_positive_int(
                 ENV_EMBEDDINGS_ONNX_MAX_TOKENS,
-                os.getenv(ENV_EMBEDDINGS_ONNX_MAX_TOKENS),
+                getenv(ENV_EMBEDDINGS_ONNX_MAX_TOKENS),
                 DEFAULT_EMBEDDINGS_ONNX_MAX_TOKENS,
             ),
             embeddings_onnx_pooling=_parse_optional_choice(
                 ENV_EMBEDDINGS_ONNX_POOLING,
-                os.getenv(ENV_EMBEDDINGS_ONNX_POOLING),
+                getenv(ENV_EMBEDDINGS_ONNX_POOLING),
                 frozenset({"mean", "cls"}),
             )
             or DEFAULT_EMBEDDINGS_ONNX_POOLING,
-            embeddings_onnx_normalize=os.getenv(
+            embeddings_onnx_normalize=getenv(
                 ENV_EMBEDDINGS_ONNX_NORMALIZE, str(DEFAULT_EMBEDDINGS_ONNX_NORMALIZE)
             ).lower()
             in ("true", "1"),
-            embeddings_onnx_query_prefix=os.getenv(
-                ENV_EMBEDDINGS_ONNX_QUERY_PREFIX, DEFAULT_EMBEDDINGS_ONNX_QUERY_PREFIX
-            ),
-            embeddings_onnx_passage_prefix=os.getenv(
+            embeddings_onnx_query_prefix=getenv(ENV_EMBEDDINGS_ONNX_QUERY_PREFIX, DEFAULT_EMBEDDINGS_ONNX_QUERY_PREFIX),
+            embeddings_onnx_passage_prefix=getenv(
                 ENV_EMBEDDINGS_ONNX_PASSAGE_PREFIX, DEFAULT_EMBEDDINGS_ONNX_PASSAGE_PREFIX
             ),
-            embeddings_onnx_output_name=os.getenv(ENV_EMBEDDINGS_ONNX_OUTPUT_NAME) or None,
+            embeddings_onnx_output_name=getenv(ENV_EMBEDDINGS_ONNX_OUTPUT_NAME) or None,
             embeddings_onnx_batch_size=_parse_positive_int(
                 ENV_EMBEDDINGS_ONNX_BATCH_SIZE,
-                os.getenv(ENV_EMBEDDINGS_ONNX_BATCH_SIZE),
+                getenv(ENV_EMBEDDINGS_ONNX_BATCH_SIZE),
                 DEFAULT_EMBEDDINGS_ONNX_BATCH_SIZE,
             ),
-            embeddings_onnx_cpu_mem_arena=os.getenv(
+            embeddings_onnx_cpu_mem_arena=getenv(
                 ENV_EMBEDDINGS_ONNX_CPU_MEM_ARENA, str(DEFAULT_EMBEDDINGS_ONNX_CPU_MEM_ARENA)
             ).lower()
             == "true",
             embeddings_onnx_device=_parse_optional_choice(
                 ENV_EMBEDDINGS_ONNX_DEVICE,
-                os.getenv(ENV_EMBEDDINGS_ONNX_DEVICE),
+                getenv(ENV_EMBEDDINGS_ONNX_DEVICE),
                 frozenset({"cpu", "cuda"}),
             )
             or DEFAULT_EMBEDDINGS_ONNX_DEVICE,
             embeddings_onnx_cuda_device_id=_parse_non_negative_int(
                 ENV_EMBEDDINGS_ONNX_CUDA_DEVICE_ID,
-                os.getenv(ENV_EMBEDDINGS_ONNX_CUDA_DEVICE_ID),
+                getenv(ENV_EMBEDDINGS_ONNX_CUDA_DEVICE_ID),
                 DEFAULT_EMBEDDINGS_ONNX_CUDA_DEVICE_ID,
             ),
-            embeddings_tei_url=os.getenv(ENV_EMBEDDINGS_TEI_URL),
+            embeddings_tei_url=getenv(ENV_EMBEDDINGS_TEI_URL),
             # Falls back to the shared LLM key, the way every other OpenAI-compatible
             # embeddings provider here does: one key configured once covers both.
-            embeddings_openai_api_key=(os.getenv(ENV_EMBEDDINGS_OPENAI_API_KEY) or os.getenv(ENV_LLM_API_KEY)),
-            embeddings_openai_model=os.getenv(ENV_EMBEDDINGS_OPENAI_MODEL, DEFAULT_EMBEDDINGS_OPENAI_MODEL),
-            embeddings_openai_base_url=os.getenv(ENV_EMBEDDINGS_OPENAI_BASE_URL) or None,
+            embeddings_openai_api_key=(getenv(ENV_EMBEDDINGS_OPENAI_API_KEY) or getenv(ENV_LLM_API_KEY)),
+            embeddings_openai_model=getenv(ENV_EMBEDDINGS_OPENAI_MODEL, DEFAULT_EMBEDDINGS_OPENAI_MODEL),
+            embeddings_openai_base_url=getenv(ENV_EMBEDDINGS_OPENAI_BASE_URL) or None,
             embeddings_openai_batch_size=_parse_positive_int(
                 ENV_EMBEDDINGS_OPENAI_BATCH_SIZE,
-                os.getenv(ENV_EMBEDDINGS_OPENAI_BATCH_SIZE),
+                getenv(ENV_EMBEDDINGS_OPENAI_BATCH_SIZE),
                 DEFAULT_EMBEDDINGS_OPENAI_BATCH_SIZE,
             ),
             embeddings_tei_batch_size=_parse_positive_int(
                 ENV_EMBEDDINGS_TEI_BATCH_SIZE,
-                os.getenv(ENV_EMBEDDINGS_TEI_BATCH_SIZE),
+                getenv(ENV_EMBEDDINGS_TEI_BATCH_SIZE),
                 DEFAULT_EMBEDDINGS_TEI_BATCH_SIZE,
             ),
             embeddings_max_concurrent_requests=_parse_positive_int(
                 ENV_EMBEDDINGS_MAX_CONCURRENT_REQUESTS,
-                os.getenv(ENV_EMBEDDINGS_MAX_CONCURRENT_REQUESTS),
+                getenv(ENV_EMBEDDINGS_MAX_CONCURRENT_REQUESTS),
                 DEFAULT_EMBEDDINGS_MAX_CONCURRENT_REQUESTS,
             ),
             embeddings_openai_dimensions=_parse_optional_positive_int(
                 ENV_EMBEDDINGS_OPENAI_DIMENSIONS,
-                os.getenv(ENV_EMBEDDINGS_OPENAI_DIMENSIONS),
+                getenv(ENV_EMBEDDINGS_OPENAI_DIMENSIONS),
             ),
-            embeddings_query_prefix=os.getenv(ENV_EMBEDDINGS_QUERY_PREFIX, DEFAULT_EMBEDDINGS_QUERY_PREFIX),
-            embeddings_passage_prefix=os.getenv(ENV_EMBEDDINGS_PASSAGE_PREFIX, DEFAULT_EMBEDDINGS_PASSAGE_PREFIX),
+            embeddings_openai_extra_body=json.loads(getenv(ENV_EMBEDDINGS_OPENAI_EXTRA_BODY, "null")),
+            embeddings_query_prefix=getenv(ENV_EMBEDDINGS_QUERY_PREFIX, DEFAULT_EMBEDDINGS_QUERY_PREFIX),
+            embeddings_passage_prefix=getenv(ENV_EMBEDDINGS_PASSAGE_PREFIX, DEFAULT_EMBEDDINGS_PASSAGE_PREFIX),
             embeddings_max_retries=_parse_non_negative_int(
                 ENV_EMBEDDINGS_MAX_RETRIES,
-                os.getenv(ENV_EMBEDDINGS_MAX_RETRIES),
+                getenv(ENV_EMBEDDINGS_MAX_RETRIES),
                 DEFAULT_EMBEDDINGS_MAX_RETRIES,
             ),
             embeddings_initial_backoff=_parse_non_negative_float(
                 ENV_EMBEDDINGS_INITIAL_BACKOFF,
-                os.getenv(ENV_EMBEDDINGS_INITIAL_BACKOFF),
+                getenv(ENV_EMBEDDINGS_INITIAL_BACKOFF),
                 DEFAULT_EMBEDDINGS_INITIAL_BACKOFF,
             ),
             embeddings_max_backoff=_parse_non_negative_float(
                 ENV_EMBEDDINGS_MAX_BACKOFF,
-                os.getenv(ENV_EMBEDDINGS_MAX_BACKOFF),
+                getenv(ENV_EMBEDDINGS_MAX_BACKOFF),
                 DEFAULT_EMBEDDINGS_MAX_BACKOFF,
             ),
             embeddings_retry_budget=_parse_non_negative_float(
                 ENV_EMBEDDINGS_RETRY_BUDGET,
-                os.getenv(ENV_EMBEDDINGS_RETRY_BUDGET),
+                getenv(ENV_EMBEDDINGS_RETRY_BUDGET),
                 DEFAULT_EMBEDDINGS_RETRY_BUDGET,
             ),
             reranker_max_retries=_parse_non_negative_int(
@@ -4516,100 +5558,114 @@ class HindsightConfig:
                 DEFAULT_RERANKER_RETRY_BUDGET,
             ),
             # Cohere embeddings (with backward-compatible fallback to shared API key)
-            embeddings_cohere_api_key=os.getenv(ENV_EMBEDDINGS_COHERE_API_KEY) or os.getenv(ENV_COHERE_API_KEY),
-            embeddings_cohere_model=os.getenv(ENV_EMBEDDINGS_COHERE_MODEL, DEFAULT_EMBEDDINGS_COHERE_MODEL),
-            embeddings_cohere_base_url=os.getenv(ENV_EMBEDDINGS_COHERE_BASE_URL) or None,
+            embeddings_cohere_api_key=getenv(ENV_EMBEDDINGS_COHERE_API_KEY) or getenv(ENV_COHERE_API_KEY),
+            embeddings_cohere_model=getenv(ENV_EMBEDDINGS_COHERE_MODEL, DEFAULT_EMBEDDINGS_COHERE_MODEL),
+            embeddings_cohere_base_url=getenv(ENV_EMBEDDINGS_COHERE_BASE_URL) or None,
             embeddings_cohere_output_dimensions=int(v)
-            if (v := os.getenv(ENV_EMBEDDINGS_COHERE_OUTPUT_DIMENSIONS))
+            if (v := getenv(ENV_EMBEDDINGS_COHERE_OUTPUT_DIMENSIONS))
             else None,
             # OpenRouter embeddings (with fallback to shared OpenRouter key, then LLM key)
-            embeddings_openrouter_api_key=os.getenv(ENV_EMBEDDINGS_OPENROUTER_API_KEY)
-            or os.getenv(ENV_OPENROUTER_API_KEY)
-            or os.getenv(ENV_LLM_API_KEY),
-            embeddings_openrouter_model=os.getenv(ENV_EMBEDDINGS_OPENROUTER_MODEL, DEFAULT_EMBEDDINGS_OPENROUTER_MODEL),
+            embeddings_openrouter_api_key=getenv(ENV_EMBEDDINGS_OPENROUTER_API_KEY)
+            or getenv(ENV_OPENROUTER_API_KEY)
+            or getenv(ENV_LLM_API_KEY),
+            embeddings_openrouter_model=getenv(ENV_EMBEDDINGS_OPENROUTER_MODEL, DEFAULT_EMBEDDINGS_OPENROUTER_MODEL),
             # Requesty embeddings (with fallback to shared Requesty key, then LLM key)
-            embeddings_requesty_api_key=os.getenv(ENV_EMBEDDINGS_REQUESTY_API_KEY)
-            or os.getenv(ENV_REQUESTY_API_KEY)
-            or os.getenv(ENV_LLM_API_KEY),
-            embeddings_requesty_model=os.getenv(ENV_EMBEDDINGS_REQUESTY_MODEL, DEFAULT_EMBEDDINGS_REQUESTY_MODEL),
+            embeddings_requesty_api_key=getenv(ENV_EMBEDDINGS_REQUESTY_API_KEY)
+            or getenv(ENV_REQUESTY_API_KEY)
+            or getenv(ENV_LLM_API_KEY),
+            embeddings_requesty_model=getenv(ENV_EMBEDDINGS_REQUESTY_MODEL, DEFAULT_EMBEDDINGS_REQUESTY_MODEL),
             # ZeroEntropy embeddings
-            embeddings_zeroentropy_api_key=os.getenv(ENV_EMBEDDINGS_ZEROENTROPY_API_KEY)
-            or os.getenv("ZEROENTROPY_API_KEY"),
-            embeddings_zeroentropy_model=os.getenv(
-                ENV_EMBEDDINGS_ZEROENTROPY_MODEL, DEFAULT_EMBEDDINGS_ZEROENTROPY_MODEL
-            ),
-            embeddings_zeroentropy_base_url=os.getenv(
-                ENV_EMBEDDINGS_ZEROENTROPY_BASE_URL, DEFAULT_ZEROENTROPY_BASE_URL
-            ),
+            embeddings_zeroentropy_api_key=getenv(ENV_EMBEDDINGS_ZEROENTROPY_API_KEY) or getenv("ZEROENTROPY_API_KEY"),
+            embeddings_zeroentropy_model=getenv(ENV_EMBEDDINGS_ZEROENTROPY_MODEL, DEFAULT_EMBEDDINGS_ZEROENTROPY_MODEL),
+            embeddings_zeroentropy_base_url=getenv(ENV_EMBEDDINGS_ZEROENTROPY_BASE_URL, DEFAULT_ZEROENTROPY_BASE_URL),
             embeddings_zeroentropy_dimensions=_parse_positive_int(
                 ENV_EMBEDDINGS_ZEROENTROPY_DIMENSIONS,
-                os.getenv(ENV_EMBEDDINGS_ZEROENTROPY_DIMENSIONS),
+                getenv(ENV_EMBEDDINGS_ZEROENTROPY_DIMENSIONS),
                 DEFAULT_EMBEDDINGS_ZEROENTROPY_DIMENSIONS,
             ),
             embeddings_zeroentropy_encoding_format=_parse_optional_choice(
                 ENV_EMBEDDINGS_ZEROENTROPY_ENCODING_FORMAT,
-                os.getenv(ENV_EMBEDDINGS_ZEROENTROPY_ENCODING_FORMAT),
+                getenv(ENV_EMBEDDINGS_ZEROENTROPY_ENCODING_FORMAT),
                 frozenset({"float", "base64"}),
             )
             or DEFAULT_EMBEDDINGS_ZEROENTROPY_ENCODING_FORMAT,
             embeddings_zeroentropy_latency=_parse_optional_choice(
                 ENV_EMBEDDINGS_ZEROENTROPY_LATENCY,
-                os.getenv(ENV_EMBEDDINGS_ZEROENTROPY_LATENCY),
+                getenv(ENV_EMBEDDINGS_ZEROENTROPY_LATENCY),
                 frozenset({"fast", "slow"}),
             ),
             embeddings_zeroentropy_batch_size=_parse_positive_int(
                 ENV_EMBEDDINGS_ZEROENTROPY_BATCH_SIZE,
-                os.getenv(ENV_EMBEDDINGS_ZEROENTROPY_BATCH_SIZE),
+                getenv(ENV_EMBEDDINGS_ZEROENTROPY_BATCH_SIZE),
                 DEFAULT_EMBEDDINGS_ZEROENTROPY_BATCH_SIZE,
             ),
+            # NVIDIA NIM embeddings
+            embeddings_nvidia_api_key=getenv(ENV_EMBEDDINGS_NVIDIA_API_KEY),
+            embeddings_nvidia_model=getenv(ENV_EMBEDDINGS_NVIDIA_MODEL, DEFAULT_EMBEDDINGS_NVIDIA_MODEL),
+            embeddings_nvidia_base_url=getenv(ENV_EMBEDDINGS_NVIDIA_BASE_URL, DEFAULT_EMBEDDINGS_NVIDIA_BASE_URL),
+            embeddings_nvidia_dimensions=_parse_positive_int(
+                ENV_EMBEDDINGS_NVIDIA_DIMENSIONS,
+                getenv(ENV_EMBEDDINGS_NVIDIA_DIMENSIONS),
+                DEFAULT_EMBEDDINGS_NVIDIA_DIMENSIONS,
+            ),
+            embeddings_nvidia_batch_size=_parse_positive_int(
+                ENV_EMBEDDINGS_NVIDIA_BATCH_SIZE,
+                getenv(ENV_EMBEDDINGS_NVIDIA_BATCH_SIZE),
+                DEFAULT_EMBEDDINGS_NVIDIA_BATCH_SIZE,
+            ),
             # LiteLLM embeddings (with backward-compatible fallback to shared config)
-            embeddings_litellm_api_base=os.getenv(ENV_EMBEDDINGS_LITELLM_API_BASE)
-            or os.getenv(ENV_LITELLM_API_BASE, DEFAULT_LITELLM_API_BASE),
-            embeddings_litellm_api_key=os.getenv(ENV_EMBEDDINGS_LITELLM_API_KEY) or os.getenv(ENV_LITELLM_API_KEY),
-            embeddings_litellm_model=os.getenv(ENV_EMBEDDINGS_LITELLM_MODEL, DEFAULT_EMBEDDINGS_LITELLM_MODEL),
+            embeddings_litellm_api_base=getenv(ENV_EMBEDDINGS_LITELLM_API_BASE)
+            or getenv(ENV_LITELLM_API_BASE, DEFAULT_LITELLM_API_BASE),
+            embeddings_litellm_api_key=getenv(ENV_EMBEDDINGS_LITELLM_API_KEY) or getenv(ENV_LITELLM_API_KEY),
+            embeddings_litellm_model=getenv(ENV_EMBEDDINGS_LITELLM_MODEL, DEFAULT_EMBEDDINGS_LITELLM_MODEL),
             embeddings_litellm_dimensions=_parse_optional_positive_int(
                 ENV_EMBEDDINGS_LITELLM_DIMENSIONS,
-                os.getenv(ENV_EMBEDDINGS_LITELLM_DIMENSIONS),
+                getenv(ENV_EMBEDDINGS_LITELLM_DIMENSIONS),
             ),
             # LiteLLM SDK embeddings (direct API access)
-            embeddings_litellm_sdk_api_key=os.getenv(ENV_EMBEDDINGS_LITELLM_SDK_API_KEY),
-            embeddings_litellm_sdk_model=os.getenv(
-                ENV_EMBEDDINGS_LITELLM_SDK_MODEL, DEFAULT_EMBEDDINGS_LITELLM_SDK_MODEL
-            ),
-            embeddings_litellm_sdk_model_id=os.getenv(ENV_EMBEDDINGS_LITELLM_SDK_MODEL_ID) or None,
-            embeddings_litellm_sdk_api_base=os.getenv(ENV_EMBEDDINGS_LITELLM_SDK_API_BASE) or None,
+            embeddings_litellm_sdk_api_key=getenv(ENV_EMBEDDINGS_LITELLM_SDK_API_KEY),
+            embeddings_litellm_sdk_model=getenv(ENV_EMBEDDINGS_LITELLM_SDK_MODEL, DEFAULT_EMBEDDINGS_LITELLM_SDK_MODEL),
+            embeddings_litellm_sdk_model_id=getenv(ENV_EMBEDDINGS_LITELLM_SDK_MODEL_ID) or None,
+            embeddings_litellm_sdk_api_base=getenv(ENV_EMBEDDINGS_LITELLM_SDK_API_BASE) or None,
             embeddings_litellm_sdk_output_dimensions=int(v)
-            if (v := os.getenv(ENV_EMBEDDINGS_LITELLM_SDK_OUTPUT_DIMENSIONS))
+            if (v := getenv(ENV_EMBEDDINGS_LITELLM_SDK_OUTPUT_DIMENSIONS))
             else None,
-            embeddings_litellm_sdk_encoding_format=os.getenv(
+            embeddings_litellm_sdk_encoding_format=getenv(
                 ENV_EMBEDDINGS_LITELLM_SDK_ENCODING_FORMAT, DEFAULT_EMBEDDINGS_LITELLM_SDK_ENCODING_FORMAT
             ),
             # Gemini/Vertex AI embeddings (with fallback to LLM keys)
-            embeddings_gemini_api_key=os.getenv(ENV_EMBEDDINGS_GEMINI_API_KEY) or os.getenv(ENV_LLM_API_KEY),
-            embeddings_gemini_model=os.getenv(ENV_EMBEDDINGS_GEMINI_MODEL, DEFAULT_EMBEDDINGS_GEMINI_MODEL),
+            embeddings_gemini_api_key=getenv(ENV_EMBEDDINGS_GEMINI_API_KEY) or getenv(ENV_LLM_API_KEY),
+            embeddings_gemini_model=getenv(ENV_EMBEDDINGS_GEMINI_MODEL, DEFAULT_EMBEDDINGS_GEMINI_MODEL),
             embeddings_gemini_output_dimensionality=int(
-                os.getenv(
+                getenv(
                     ENV_EMBEDDINGS_GEMINI_OUTPUT_DIMENSIONALITY,
                     str(DEFAULT_EMBEDDINGS_GEMINI_OUTPUT_DIMENSIONALITY),
                 )
             ),
-            embeddings_gemini_force_ipv4=os.getenv(
+            embeddings_gemini_force_ipv4=getenv(
                 ENV_EMBEDDINGS_GEMINI_FORCE_IPV4,
                 str(DEFAULT_EMBEDDINGS_GEMINI_FORCE_IPV4),
             ).lower()
             in ("true", "1"),
             embeddings_gemini_batch_size=_parse_positive_int(
                 ENV_EMBEDDINGS_GEMINI_BATCH_SIZE,
-                os.getenv(ENV_EMBEDDINGS_GEMINI_BATCH_SIZE),
+                getenv(ENV_EMBEDDINGS_GEMINI_BATCH_SIZE),
                 DEFAULT_EMBEDDINGS_GEMINI_BATCH_SIZE,
             ),
-            embeddings_vertexai_project_id=os.getenv(ENV_EMBEDDINGS_VERTEXAI_PROJECT_ID)
-            or os.getenv(ENV_LLM_VERTEXAI_PROJECT_ID),
-            embeddings_vertexai_region=os.getenv(ENV_EMBEDDINGS_VERTEXAI_REGION) or os.getenv(ENV_LLM_VERTEXAI_REGION),
-            embeddings_vertexai_service_account_key=os.getenv(ENV_EMBEDDINGS_VERTEXAI_SERVICE_ACCOUNT_KEY)
-            or os.getenv(ENV_LLM_VERTEXAI_SERVICE_ACCOUNT_KEY),
+            embeddings_vertexai_project_id=getenv(ENV_EMBEDDINGS_VERTEXAI_PROJECT_ID)
+            or getenv(ENV_LLM_VERTEXAI_PROJECT_ID),
+            embeddings_vertexai_region=getenv(ENV_EMBEDDINGS_VERTEXAI_REGION) or getenv(ENV_LLM_VERTEXAI_REGION),
+            embeddings_vertexai_service_account_key=getenv(ENV_EMBEDDINGS_VERTEXAI_SERVICE_ACCOUNT_KEY)
+            or getenv(ENV_LLM_VERTEXAI_SERVICE_ACCOUNT_KEY),
             # Reranker
             reranker_provider=os.getenv(ENV_RERANKER_PROVIDER, DEFAULT_RERANKER_PROVIDER),
+            # Generic name, falling back to the deprecated LiteLLM-specific alias.
+            reranker_max_tokens_per_candidate=int(v)
+            if (
+                v := os.getenv(ENV_RERANKER_MAX_TOKENS_PER_CANDIDATE)
+                or os.getenv(ENV_RERANKER_LITELLM_MAX_TOKENS_PER_DOC)
+            )
+            else DEFAULT_RERANKER_MAX_TOKENS_PER_CANDIDATE,
             reranker_send_bank_as_header=os.getenv(
                 ENV_RERANKER_SEND_BANK_AS_HEADER,
                 str(DEFAULT_RERANKER_SEND_BANK_AS_HEADER),
@@ -4672,6 +5728,11 @@ class HindsightConfig:
                 DEFAULT_BM25_MAX_QUERY_TERMS,
             ),
             bm25_selective_terms=_parse_boolean_env(ENV_BM25_SELECTIVE_TERMS, DEFAULT_BM25_SELECTIVE_TERMS),
+            text_search_extension_native_max_term_doc_freq=_parse_non_negative_float(
+                ENV_TEXT_SEARCH_EXTENSION_NATIVE_MAX_TERM_DOC_FREQ,
+                os.getenv(ENV_TEXT_SEARCH_EXTENSION_NATIVE_MAX_TERM_DOC_FREQ),
+                DEFAULT_TEXT_SEARCH_EXTENSION_NATIVE_MAX_TERM_DOC_FREQ,
+            ),
             recall_max_candidates_per_source=int(
                 os.getenv(ENV_RECALL_MAX_CANDIDATES_PER_SOURCE, str(DEFAULT_RECALL_MAX_CANDIDATES_PER_SOURCE))
             ),
@@ -4687,11 +5748,15 @@ class HindsightConfig:
             recency_decay_halflife_days=float(
                 os.getenv(ENV_RECENCY_DECAY_HALFLIFE_DAYS, str(DEFAULT_RECENCY_DECAY_HALFLIFE_DAYS))
             ),
+            recency_alpha=float(os.getenv(ENV_RECENCY_ALPHA, str(DEFAULT_RECENCY_ALPHA))),
             # Cohere reranker (with backward-compatible fallback to shared API key)
             reranker_cohere_api_key=os.getenv(ENV_RERANKER_COHERE_API_KEY) or os.getenv(ENV_COHERE_API_KEY),
             reranker_cohere_model=os.getenv(ENV_RERANKER_COHERE_MODEL, DEFAULT_RERANKER_COHERE_MODEL),
             reranker_cohere_base_url=os.getenv(ENV_RERANKER_COHERE_BASE_URL) or None,
             reranker_cohere_timeout=float(os.getenv(ENV_RERANKER_COHERE_TIMEOUT, str(DEFAULT_RERANKER_COHERE_TIMEOUT))),
+            reranker_cohere_max_concurrent=int(
+                os.getenv(ENV_RERANKER_COHERE_MAX_CONCURRENT, str(DEFAULT_RERANKER_COHERE_MAX_CONCURRENT))
+            ),
             # OpenRouter reranker (with fallback to shared OpenRouter key, then LLM key)
             reranker_openrouter_api_key=os.getenv(ENV_RERANKER_OPENROUTER_API_KEY)
             or os.getenv(ENV_OPENROUTER_API_KEY)
@@ -4708,9 +5773,6 @@ class HindsightConfig:
             or os.getenv(ENV_LITELLM_API_BASE, DEFAULT_LITELLM_API_BASE),
             reranker_litellm_api_key=os.getenv(ENV_RERANKER_LITELLM_API_KEY) or os.getenv(ENV_LITELLM_API_KEY),
             reranker_litellm_model=os.getenv(ENV_RERANKER_LITELLM_MODEL, DEFAULT_RERANKER_LITELLM_MODEL),
-            reranker_litellm_max_tokens_per_doc=int(v)
-            if (v := os.getenv(ENV_RERANKER_LITELLM_MAX_TOKENS_PER_DOC))
-            else DEFAULT_RERANKER_LITELLM_MAX_TOKENS_PER_DOC,
             reranker_litellm_timeout=float(
                 os.getenv(ENV_RERANKER_LITELLM_TIMEOUT, str(DEFAULT_RERANKER_LITELLM_TIMEOUT))
             ),
@@ -4737,8 +5799,25 @@ class HindsightConfig:
             reranker_siliconflow_timeout=float(
                 os.getenv(ENV_RERANKER_SILICONFLOW_TIMEOUT, str(DEFAULT_RERANKER_SILICONFLOW_TIMEOUT))
             ),
+            # NVIDIA NIM reranker (native /retrieval/<model>/reranking endpoint)
+            reranker_nvidia_api_key=os.getenv(ENV_RERANKER_NVIDIA_API_KEY),
+            reranker_nvidia_model=os.getenv(ENV_RERANKER_NVIDIA_MODEL, DEFAULT_RERANKER_NVIDIA_MODEL),
+            reranker_nvidia_base_url=os.getenv(ENV_RERANKER_NVIDIA_BASE_URL, DEFAULT_RERANKER_NVIDIA_BASE_URL),
+            reranker_nvidia_timeout=float(os.getenv(ENV_RERANKER_NVIDIA_TIMEOUT, str(DEFAULT_RERANKER_NVIDIA_TIMEOUT))),
+            reranker_nvidia_batch_size=_parse_positive_int(
+                ENV_RERANKER_NVIDIA_BATCH_SIZE,
+                os.getenv(ENV_RERANKER_NVIDIA_BATCH_SIZE),
+                DEFAULT_RERANKER_NVIDIA_BATCH_SIZE,
+            ),
+            reranker_nvidia_max_concurrent=_parse_positive_int(
+                ENV_RERANKER_NVIDIA_MAX_CONCURRENT,
+                os.getenv(ENV_RERANKER_NVIDIA_MAX_CONCURRENT),
+                DEFAULT_RERANKER_NVIDIA_MAX_CONCURRENT,
+            ),
             # TypeSafe reranker
             reranker_typesafe_api_key=os.getenv(ENV_RERANKER_TYPESAFE_API_KEY),
+            reranker_hindsight_api_key=os.getenv(ENV_RERANKER_HINDSIGHT_API_KEY) or None,
+            embeddings_hindsight_api_key=getenv(ENV_EMBEDDINGS_HINDSIGHT_API_KEY) or None,
             reranker_typesafe_model=os.getenv(ENV_RERANKER_TYPESAFE_MODEL, DEFAULT_RERANKER_TYPESAFE_MODEL),
             reranker_typesafe_base_url=os.getenv(ENV_RERANKER_TYPESAFE_BASE_URL, DEFAULT_RERANKER_TYPESAFE_BASE_URL),
             reranker_typesafe_timeout=float(
@@ -4764,6 +5843,43 @@ class HindsightConfig:
             or os.getenv(ENV_LLM_VERTEXAI_SERVICE_ACCOUNT_KEY),
             reranker_google_timeout=float(os.getenv(ENV_RERANKER_GOOGLE_TIMEOUT, str(DEFAULT_RERANKER_GOOGLE_TIMEOUT))),
             reranker_members=_parse_reranker_members(),
+            # Decision model
+            decision_model_provider=os.getenv(ENV_DECISION_MODEL_PROVIDER) or DEFAULT_DECISION_MODEL_PROVIDER,
+            decision_model_api_key=os.getenv(ENV_DECISION_MODEL_API_KEY) or None,
+            decision_model_model=os.getenv(ENV_DECISION_MODEL_MODEL) or None,
+            decision_model_base_url=os.getenv(ENV_DECISION_MODEL_BASE_URL) or None,
+            decision_model_timeout=float(os.getenv(ENV_DECISION_MODEL_TIMEOUT) or DEFAULT_DECISION_MODEL_TIMEOUT),
+            decision_model_max_concurrent=int(
+                os.getenv(ENV_DECISION_MODEL_MAX_CONCURRENT) or DEFAULT_DECISION_MODEL_MAX_CONCURRENT
+            ),
+            decision_model_max_request_tokens=(
+                int(max_request_tokens)
+                if (max_request_tokens := os.getenv(ENV_DECISION_MODEL_MAX_REQUEST_TOKENS))
+                else None
+            ),
+            decision_model_tokenizer=os.getenv(ENV_DECISION_MODEL_TOKENIZER) or None,
+            decision_model_vision=os.getenv(ENV_DECISION_MODEL_VISION, str(DEFAULT_DECISION_MODEL_VISION)).lower()
+            == "true",
+            # Typed as Any: a splat of str values is otherwise checked against every keyword
+            # parameter, including the non-str ones (query_embeddings, ...).
+            **cast(
+                "dict[str, Any]",
+                {
+                    f"{operation}_decision_model_{setting.lower()}": os.getenv(_decision_model_env(operation, setting))
+                    or None
+                    for operation in DECISION_MODEL_OPERATIONS
+                    for setting in ("PROVIDER", "API_KEY", "MODEL", "BASE_URL")
+                },
+            ),
+            recall_decision_model_prune=_parse_boolean_env(
+                ENV_RECALL_DECISION_MODEL_PRUNE, DEFAULT_RECALL_DECISION_MODEL_PRUNE
+            ),
+            recall_decision_model_dedup=_parse_boolean_env(
+                ENV_RECALL_DECISION_MODEL_DEDUP, DEFAULT_RECALL_DECISION_MODEL_DEDUP
+            ),
+            recall_decision_model_fallback=_parse_boolean_env(
+                ENV_RECALL_DECISION_MODEL_FALLBACK, DEFAULT_RECALL_DECISION_MODEL_FALLBACK
+            ),
             # Server
             host=os.getenv(ENV_HOST) or None,
             port=int(os.getenv(ENV_PORT, DEFAULT_PORT)),
@@ -4839,12 +5955,30 @@ class HindsightConfig:
                 os.getenv(ENV_ADMISSION_RETAIN_MAX_WAIT_MS, str(DEFAULT_ADMISSION_RETAIN_MAX_WAIT_MS))
             )
             / 1000.0,
+            admission_kb_search_max_in_flight=admission_in_flight_for(
+                int(
+                    os.getenv(
+                        ENV_ADMISSION_KB_SEARCH_MAX_IN_FLIGHT,
+                        str(DEFAULT_ADMISSION_KB_SEARCH_MAX_IN_FLIGHT),
+                    )
+                ),
+                DEFAULT_ADMISSION_KB_SEARCH_IN_FLIGHT_PER_CORE,
+                int(os.getenv(ENV_WORKERS, "1")),
+            ),
+            admission_kb_search_max_wait_seconds=float(
+                os.getenv(ENV_ADMISSION_KB_SEARCH_MAX_WAIT_MS, str(DEFAULT_ADMISSION_KB_SEARCH_MAX_WAIT_MS))
+            )
+            / 1000.0,
             recall_connection_budget=int(
                 os.getenv(ENV_RECALL_CONNECTION_BUDGET, str(DEFAULT_RECALL_CONNECTION_BUDGET))
             ),
             recall_max_query_tokens=int(os.getenv(ENV_RECALL_MAX_QUERY_TOKENS, str(DEFAULT_RECALL_MAX_QUERY_TOKENS))),
             recall_diagnostic_phases=os.getenv(
                 ENV_RECALL_DIAGNOSTIC_PHASES, str(DEFAULT_RECALL_DIAGNOSTIC_PHASES)
+            ).lower()
+            in ("true", "1", "yes"),
+            recall_trace_reranker_provider=os.getenv(
+                ENV_RECALL_TRACE_RERANKER_PROVIDER, str(DEFAULT_RECALL_TRACE_RERANKER_PROVIDER)
             ).lower()
             in ("true", "1", "yes"),
             recall_phase_sample_every=max(
@@ -4890,6 +6024,9 @@ class HindsightConfig:
             retain_structured_chunk_size=_parse_optional_positive_int(
                 ENV_RETAIN_STRUCTURED_CHUNK_SIZE,
                 os.getenv(ENV_RETAIN_STRUCTURED_CHUNK_SIZE),
+            ),
+            retain_chunk_context_tokens=int(
+                os.getenv(ENV_RETAIN_CHUNK_CONTEXT_TOKENS, str(DEFAULT_RETAIN_CHUNK_CONTEXT_TOKENS))
             ),
             retain_extract_causal_links=os.getenv(
                 ENV_RETAIN_EXTRACT_CAUSAL_LINKS, str(DEFAULT_RETAIN_EXTRACT_CAUSAL_LINKS)
@@ -4972,6 +6109,75 @@ class HindsightConfig:
             file_conversion_max_batch_size=int(
                 os.getenv(ENV_FILE_CONVERSION_MAX_BATCH_SIZE, str(DEFAULT_FILE_CONVERSION_MAX_BATCH_SIZE))
             ),
+            kb_embeddings_provider=os.getenv(ENV_KB_EMBEDDINGS_PROVIDER, DEFAULT_KB_EMBEDDINGS_PROVIDER).lower(),
+            kb_embeddings_model=os.getenv(ENV_KB_EMBEDDINGS_MODEL) or None,
+            kb_embeddings_api_key=os.getenv(ENV_KB_EMBEDDINGS_API_KEY) or None,
+            kb_embeddings_dimensions=int(os.environ[ENV_KB_EMBEDDINGS_DIMENSIONS])
+            if os.getenv(ENV_KB_EMBEDDINGS_DIMENSIONS)
+            else None,
+            kb_embeddings_device=os.getenv(ENV_KB_EMBEDDINGS_DEVICE) or None,
+            kb_embeddings_base_url=os.getenv(ENV_KB_EMBEDDINGS_BASE_URL) or None,
+            kb_embeddings_modalities=os.getenv(ENV_KB_EMBEDDINGS_MODALITIES, "text,image").lower(),
+            kb_embeddings_batch_size=int(
+                os.getenv(ENV_KB_EMBEDDINGS_BATCH_SIZE, str(DEFAULT_KB_EMBEDDINGS_BATCH_SIZE))
+            ),
+            kb_embeddings_max_in_flight=int(
+                os.getenv(ENV_KB_EMBEDDINGS_MAX_IN_FLIGHT, str(DEFAULT_KB_EMBEDDINGS_MAX_IN_FLIGHT))
+            ),
+            kb_reranker_url=os.getenv(ENV_KB_RERANKER_URL) or None,
+            kb_reranker_api_key=os.getenv(ENV_KB_RERANKER_API_KEY) or None,
+            kb_reranker_model=os.getenv(ENV_KB_RERANKER_MODEL) or None,
+            kb_reranker_max_tokens=int(os.getenv(ENV_KB_RERANKER_MAX_TOKENS, str(DEFAULT_KB_RERANKER_MAX_TOKENS))),
+            kb_reranker_tokenizer=os.getenv(ENV_KB_RERANKER_TOKENIZER) or None,
+            kb_reranker_images=_parse_boolean_env(ENV_KB_RERANKER_IMAGES, True),
+            kb_reranker_query_images=_parse_boolean_env(ENV_KB_RERANKER_QUERY_IMAGES, False),
+            kb_enable_reranking=_parse_boolean_env(ENV_KB_ENABLE_RERANKING, True),
+            kb_image_tokens=int(os.getenv(ENV_KB_IMAGE_TOKENS, str(DEFAULT_KB_IMAGE_TOKENS))),
+            kb_disabled_media_types=_parse_kb_media_types(os.getenv(ENV_KB_DISABLED_MEDIA_TYPES)),
+            kb_max_file_mb=int(os.getenv(ENV_KB_MAX_FILE_MB, str(DEFAULT_KB_MAX_FILE_MB))),
+            kb_max_file_mb_by_media_type=_parse_kb_size_limits(os.getenv(ENV_KB_MAX_FILE_MB_BY_MEDIA_TYPE)),
+            kb_max_image_megapixels=int(os.getenv(ENV_KB_MAX_IMAGE_MEGAPIXELS, str(DEFAULT_KB_MAX_IMAGE_MEGAPIXELS))),
+            kb_worker_memory_mb=int(os.getenv(ENV_KB_WORKER_MEMORY_MB, str(DEFAULT_KB_WORKER_MEMORY_MB))),
+            kb_max_media_seconds=int(os.getenv(ENV_KB_MAX_MEDIA_SECONDS, str(DEFAULT_KB_MAX_MEDIA_SECONDS))),
+            kb_max_video_work_seconds=int(
+                os.getenv(ENV_KB_MAX_VIDEO_WORK_SECONDS, str(DEFAULT_KB_MAX_VIDEO_WORK_SECONDS))
+            ),
+            kb_max_pdf_pages=int(os.getenv(ENV_KB_MAX_PDF_PAGES, str(DEFAULT_KB_MAX_PDF_PAGES))),
+            kb_audio_window_seconds=int(os.getenv(ENV_KB_AUDIO_WINDOW_SECONDS, str(DEFAULT_KB_AUDIO_WINDOW_SECONDS))),
+            kb_video_window_seconds=int(os.getenv(ENV_KB_VIDEO_WINDOW_SECONDS, str(DEFAULT_KB_VIDEO_WINDOW_SECONDS))),
+            kb_media_overlap_seconds=int(
+                os.getenv(ENV_KB_MEDIA_OVERLAP_SECONDS, str(DEFAULT_KB_MEDIA_OVERLAP_SECONDS))
+            ),
+            kb_pdf_page_pixels=int(os.getenv(ENV_KB_PDF_PAGE_PIXELS, str(DEFAULT_KB_PDF_PAGE_PIXELS))),
+            kb_keyword_weight=float(os.getenv(ENV_KB_KEYWORD_WEIGHT, str(DEFAULT_KB_KEYWORD_WEIGHT))),
+            kb_pdf_bands=os.getenv(ENV_KB_PDF_BANDS, str(DEFAULT_KB_PDF_BANDS)).lower() == "true",
+            kb_pdf_text_weight=float(os.getenv(ENV_KB_PDF_TEXT_WEIGHT, str(DEFAULT_KB_PDF_TEXT_WEIGHT))),
+            kb_text_passage_tokens=int(os.getenv(ENV_KB_TEXT_PASSAGE_TOKENS, str(DEFAULT_KB_TEXT_PASSAGE_TOKENS))),
+            kb_ingest_child_bytes=int(os.getenv(ENV_KB_INGEST_CHILD_BYTES, str(DEFAULT_KB_INGEST_CHILD_BYTES))),
+            kb_ingest_memory_budget_mb=int(
+                os.getenv(ENV_KB_INGEST_MEMORY_BUDGET_MB, str(DEFAULT_KB_INGEST_MEMORY_BUDGET_MB))
+            ),
+            kb_store_extension=os.getenv(ENV_KB_STORE_EXTENSION) or None,
+            kb_ingest_strategies=_parse_ingest_strategies(os.getenv(ENV_KB_INGEST_STRATEGIES)),
+            kb_ingest_default_strategy=os.getenv(ENV_KB_INGEST_DEFAULT_STRATEGY) or None,
+            knowledge_banks=None,  # per bank only (bank config); no server-wide default
+            reflect_kb_search_media_types=sorted(
+                _parse_kb_media_types(os.getenv(ENV_REFLECT_KB_SEARCH_MEDIA_TYPES), ENV_REFLECT_KB_SEARCH_MEDIA_TYPES)
+            )
+            or DEFAULT_REFLECT_KB_SEARCH_MEDIA_TYPES,
+            reflect_kb_search_images=os.getenv(
+                ENV_REFLECT_KB_SEARCH_IMAGES, str(DEFAULT_REFLECT_KB_SEARCH_IMAGES)
+            ).lower()
+            == "true",
+            reflect_kb_search_budget=_parse_reflect_kb_search_budget(os.getenv(ENV_REFLECT_KB_SEARCH_BUDGET)),
+            mcp_server_instructions=os.getenv(ENV_MCP_SERVER_INSTRUCTIONS) or DEFAULT_MCP_SERVER_INSTRUCTIONS,
+            reflect_kb_search_max_images=int(
+                os.getenv(ENV_REFLECT_KB_SEARCH_MAX_IMAGES, str(DEFAULT_REFLECT_KB_SEARCH_MAX_IMAGES))
+            ),
+            reflect_kb_search_apply_tags=os.getenv(
+                ENV_REFLECT_KB_SEARCH_APPLY_TAGS, str(DEFAULT_REFLECT_KB_SEARCH_APPLY_TAGS)
+            ).lower()
+            == "true",
             enable_file_upload_api=os.getenv(ENV_ENABLE_FILE_UPLOAD_API, str(DEFAULT_ENABLE_FILE_UPLOAD_API)).lower()
             == "true",
             file_delete_after_retain=os.getenv(
@@ -4979,6 +6185,7 @@ class HindsightConfig:
             ).lower()
             == "true",
             store_document_text=os.getenv(ENV_STORE_DOCUMENT_TEXT, str(DEFAULT_STORE_DOCUMENT_TEXT)).lower() == "true",
+            default_timezone=_validate_default_timezone(os.getenv(ENV_DEFAULT_TIMEZONE, DEFAULT_DEFAULT_TIMEZONE)),
             enable_document_export_api=os.getenv(
                 ENV_ENABLE_DOCUMENT_EXPORT_API, str(DEFAULT_ENABLE_DOCUMENT_EXPORT_API)
             ).lower()
@@ -4987,10 +6194,15 @@ class HindsightConfig:
                 ENV_ENABLE_DOCUMENT_IMPORT_API, str(DEFAULT_ENABLE_DOCUMENT_IMPORT_API)
             ).lower()
             == "true",
+            enable_kb=os.getenv(ENV_ENABLE_KB, str(DEFAULT_ENABLE_KB)).lower() == "true",
             # Observations settings (consolidated knowledge from facts)
             enable_observations=os.getenv(ENV_ENABLE_OBSERVATIONS, str(DEFAULT_ENABLE_OBSERVATIONS)).lower() == "true",
             enable_auto_consolidation=os.getenv(
                 ENV_ENABLE_AUTO_CONSOLIDATION, str(DEFAULT_ENABLE_AUTO_CONSOLIDATION)
+            ).lower()
+            == "true",
+            consolidation_use_decision_model=os.getenv(
+                ENV_CONSOLIDATION_USE_DECISION_MODEL, str(DEFAULT_CONSOLIDATION_USE_DECISION_MODEL)
             ).lower()
             == "true",
             enable_observation_history=os.getenv(
@@ -5023,10 +6235,11 @@ class HindsightConfig:
                     or DEFAULT_MENTAL_MODEL_MIN_REFRESH_INTERVAL_SECONDS
                 ),
             ),
-            knowledge_page_default_trigger=json.loads(
-                os.getenv(ENV_KNOWLEDGE_PAGE_DEFAULT_TRIGGER, "").strip() or "null"
+            page_default_trigger=json.loads(
+                (os.getenv(ENV_PAGE_DEFAULT_TRIGGER) or os.getenv(ENV_PAGE_DEFAULT_TRIGGER_DEPRECATED) or "").strip()
+                or "null"
             )
-            or DEFAULT_KNOWLEDGE_PAGE_DEFAULT_TRIGGER,
+            or DEFAULT_PAGE_DEFAULT_TRIGGER,
             consolidation_batch_size=int(
                 os.getenv(ENV_CONSOLIDATION_BATCH_SIZE, str(DEFAULT_CONSOLIDATION_BATCH_SIZE))
             ),
@@ -5070,12 +6283,18 @@ class HindsightConfig:
             consolidation_max_attempts=int(
                 os.getenv(ENV_CONSOLIDATION_MAX_ATTEMPTS, str(DEFAULT_CONSOLIDATION_MAX_ATTEMPTS))
             ),
+            # At least 1: 1 marks a fact failed on its first outage, as before #7025.
+            consolidation_max_outage_retries=max(
+                1, int(os.getenv(ENV_CONSOLIDATION_MAX_OUTAGE_RETRIES, str(DEFAULT_CONSOLIDATION_MAX_OUTAGE_RETRIES)))
+            ),
             observations_mission=os.getenv(ENV_OBSERVATIONS_MISSION) or DEFAULT_OBSERVATIONS_MISSION,
             max_observations_per_scope=int(
                 os.getenv(ENV_MAX_OBSERVATIONS_PER_SCOPE, str(DEFAULT_MAX_OBSERVATIONS_PER_SCOPE))
             ),
             observation_scope_limits=json.loads(os.getenv(ENV_OBSERVATION_SCOPE_LIMITS, "null"))
             or DEFAULT_OBSERVATION_SCOPE_LIMITS,
+            default_observation_scopes=_parse_observation_scopes_env(os.getenv(ENV_DEFAULT_OBSERVATION_SCOPES))
+            or DEFAULT_DEFAULT_OBSERVATION_SCOPES,
             consolidation_strategies=json.loads(os.getenv(ENV_CONSOLIDATION_STRATEGIES, "null"))
             or DEFAULT_CONSOLIDATION_STRATEGIES,
             entity_labels=None,
@@ -5090,6 +6309,11 @@ class HindsightConfig:
             db_pool_max_size=int(os.getenv(ENV_DB_POOL_MAX_SIZE, str(DEFAULT_DB_POOL_MAX_SIZE))),
             db_command_timeout=int(os.getenv(ENV_DB_COMMAND_TIMEOUT, str(DEFAULT_DB_COMMAND_TIMEOUT))),
             db_acquire_timeout=int(os.getenv(ENV_DB_ACQUIRE_TIMEOUT, str(DEFAULT_DB_ACQUIRE_TIMEOUT))),
+            db_pool_slow_acquire_threshold_seconds=float(
+                os.getenv(
+                    ENV_DB_POOL_SLOW_ACQUIRE_THRESHOLD_SECONDS, str(DEFAULT_DB_POOL_SLOW_ACQUIRE_THRESHOLD_SECONDS)
+                )
+            ),
             db_statement_timeout=int(os.getenv(ENV_DB_STATEMENT_TIMEOUT, str(DEFAULT_DB_STATEMENT_TIMEOUT))),
             db_max_parallel_workers_per_gather=_parse_optional_non_negative_int(
                 ENV_DB_MAX_PARALLEL_WORKERS_PER_GATHER,
@@ -5121,6 +6345,9 @@ class HindsightConfig:
             ),
             worker_http_port=int(os.getenv(ENV_WORKER_HTTP_PORT, str(DEFAULT_WORKER_HTTP_PORT))),
             worker_max_slots=int(os.getenv(ENV_WORKER_MAX_SLOTS, str(DEFAULT_WORKER_MAX_SLOTS))),
+            worker_shutdown_drain_seconds=float(
+                os.getenv(ENV_WORKER_SHUTDOWN_DRAIN_SECONDS, str(DEFAULT_WORKER_SHUTDOWN_DRAIN_SECONDS))
+            ),
             worker_slot_reservations=worker_slot_reservations,
             worker_consolidation_bank_priority=_parse_bank_priority(
                 os.getenv(ENV_WORKER_CONSOLIDATION_BANK_PRIORITY, "")
@@ -5148,12 +6375,25 @@ class HindsightConfig:
             ),
             # Reflect agent settings
             reflect_max_iterations=int(os.getenv(ENV_REFLECT_MAX_ITERATIONS, str(DEFAULT_REFLECT_MAX_ITERATIONS))),
-            reflect_prompt_cache_enabled=os.getenv(
-                ENV_REFLECT_PROMPT_CACHE_ENABLED, str(DEFAULT_REFLECT_PROMPT_CACHE_ENABLED)
+            reflect_use_decision_model=os.getenv(
+                ENV_REFLECT_USE_DECISION_MODEL, str(DEFAULT_REFLECT_USE_DECISION_MODEL)
             ).lower()
-            in ("1", "true", "yes", "on"),
+            == "true",
+            mental_model_refresh_use_decision_model=os.getenv(
+                ENV_MENTAL_MODEL_REFRESH_USE_DECISION_MODEL, str(DEFAULT_MENTAL_MODEL_REFRESH_USE_DECISION_MODEL)
+            ).lower()
+            == "true",
+            mental_model_delta_use_decision_model=os.getenv(
+                ENV_MENTAL_MODEL_DELTA_USE_DECISION_MODEL, str(DEFAULT_MENTAL_MODEL_DELTA_USE_DECISION_MODEL)
+            ).lower()
+            == "true",
+            mental_model_delta_gate_max_memories=_parse_positive_int(
+                ENV_MENTAL_MODEL_DELTA_GATE_MAX_MEMORIES,
+                os.getenv(ENV_MENTAL_MODEL_DELTA_GATE_MAX_MEMORIES),
+                DEFAULT_MENTAL_MODEL_DELTA_GATE_MAX_MEMORIES,
+            ),
             reflect_max_context_tokens=int(
-                os.getenv(ENV_REFLECT_MAX_CONTEXT_TOKENS, str(DEFAULT_REFLECT_MAX_CONTEXT_TOKENS))
+                os.getenv(ENV_REFLECT_MAX_CONTEXT_TOKENS) or DEFAULT_REFLECT_MAX_CONTEXT_TOKENS
             ),
             reflect_wall_timeout=int(os.getenv(ENV_REFLECT_WALL_TIMEOUT, str(DEFAULT_REFLECT_WALL_TIMEOUT))),
             reflect_mission=os.getenv(ENV_REFLECT_MISSION) or None,
@@ -5174,6 +6414,10 @@ class HindsightConfig:
             enable_graph_retrieval=os.getenv(ENV_ENABLE_GRAPH_RETRIEVAL, str(DEFAULT_ENABLE_GRAPH_RETRIEVAL)).lower()
             in ("true", "1", "yes"),
             enable_reranking=os.getenv(ENV_ENABLE_RERANKING, str(DEFAULT_ENABLE_RERANKING)).lower()
+            in ("true", "1", "yes"),
+            recall_prefer_observations=os.getenv(
+                ENV_RECALL_PREFER_OBSERVATIONS, str(DEFAULT_RECALL_PREFER_OBSERVATIONS)
+            ).lower()
             in ("true", "1", "yes"),
             recall_include_chunks=os.getenv(ENV_RECALL_INCLUDE_CHUNKS, str(DEFAULT_RECALL_INCLUDE_CHUNKS)).lower()
             in ("true", "1", "yes"),
@@ -5247,10 +6491,19 @@ class HindsightConfig:
             llm_trace_scopes=[
                 s.strip() for s in os.getenv(ENV_LLM_TRACE_SCOPES, DEFAULT_LLM_TRACE_SCOPES).split(",") if s.strip()
             ],
+            llm_trace_exclude_scopes=[
+                s.strip()
+                for s in os.getenv(ENV_LLM_TRACE_EXCLUDE_SCOPES, DEFAULT_LLM_TRACE_EXCLUDE_SCOPES).split(",")
+                if s.strip()
+            ],
             llm_trace_retention_days=int(
                 os.getenv(ENV_LLM_TRACE_RETENTION_DAYS, str(DEFAULT_LLM_TRACE_RETENTION_DAYS))
             ),
             llm_trace_max_chars=int(os.getenv(ENV_LLM_TRACE_MAX_CHARS, str(DEFAULT_LLM_TRACE_MAX_CHARS))),
+            llm_trace_delete_with_document=os.getenv(
+                ENV_LLM_TRACE_DELETE_WITH_DOCUMENT, str(DEFAULT_LLM_TRACE_DELETE_WITH_DOCUMENT)
+            ).lower()
+            == "true",
             # Background maintenance configuration (static, server-level only)
             consolidation_reconcile_interval_seconds=int(
                 os.getenv(
@@ -5284,6 +6537,11 @@ class HindsightConfig:
                 os.getenv(ENV_OPERATION_CLEANUP_INTERVAL_SECONDS),
                 DEFAULT_OPERATION_CLEANUP_INTERVAL_SECONDS,
             ),
+            attachment_sweep_interval_seconds=_parse_non_negative_int(
+                ENV_ATTACHMENT_SWEEP_INTERVAL_SECONDS,
+                os.getenv(ENV_ATTACHMENT_SWEEP_INTERVAL_SECONDS),
+                DEFAULT_ATTACHMENT_SWEEP_INTERVAL_SECONDS,
+            ),
             maintenance_start_jitter_seconds=_parse_non_negative_int(
                 ENV_MAINTENANCE_START_JITTER_SECONDS,
                 os.getenv(ENV_MAINTENANCE_START_JITTER_SECONDS),
@@ -5308,7 +6566,6 @@ class HindsightConfig:
                 h.lower() for h in _parse_str_list(os.getenv(ENV_EXTENSION_PASSTHROUGH_HEADERS, ""))
             ],
         )
-        config.validate()
         return config
 
     def get_llm_base_url(self) -> str:
@@ -5381,6 +6638,100 @@ class HindsightConfig:
             if f.name.startswith("mental_model_refresh_llm_")
         )
 
+    def decision_model_config(self, operation: DecisionModelOperation) -> DecisionModelConfig | None:
+        """The decision model ``operation`` uses, or None when it has none.
+
+        The operation's provider is its override when set, else the global one. Key, model
+        and URL then come from the operation's override, else from the global setting, but
+        only when the operation uses the global provider: a key or model meant for another
+        provider is never borrowed. Anything still unset takes the provider's default. An
+        operation can set its provider to "none" to opt out, or name one when no global
+        decision model is set up.
+        """
+        own_provider = getattr(self, f"{operation}_decision_model_provider")
+        provider = (own_provider or self.decision_model_provider or DEFAULT_DECISION_MODEL_PROVIDER).lower()
+        if provider not in DECISION_MODEL_PROVIDERS:
+            raise ValueError(
+                f"Unknown decision model provider for {operation}: {provider!r}. "
+                f"Supported: {', '.join(DECISION_MODEL_PROVIDERS)}"
+            )
+        if provider == "none":
+            return None
+        # Hindsight's decision model is set up for consolidation, reflect and pages. Recall keeps
+        # its reranker unless the recall override names it: on recall the reranker evaluated better.
+        if provider == "hindsight" and operation == "recall" and own_provider is None:
+            return None
+        defaults = DECISION_MODEL_PROVIDER_DEFAULTS[provider]
+        inherits_global = provider == (self.decision_model_provider or "").lower()
+
+        def setting(name: str) -> str | None:
+            own = getattr(self, f"{operation}_decision_model_{name}")
+            if own is not None or not inherits_global:
+                return own
+            return getattr(self, f"decision_model_{name}")
+
+        base_url = setting("base_url") or defaults.base_url
+        if self.decision_model_max_request_tokens:
+            max_request_tokens: int | None = self.decision_model_max_request_tokens
+        elif defaults.default_url_fits_requests and (base_url or "").rstrip("/") == defaults.base_url:
+            max_request_tokens = None
+        else:
+            max_request_tokens = defaults.max_request_tokens or DEFAULT_DECISION_MODEL_MAX_REQUEST_TOKENS
+        # Checked here, not on the first request: a ceiling no request fits, or a cap no
+        # request gets through, would otherwise surface as every decision failing.
+        if self.decision_model_timeout <= 0:
+            raise ValueError(f"{ENV_DECISION_MODEL_TIMEOUT} must be positive, not {self.decision_model_timeout}")
+        if self.decision_model_max_concurrent < 1:
+            raise ValueError(
+                f"{ENV_DECISION_MODEL_MAX_CONCURRENT} must be at least 1, not {self.decision_model_max_concurrent}"
+            )
+        if max_request_tokens is not None and max_request_tokens < MIN_DECISION_MODEL_MAX_REQUEST_TOKENS:
+            raise ValueError(
+                f"{ENV_DECISION_MODEL_MAX_REQUEST_TOKENS} must be at least {MIN_DECISION_MODEL_MAX_REQUEST_TOKENS}, "
+                f"not {max_request_tokens}"
+            )
+
+        def required(value: str | None, env_setting: str) -> str:
+            if not value:
+                raise ValueError(
+                    f"HINDSIGHT_API_DECISION_MODEL_{env_setting} (or {_decision_model_env(operation, env_setting)}) "
+                    f"is required when the {operation} decision model provider is {provider!r}"
+                )
+            return value
+
+        # The endpoint's model, not the provider, decides the vocabulary: a System One
+        # endpoint serving another model than Jev sets it.
+        tokenizer = self.decision_model_tokenizer or defaults.tokenizer
+        if tokenizer is not None:
+            from .engine.token_encoding import check_encoding
+
+            try:
+                check_encoding(tokenizer)
+            except ValueError as err:
+                raise ValueError(f"{ENV_DECISION_MODEL_TOKENIZER}: {err}") from err
+        api_key = setting("api_key")
+        if not api_key and provider == "hindsight":
+            # Imported here: cloud_auth pulls in aiohttp's server, which only this provider needs.
+            from .engine.providers.cloud_auth import saved_api_key
+
+            api_key = saved_api_key()
+            if not api_key:
+                raise ValueError(
+                    "The hindsight decision model needs a key: run `hindsight-admin cloud login`, "
+                    f"or set HINDSIGHT_API_DECISION_MODEL_API_KEY (or {_decision_model_env(operation, 'API_KEY')})"
+                )
+        return DecisionModelConfig(
+            provider=provider,
+            api_key=required(api_key, "API_KEY"),
+            model=setting("model") or defaults.model,
+            base_url=required(base_url, "BASE_URL"),
+            timeout=self.decision_model_timeout,
+            max_concurrent=self.decision_model_max_concurrent,
+            max_request_tokens=max_request_tokens,
+            tokenizer=tokenizer,
+            vision=self.decision_model_vision,
+        )
+
     def log_config(self) -> None:
         """Log the current configuration (without sensitive values)."""
         logger.info(f"Database: {mask_network_location(self.database_url)} (schema: {self.database_schema})")
@@ -5406,7 +6757,22 @@ class HindsightConfig:
             refresh_model = self.mental_model_refresh_llm_model or self.reflect_llm_model or self.llm_model
             logger.info(f"LLM (mental model refresh): provider={refresh_provider}, model={refresh_model}")
         logger.info(f"Embeddings: provider={self.embeddings_provider}")
-        logger.info(f"Reranker: provider={self.reranker_provider}")
+        if self.query_embeddings is not None:
+            logger.info(f"Embeddings (query): provider={self.query_embeddings.embeddings_provider}")
+        if self.passage_embeddings is not None:
+            logger.info(f"Embeddings (passage): provider={self.passage_embeddings.embeddings_provider}")
+        if self.decision_model_config("recall") is not None:
+            logger.info("Reranker: replaced by the decision model in recall")
+        else:
+            logger.info(f"Reranker: provider={self.reranker_provider}")
+        from ._thread_limits import native_thread_summary
+
+        logger.info(native_thread_summary())
+        for operation in DECISION_MODEL_OPERATIONS:
+            if decision_model := self.decision_model_config(operation):
+                logger.info(
+                    f"Decision model ({operation}): provider={decision_model.provider}, model={decision_model.model}"
+                )
         logger.info(f"Graph retriever: {self.graph_retriever}")
 
 

@@ -11,23 +11,20 @@ is set, in which case they are written to ``observations.json``.
 from __future__ import annotations
 
 import base64
-import io
 import json
 import logging
-import zipfile
 from collections.abc import AsyncIterator, Iterator
-from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime
 from decimal import Decimal
 from typing import Any
 from uuid import UUID
 
-import anyio.to_thread
 import pydantic_core
 
-from ..db_utils import acquire_with_retry
+from ..db_utils import as_connection, iter_keyset_pages
 from ..metadata_utils import as_string_metadata
+from ..retain.bank_utils import bank_exists_on_conn
 from ..schema import fq_table
 from .schema import (
     ATTACHMENT_TABLES,
@@ -41,12 +38,13 @@ from .schema import (
     TransferChunk,
     TransferDocument,
     TransferFact,
-    TransferKnowledgePage,
     TransferManifest,
     TransferObservation,
     TransferObservationSource,
+    TransferPage,
     TransferScope,
     TransferScopeManifest,
+    standalone_mental_models,
 )
 from .stream_archive import ZipStreamer
 
@@ -88,7 +86,7 @@ _REPLAYED_TABLES = frozenset(
 #: given. Carried with ``bank_config``.
 _CONFIG_ROW_TABLES = ("banks", "directives", "webhooks")
 #: What the bank has *synthesized from its own memories* — mental models, and
-#: (as typed rows elsewhere) the knowledge-page tree over them. These are carried
+#: (as typed rows elsewhere) the page tree over them. These are carried
 #: with ``data``, not with the configuration: a mental model is a reading of the
 #: bank's facts, and its ``based_on`` evidence points straight at them, so it
 #: belongs with the memories it was derived from rather than with the settings.
@@ -97,7 +95,7 @@ _BANK_ROW_TABLES = (*_CONFIG_ROW_TABLES, *_SYNTHESIZED_ROW_TABLES)
 # Bank-scoped child-history carried verbatim. Unlike observations, mental models
 # keep their (id, bank_id) across export/import, so their refresh history can be
 # re-attached. The surrogate ``id`` is dropped on dump so the target reassigns it
-# (see _dump_history_rows); restored after its parent table (mental_models).
+# (see _iter_history_row_pages); restored after its parent table (mental_models).
 # Operational history — only carried with scope.history.
 # Carried under ``scope.data`` as verbatim rows under ``data/``, alongside the
 # attachment rows (whose bytes ride in ``blobs/``). These are keyed by globally
@@ -120,6 +118,14 @@ _SKIP_TABLES = frozenset(
         # instance, and failing the alias-vs-bank check on another. Add them to the
         # target deliberately, once it is the bank you mean to route to.
         "bank_aliases",
+        # Knowledge-bank documents, passages and vectors belong to banks of kind 'knowledge',
+        # never to a memory bank being exported; a memory bank only names the knowledge banks
+        # it links (bank config `knowledge_banks`), and that travels with its config.
+        "kb_documents",
+        "kb_passages",
+        "kb_passage_vectors",
+        "kb_staged_passages",
+        "kb_staged_passage_vectors",
     }
 )
 # Derived columns dropped from carried rows so the target regenerates them with
@@ -218,21 +224,6 @@ def _resolve_memories(memories: Any) -> Any:
         from ..memories.postgres import PostgresMemories
 
         return PostgresMemories({})
-
-
-@asynccontextmanager
-async def _as_connection(conn_or_backend: Any) -> AsyncIterator[Any]:
-    """A connection for one read: the caller's own, or a short-lived one from a pool.
-
-    The admin CLI hands the export its single raw connection; the engine hands it
-    the backend, so each read borrows a connection and returns it before the
-    archive bytes it produced are streamed on.
-    """
-    if hasattr(conn_or_backend, "acquire"):
-        async with acquire_with_retry(conn_or_backend) as conn:
-            yield conn
-    else:
-        yield conn_or_backend
 
 
 @dataclass
@@ -340,16 +331,16 @@ async def stream_export_documents(
 
     observations: list[TransferObservation] = []
     if include_observations:
-        async with _as_connection(backend) as conn:
+        async with as_connection(backend) as conn:
             observations = await memories.load_transfer_observations(
                 conn=conn, fq_table=fq_table, bank_id=bank_id, unit_index=tally.unit_index
             )
     mental_models: list[dict] = []
-    knowledge_pages: list[TransferKnowledgePage] = []
+    knowledge_pages: list[TransferPage] = []
     if include_knowledge_base:
-        async with _as_connection(backend) as conn:
+        async with as_connection(backend) as conn:
             mental_models = await _dump_bank_rows(conn, "mental_models", bank_id)
-            knowledge_pages = await _load_knowledge_pages(conn, bank_id)
+            knowledge_pages = await _load_pages(conn, bank_id)
 
     if observations:
         async for chunk in streamer.write_file_bytes("observations.json", pydantic_core.to_json(observations)):
@@ -369,7 +360,7 @@ async def stream_export_documents(
         document_count=tally.count,
         fact_count=tally.facts,
         observation_count=len(observations),
-        mental_model_count=len(mental_models),
+        mental_model_count=len(standalone_mental_models(mental_models, knowledge_pages)),
         knowledge_page_count=len(knowledge_pages),
     )
     async for chunk in streamer.write_file_bytes("manifest.json", pydantic_core.to_json(manifest, indent=2)):
@@ -428,18 +419,61 @@ def _row_json_default(obj: Any) -> Any:
     raise TypeError(f"Object of type {type(obj).__name__} is not JSON serializable")
 
 
+# The key each table dumped by _dump_bank_rows is ordered by (its primary key
+# within a bank). Without an ORDER BY the rows come back in heap order, which
+# moves whenever a row is updated (e.g. a mental model refresh), so two exports
+# of an unchanged bank could differ (#5998). The paged history tables are
+# already read in key order (_PAGED_ROW_KEYS). A table missing here fails
+# loudly rather than silently exporting in arbitrary order.
+_DUMP_ORDER_BY = {
+    "banks": "bank_id",
+    "directives": "id",
+    "webhooks": "id",
+    "mental_models": "id",
+}
+
+
 async def _dump_bank_rows(conn: Any, table: str, bank_id: str) -> list[dict]:
     """Dump all rows of a bank-scoped table as JSON-ready dicts (derived columns stripped).
 
     Embedding/search-vector columns are omitted so the target instance
     regenerates them with its own model/backend on import.
     """
-    rows = await conn.fetch(f"SELECT * FROM {fq_table(table)} WHERE bank_id = $1", bank_id)
+    rows = await conn.fetch(
+        f"SELECT * FROM {fq_table(table)} WHERE bank_id = $1 ORDER BY {_DUMP_ORDER_BY[table]}", bank_id
+    )
     return [{k: v for k, v in dict(row).items() if k not in _DERIVED_COLUMNS} for row in rows]
 
 
-async def _load_knowledge_pages(conn: Any, bank_id: str) -> list[TransferKnowledgePage]:
-    """Load the knowledge-base tree (folders + pages) as typed rows.
+# The tables that grow with a bank's activity rather than its configuration, and the key — unique
+# within a bank — each is paged by on export. The operation log alone can hold millions of rows,
+# each with its task payload; reading one whole OOM-killed the API on a large bank (#5737).
+_PAGED_ROW_KEYS = {
+    "async_operations": "operation_id",
+    "graph_maintenance_queue": "unit_id",
+    "audit_log": "id",
+    "llm_requests": "id",
+    # Every refresh stores a full snapshot of the model: megabytes a row, gigabytes a bank (#6259).
+    "mental_model_history": "id",
+}
+#: Rows per page. Small, because one operation row carries its whole task payload.
+_ROW_PAGE = 100
+
+
+async def _iter_bank_row_pages(conn_or_backend: Any, table: str, bank_id: str) -> AsyncIterator[list[dict]]:
+    """A paged table's rows, derived columns stripped, ``_ROW_PAGE`` at a time in key order."""
+    async for rows in iter_keyset_pages(
+        conn_or_backend,
+        f"SELECT * FROM {fq_table(table)} WHERE bank_id = $1",
+        [bank_id],
+        key=_PAGED_ROW_KEYS[table],
+        page_size=_ROW_PAGE,
+    ):
+        yield [{k: v for k, v in dict(row).items() if k not in _DERIVED_COLUMNS} for row in rows]
+
+
+async def _load_pages(conn: Any, bank_id: str) -> list[TransferPage]:
+    """Load the page tree (folders + pages) as typed rows.
 
     Ordered parents-before-children (root folders first) via a recursive walk of
     ``parent_id`` so the archive is deterministic and import can insert in list
@@ -464,7 +498,7 @@ async def _load_knowledge_pages(conn: Any, bank_id: str) -> list[TransferKnowled
         bank_id,
     )
     return [
-        TransferKnowledgePage(
+        TransferPage(
             id=row["id"],
             parent_id=row["parent_id"],
             kind=row["kind"],
@@ -479,19 +513,21 @@ async def _load_knowledge_pages(conn: Any, bank_id: str) -> list[TransferKnowled
     ]
 
 
-async def _dump_history_rows(conn: Any, table: str, bank_id: str) -> list[dict]:
-    """Dump a bank-scoped child-history table for carrying across instances.
+async def _iter_history_row_pages(conn_or_backend: Any, table: str, bank_id: str) -> AsyncIterator[list[dict]]:
+    """A carried child-history table's rows, a page at a time, oldest first.
 
     Drops the surrogate ``id`` so the target reassigns it from its own IDENTITY
     sequence (carrying explicit ids would leave the sequence un-advanced and
-    collide with later writes). Ordered oldest-first so the reassigned ids keep
-    the same chronological tie-break order the read path relies on.
+    collide with later writes). Paged in ``id`` order — the order rows were
+    written — so the reassigned ids keep the chronological tie-break order the
+    read path relies on.
     """
-    rows = await conn.fetch(
-        f"SELECT * FROM {fq_table(table)} WHERE bank_id = $1 ORDER BY changed_at, id",
-        bank_id,
-    )
-    return [{k: v for k, v in dict(row).items() if k not in _DERIVED_COLUMNS and k != "id"} for row in rows]
+    async for rows in _iter_bank_row_pages(conn_or_backend, table, bank_id):
+        yield [{k: v for k, v in row.items() if k != "id"} for row in rows]
+
+
+class BankNotFoundError(LookupError):
+    """The bank to export has no row: a typo'd id or the wrong instance, not an empty bank."""
 
 
 async def stream_export_bank(
@@ -506,14 +542,16 @@ async def stream_export_bank(
 ) -> AsyncIterator[bytes]:
     """Stream a whole bank as the chunks of a portable ZIP archive (no embeddings).
 
-    ``scope`` decides what travels — see :class:`TransferScope`. Writes the same
-    entries as :func:`load_bank_export` + :func:`build_bank_archive` (the clone
-    path); ``test_streamed_bank_archive_matches_the_built_one`` holds the two to it.
+    ``scope`` decides what travels — see :class:`TransferScope`. The one way a
+    whole bank is read: the export endpoint, the admin CLI and the clone all go
+    through here.
 
-    Memory: documents are read ``batch_size`` at a time and attachment bytes are
-    streamed from file storage, so neither is ever held whole. The index of every
-    fact, the observations, the operation log and the other bank-level sections are
-    still loaded in full before they are written, so memory grows with those.
+    Memory: documents are read ``batch_size`` at a time, attachment bytes are
+    streamed from file storage, and the operation log, the maintenance queues, the
+    curation archive, the history tables and the mental-model history are read and
+    written a page at a time, so none is ever held whole (#5737, #6259). The index
+    of every fact, the observations and the bank's own rows (config, mental models,
+    pages) are still loaded in full before they are written.
 
     Consistency: ``conn_or_backend`` is either one connection (the admin CLI, which
     owns it) or a backend that each read borrows a connection from and returns —
@@ -522,24 +560,51 @@ async def stream_export_bank(
     The price is that a bank written to during the export is read at several
     points in time: observations are filtered to the facts that were exported,
     but a mental model can cite a document that arrived after the documents were
-    read. The clone path reads inside one transaction instead, because it copies
-    a live bank and never leaves the process.
+    read. The clone takes the same reads: it once read under one transaction
+    instead, which on a large bank stayed open until a pooler cut it (#6666) and,
+    at READ COMMITTED, never gave a single snapshot anyway.
+
+    Raises :class:`BankNotFoundError` before the first chunk when the bank has no
+    row, so a caller writing the stream to a file never gets an archive for it.
     """
+    # A missing bank would otherwise export as a well-formed, empty archive that an
+    # operator only finds out is useless at restore time (#6776).
+    async with as_connection(conn_or_backend) as conn:
+        if not await bank_exists_on_conn(conn, bank_id):
+            raise BankNotFoundError(f"Bank '{bank_id}' not found")
     scope = scope or TransferScope()
     memories = _resolve_memories(memories)
     streamer = ZipStreamer()
     tally = _DocumentTally()
     observations: list[TransferObservation] = []
     attachments: list[TransferAttachment] = []
-    operational_rows: dict[str, list[dict]] = {}
-    invalidated_rows: list[dict] = []
-    knowledge_pages: list[TransferKnowledgePage] = []
+    # Rows written per entry by `write_row_pages`, for the manifest.
+    row_counts: dict[str, int] = {}
+    knowledge_pages: list[TransferPage] = []
     bank_rows: dict[str, list[dict]] = {}
 
     async def write_rows(entry: str, rows: list[dict]) -> AsyncIterator[bytes]:
         async for chunk in streamer.write_file_bytes(
             entry, json.dumps(rows, default=_row_json_default).encode("utf-8")
         ):
+            yield chunk
+
+    async def write_row_pages(entry: str, pages: AsyncIterator[list[dict]]) -> AsyncIterator[bytes]:
+        """Write a JSON array one page of rows at a time, so the entry is never encoded whole."""
+
+        async def encoded() -> AsyncIterator[bytes]:
+            yield b"["
+            separator = b""
+            async for rows in pages:
+                if not rows:  # a page can filter down to nothing, and "[, …]" is not JSON
+                    continue
+                yield separator + json.dumps(rows, default=_row_json_default)[1:-1].encode("utf-8")
+                separator = b", "
+                row_counts[entry] = row_counts.get(entry, 0) + len(rows)
+            yield b"]"
+
+        # Row tables grow without bound (history/llm_requests passes 4 GB on busy banks, #6745).
+        async for chunk in streamer.write_file_chunks(entry, encoded(), zip64=True):
             yield chunk
 
     if scope.data:
@@ -557,7 +622,7 @@ async def stream_export_bank(
             tally=tally,
         ):
             yield chunk
-        async with _as_connection(conn_or_backend) as conn:
+        async with as_connection(conn_or_backend) as conn:
             observations = await memories.load_transfer_observations(
                 conn=conn, fq_table=fq_table, bank_id=bank_id, unit_index=tally.unit_index
             )
@@ -568,34 +633,46 @@ async def stream_export_bank(
         async for chunk in _stream_attachments(streamer, conn_or_backend, bank_id, file_storage, attachments):
             yield chunk
 
-        async with _as_connection(conn_or_backend) as conn:
-            operational_rows = await _dump_operational_rows(conn, bank_id, memories)
-            invalidated_rows = await _dump_invalidated_units(conn, bank_id, memories)
-        for table, rows in operational_rows.items():
-            async for chunk in write_rows(f"data/{table}.json", rows):
+        # Lazy: each table is read only as its entry is written.
+        data_sections = {
+            "data/async_operations.json": _iter_bank_row_pages(conn_or_backend, "async_operations", bank_id),
+            # Keyed by units the import regenerates: each row's `unit_id` stays the source id,
+            # which the importer maps to the replayed unit (a row whose unit did not come back
+            # is dropped there).
+            "data/graph_maintenance_queue.json": _iter_bank_row_pages(
+                conn_or_backend, "graph_maintenance_queue", bank_id
+            ),
+            "data/entity_maintenance_queue.json": memories.iter_entity_maintenance_queue(
+                backend=conn_or_backend, fq_table=fq_table, bank_id=bank_id, page_size=_ROW_PAGE
+            ),
+            "data/invalidated_memory_units.json": _iter_invalidated_units(conn_or_backend, bank_id, memories),
+        }
+        for entry, row_pages in data_sections.items():
+            async for chunk in write_row_pages(entry, row_pages):
                 yield chunk
-        async for chunk in write_rows("data/invalidated_memory_units.json", invalidated_rows):
-            yield chunk
 
         # Synthesized knowledge travels with the memories it was synthesized from:
         # a mental model reads the bank's facts and cites them by id, and a
-        # knowledge page is a view over a mental model.
-        async with _as_connection(conn_or_backend) as conn:
+        # page is a view over a mental model.
+        async with as_connection(conn_or_backend) as conn:
             for table in _SYNTHESIZED_ROW_TABLES:
                 bank_rows[table] = await _dump_bank_rows(conn, table, bank_id)
-            for table in CARRIED_HISTORY_TABLES:
-                bank_rows[table] = await _dump_history_rows(conn, table, bank_id)
-            knowledge_pages = await _load_knowledge_pages(conn, bank_id)
+            knowledge_pages = await _load_pages(conn, bank_id)
+        for table in CARRIED_HISTORY_TABLES:
+            async for chunk in write_row_pages(
+                f"{table}.json", _iter_history_row_pages(conn_or_backend, table, bank_id)
+            ):
+                yield chunk
 
     if scope.bank_config:
-        async with _as_connection(conn_or_backend) as conn:
+        async with as_connection(conn_or_backend) as conn:
             for table in _CONFIG_ROW_TABLES:
                 bank_rows[table] = await _dump_bank_rows(conn, table, bank_id)
     for table, rows in bank_rows.items():
         async for chunk in write_rows(f"{table}.json", rows):
             yield chunk
     if scope.data:
-        # Typed knowledge-page tree (parent-first). Written even when empty so the
+        # Typed page tree (parent-first). Written even when empty so the
         # importer can distinguish "no pages" from a pre-tree archive.
         pages = pydantic_core.to_json(knowledge_pages) if knowledge_pages else b"[]\n"
         async for chunk in streamer.write_file_bytes("knowledge_pages.json", pages):
@@ -603,9 +680,9 @@ async def stream_export_bank(
 
     if scope.history:
         for table in HISTORY_TABLES:
-            async with _as_connection(conn_or_backend) as conn:
-                rows = await _dump_bank_rows(conn, table, bank_id)
-            async for chunk in write_rows(f"history/{table}.json", rows):
+            async for chunk in write_row_pages(
+                f"history/{table}.json", _iter_bank_row_pages(conn_or_backend, table, bank_id)
+            ):
                 yield chunk
 
     manifest = TransferManifest(
@@ -616,15 +693,15 @@ async def stream_export_bank(
         fact_count=tally.facts,
         observation_count=len(observations),
         archive_type="bank",
-        mental_model_count=len(bank_rows.get("mental_models", [])),
+        mental_model_count=len(standalone_mental_models(bank_rows.get("mental_models", []), knowledge_pages)),
         knowledge_page_count=len(knowledge_pages),
         directive_count=len(bank_rows.get("directives", [])),
         webhook_count=len(bank_rows.get("webhooks", [])),
         includes_history=scope.history,
         scope=TransferScopeManifest(data=scope.data, bank_config=scope.bank_config, history=scope.history),
         attachment_count=len(attachments),
-        operation_count=len(operational_rows.get("async_operations", [])),
-        invalidated_memory_count=len(invalidated_rows),
+        operation_count=row_counts.get("data/async_operations.json", 0),
+        invalidated_memory_count=row_counts.get("data/invalidated_memory_units.json", 0),
         bank_rows_json_encoding=bank_rows_json_encoding,
     )
     async for chunk in streamer.write_file_bytes("manifest.json", pydantic_core.to_json(manifest, indent=2)):
@@ -633,7 +710,7 @@ async def stream_export_bank(
 
     logger.info(
         "[transfer] Exported bank %s (data=%s, bank_config=%s, history=%s): %d document(s), "
-        "%d observation(s), %d attachment(s), %d operation(s), %d mental model(s), %d knowledge page(s), "
+        "%d observation(s), %d attachment(s), %d operation(s), %d mental model(s), %d page(s), "
         "%d directive(s), %d webhook(s)",
         bank_id,
         scope.data,
@@ -642,8 +719,8 @@ async def stream_export_bank(
         tally.count,
         len(observations),
         len(attachments),
-        len(operational_rows.get("async_operations", [])),
-        len(bank_rows.get("mental_models", [])),
+        row_counts.get("data/async_operations.json", 0),
+        len(standalone_mental_models(bank_rows.get("mental_models", []), knowledge_pages)),
         len(knowledge_pages),
         len(bank_rows.get("directives", [])),
         len(bank_rows.get("webhooks", [])),
@@ -659,11 +736,12 @@ async def _stream_attachments(
 ) -> AsyncIterator[bytes]:
     """Stream each attachment's bytes into ``blobs/``, then ``attachments.json`` naming them.
 
-    Appends every carried attachment to ``exported``. Same rules as
-    :func:`_dump_attachments`: a bank with attachments and no ``file_storage``
-    raises, and an attachment whose bytes are gone is left out with a warning.
+    Appends every carried attachment to ``exported``. A bank with attachments and
+    no ``file_storage`` raises — the alternative is an archive that looks complete
+    and silently is not — and an attachment whose bytes are gone is left out with
+    a warning.
     """
-    async with _as_connection(conn_or_backend) as conn:
+    async with as_connection(conn_or_backend) as conn:
         rows = await conn.fetch(
             f"SELECT bank_id, document_id, attachment_hash, short_id, media_type, byte_size, storage_key, kind, "
             f"filename, created_at "
@@ -678,13 +756,6 @@ async def _stream_attachments(
             f"their bytes cannot be carried."
         )
     for index, row in enumerate(rows):
-        # Checked before any byte is written: the ZIP entry's 32-bit sizes can't be
-        # patched afterwards, so an entry over 4 GB would corrupt the archive.
-        if row["byte_size"] is not None and row["byte_size"] >= 0xFFFFFFFF:
-            raise OverflowError(
-                f"Attachment '{row['short_id']}' ({row['filename'] or row['storage_key']}) "
-                f"exceeds the 4 GB single-entry limit ({row['byte_size']} bytes)."
-            )
         blob = file_storage.retrieve_stream(row["storage_key"])
         # Pull the first piece before the entry is opened: a missing blob surfaces
         # here as FileNotFoundError, and once the entry header is written there is
@@ -712,7 +783,10 @@ async def _stream_attachments(
         # DEFLATE at level 0: attachments are images/PDFs that are already
         # compressed, but a deflate stream (unlike STORED) is self-terminating,
         # which sequential ZIP readers need when sizes only follow the data.
-        async for chunk in streamer.write_file_chunks(entry, rest(), compression_level=0):
+        # Zip64 is announced in the entry header, before any byte is streamed, so it is
+        # decided from the recorded size. Attachments over 4 GB used to fail the export.
+        zip64 = row["byte_size"] >= 0xFFFFFFFF
+        async for chunk in streamer.write_file_chunks(entry, rest(), compression_level=0, zip64=zip64):
             yield chunk
         exported.append(
             TransferAttachment(
@@ -761,318 +835,23 @@ async def export_bank(
     return b"".join(chunks)
 
 
-@dataclass
-class BankExportPayload:
-    """Everything a whole-bank archive is built from, already read out of the bank.
-
-    Loading and building are separate so the CPU-bound half — Pydantic JSON for
-    every document plus DEFLATE over the whole bank — can run off the event loop
-    *and* outside the read transaction. Before the split, ``export_bank`` did both
-    while the caller held an open transaction, so a large bank's compression both
-    stalled the loop and pinned a pooled connection for its duration. That was
-    harmless while the only caller was the admin CLI (its own short-lived
-    process); it stopped being harmless when the transfer and clone endpoints
-    started calling it inside the API/worker process.
-    """
-
-    bank_id: str
-    scope: TransferScope
-    bank_rows_json_encoding: BankRowsJSONEncoding = "serialized"
-    documents: list[TransferDocument] = field(default_factory=list)
-    observations: list[TransferObservation] = field(default_factory=list)
-    attachments: list[TransferAttachment] = field(default_factory=list)
-    #: archive entry name -> attachment bytes
-    blobs: dict[str, bytes] = field(default_factory=dict)
-    data_rows: dict[str, list[dict]] = field(default_factory=dict)
-    bank_rows: dict[str, list[dict]] = field(default_factory=dict)
-    knowledge_pages: list[TransferKnowledgePage] = field(default_factory=list)
-    history_rows: dict[str, list[dict]] = field(default_factory=dict)
-
-
-async def load_bank_export(
-    conn: Any,
-    bank_id: str,
-    *,
-    scope: TransferScope | None = None,
-    bank_rows_json_encoding: BankRowsJSONEncoding = "serialized",
-    memories: Any = None,
-    file_storage: Any = None,
-) -> BankExportPayload:
-    """Read everything ``scope`` asks for out of the bank, without building anything.
-
-    Every query lives here, so a caller that wants a point-in-time archive wraps
-    only this call in a transaction and lets the connection go before handing the
-    payload to :func:`build_bank_archive`.
-    """
-    scope = scope or TransferScope()
-    memories = _resolve_memories(memories)
-    documents: list[TransferDocument] = []
-    observations: list[TransferObservation] = []
-    attachments: list[TransferAttachment] = []
-    blobs: dict[str, bytes] = {}
-    data_rows: dict[str, list[dict]] = {}
-
-    if scope.data:
-        # Whole-bank export always carries observations (they're bank-level state)
-        # and, with them, the per-fact consolidation lifecycle so the target restores
-        # exact eligibility instead of re-consolidating historical facts (#2965).
-        #
-        # Only the memories move to the store. Everything below — bank config, mental models,
-        # directives, webhooks, knowledge pages, the history tails — lives in Postgres for every
-        # deployment, so `conn` stays the source for all of it.
-        loaded = await memories.load_transfer_documents(
-            conn=conn, fq_table=fq_table, bank_id=bank_id, document_ids=None, include_lifecycle=True
-        )
-        documents = loaded.documents
-        observations = await memories.load_transfer_observations(
-            conn=conn, fq_table=fq_table, bank_id=bank_id, unit_index=loaded.unit_index
-        )
-        exported_attachments = await _dump_attachments(conn, bank_id, file_storage)
-        attachments, blobs = exported_attachments.rows, exported_attachments.blobs
-        data_rows.update(await _dump_operational_rows(conn, bank_id, memories))
-        data_rows["invalidated_memory_units"] = await _dump_invalidated_units(conn, bank_id, memories)
-
-    bank_rows: dict[str, list[dict]] = {}
-    knowledge_pages: list[TransferKnowledgePage] = []
-    if scope.data:
-        # Synthesized knowledge travels with the memories it was synthesized from:
-        # a mental model reads the bank's facts and cites them by id, and a
-        # knowledge page is a view over a mental model.
-        for table in _SYNTHESIZED_ROW_TABLES:
-            bank_rows[table] = await _dump_bank_rows(conn, table, bank_id)
-        for table in CARRIED_HISTORY_TABLES:
-            bank_rows[table] = await _dump_history_rows(conn, table, bank_id)
-        knowledge_pages = await _load_knowledge_pages(conn, bank_id)
-    if scope.bank_config:
-        for table in _CONFIG_ROW_TABLES:
-            bank_rows[table] = await _dump_bank_rows(conn, table, bank_id)
-
-    history_rows: dict[str, list[dict]] = {}
-    if scope.history:
-        history_rows = {table: await _dump_bank_rows(conn, table, bank_id) for table in HISTORY_TABLES}
-
-    return BankExportPayload(
-        bank_id=bank_id,
-        scope=scope,
-        bank_rows_json_encoding=bank_rows_json_encoding,
-        documents=documents,
-        observations=observations,
-        attachments=attachments,
-        blobs=blobs,
-        data_rows=data_rows,
-        bank_rows=bank_rows,
-        knowledge_pages=knowledge_pages,
-        history_rows=history_rows,
-    )
-
-
-async def build_bank_archive(payload: BankExportPayload) -> bytes:
-    """Serialise a loaded bank into its ZIP archive, off the event loop.
-
-    Needs no database connection — everything it writes is already in ``payload``
-    — which is the point: the caller's read transaction is closed by the time the
-    compression starts. Mirrors what the document export does for the same reason
-    (issue #3321).
-    """
-    archive_bytes = await anyio.to_thread.run_sync(_build_bank_archive_bytes, payload)
-    scope = payload.scope
-    logger.info(
-        "[transfer] Exported bank %s (data=%s, bank_config=%s, history=%s): %d document(s), "
-        "%d observation(s), %d attachment(s), %d operation(s), %d mental model(s), %d knowledge page(s), "
-        "%d directive(s), %d webhook(s), %d byte(s)",
-        payload.bank_id,
-        scope.data,
-        scope.bank_config,
-        scope.history,
-        len(payload.documents),
-        len(payload.observations),
-        len(payload.attachments),
-        len(payload.data_rows.get("async_operations", [])),
-        len(payload.bank_rows.get("mental_models", [])),
-        len(payload.knowledge_pages),
-        len(payload.bank_rows.get("directives", [])),
-        len(payload.bank_rows.get("webhooks", [])),
-        len(archive_bytes),
-    )
-    return archive_bytes
-
-
-def _build_bank_archive_bytes(payload: BankExportPayload) -> bytes:
-    """Assemble the whole-bank ZIP. Pure CPU, no I/O — runs in a worker thread."""
-    bank_id = payload.bank_id
-    scope = payload.scope
-    documents = payload.documents
-    observations = payload.observations
-    attachments = payload.attachments
-    blobs = payload.blobs
-    data_rows = payload.data_rows
-    bank_rows = payload.bank_rows
-    knowledge_pages = payload.knowledge_pages
-    history_rows = payload.history_rows
-    bank_rows_json_encoding = payload.bank_rows_json_encoding
-
-    archive = io.BytesIO()
-    fact_total = 0
-    with zipfile.ZipFile(archive, "w", zipfile.ZIP_DEFLATED) as zf:
-        for index, document in enumerate(documents):
-            fact_total += len(document.facts)
-            zf.writestr(f"documents/{index:06d}.json", document.model_dump_json(indent=2, exclude_none=False))
-
-        if observations:
-            section = "[\n" + ",\n".join(o.model_dump_json(indent=2) for o in observations) + "\n]\n"
-            zf.writestr("observations.json", section)
-
-        if attachments:
-            section = "[\n" + ",\n".join(a.model_dump_json(indent=2) for a in attachments) + "\n]\n"
-            zf.writestr("attachments.json", section)
-            for entry, data in blobs.items():
-                # Stored, not deflated: attachment bytes are images/PDFs that are
-                # already compressed, so DEFLATE would burn CPU for nothing.
-                zf.writestr(zipfile.ZipInfo(entry), data, compress_type=zipfile.ZIP_STORED)
-
-        for table, rows in data_rows.items():
-            zf.writestr(f"data/{table}.json", json.dumps(rows, indent=2, default=_row_json_default))
-
-        for table, rows in bank_rows.items():
-            zf.writestr(f"{table}.json", json.dumps(rows, indent=2, default=_row_json_default))
-        # Typed knowledge-page tree (parent-first). Written even when empty so the
-        # importer can distinguish "no pages" from a pre-tree archive.
-        if scope.data:
-            zf.writestr(
-                "knowledge_pages.json",
-                "[\n" + ",\n".join(p.model_dump_json(indent=2) for p in knowledge_pages) + "\n]\n"
-                if knowledge_pages
-                else "[]\n",
-            )
-        for table, rows in history_rows.items():
-            zf.writestr(f"history/{table}.json", json.dumps(rows, indent=2, default=_row_json_default))
-
-        manifest = TransferManifest(
-            schema_version=SCHEMA_VERSION,
-            source_bank_id=bank_id,
-            exported_at=datetime.now(UTC),
-            document_count=len(documents),
-            fact_count=fact_total,
-            observation_count=len(observations),
-            archive_type="bank",
-            mental_model_count=len(bank_rows.get("mental_models", [])),
-            knowledge_page_count=len(knowledge_pages),
-            directive_count=len(bank_rows.get("directives", [])),
-            webhook_count=len(bank_rows.get("webhooks", [])),
-            includes_history=scope.history,
-            scope=TransferScopeManifest(data=scope.data, bank_config=scope.bank_config, history=scope.history),
-            attachment_count=len(attachments),
-            operation_count=len(data_rows.get("async_operations", [])),
-            invalidated_memory_count=len(data_rows.get("invalidated_memory_units", [])),
-            bank_rows_json_encoding=bank_rows_json_encoding,
-        )
-        zf.writestr("manifest.json", manifest.model_dump_json(indent=2))
-
-    return archive.getvalue()
-
-
-@dataclass
-class _ExportedAttachments:
-    """Attachment rows paired with the archive entries carrying their bytes."""
-
-    rows: list[TransferAttachment] = field(default_factory=list)
-    #: archive entry name -> the bytes written under it
-    blobs: dict[str, bytes] = field(default_factory=dict)
-
-
-async def _dump_attachments(conn: Any, bank_id: str, file_storage: Any) -> _ExportedAttachments:
-    """Attachment rows plus their bytes, read out of file storage.
-
-    The bytes are the point: ``attachments`` rows only name a storage key, and a
-    target instance has neither that key nor the blob behind it. Without the
-    bytes an imported bank keeps facts extracted *from* an attachment while the
-    attachment itself resolves to nothing.
-
-    Raises when a bank has attachments and no ``file_storage`` was supplied — the
-    alternative is an archive that looks complete and silently is not.
-    """
-    rows = await conn.fetch(
-        f"SELECT bank_id, document_id, attachment_hash, short_id, media_type, byte_size, storage_key, kind, "
-        f"filename, created_at "
-        f"FROM {fq_table('attachments')} WHERE bank_id = $1 ORDER BY document_id, attachment_hash",
-        bank_id,
-    )
-    if not rows:
-        return _ExportedAttachments()
-    if file_storage is None:
-        raise ValueError(
-            f"Bank '{bank_id}' has {len(rows)} attachment(s) but no file storage was supplied to the export; "
-            f"their bytes cannot be carried."
-        )
-    attachments: list[TransferAttachment] = []
-    blobs: dict[str, bytes] = {}
-    for index, row in enumerate(rows):
-        entry = f"blobs/{index:06d}.bin"
-        try:
-            data = await file_storage.retrieve(row["storage_key"])
-        except FileNotFoundError:
-            # The row outlived its blob (an interrupted reclaim, a storage
-            # migration). Carrying the row alone reproduces the dangling state on
-            # the target, so drop it: the facts keep their text either way.
-            # (This used to test for a `None` return, which no backend gives — a
-            # missing blob raised and failed the whole export instead.)
-            logger.warning(
-                "[transfer] Attachment %s of bank %s has no bytes at %s; not carried",
-                row["short_id"],
-                bank_id,
-                row["storage_key"],
-            )
-            continue
-        blobs[entry] = bytes(data)
-        attachments.append(
-            TransferAttachment(
-                bank_id=row["bank_id"],
-                document_id=row["document_id"],
-                attachment_hash=row["attachment_hash"],
-                short_id=row["short_id"],
-                media_type=row["media_type"],
-                byte_size=row["byte_size"],
-                kind=row["kind"],
-                filename=row["filename"],
-                created_at=row["created_at"],
-                entry=entry,
-            )
-        )
-    return _ExportedAttachments(rows=attachments, blobs=blobs)
-
-
-async def _dump_operational_rows(conn: Any, bank_id: str, memories: Any) -> dict[str, list[dict]]:
-    """Dump the operations log and the maintenance queues.
-
-    The queues are keyed by ids the import regenerates, so each row is annotated
-    with what the target can resolve it by: a unit's ``unit_id`` survives as the
-    source id the importer maps, and an entity is named rather than numbered
-    (entities are re-resolved by canonical name on the target).
-    """
-    rows: dict[str, list[dict]] = {}
-    rows["async_operations"] = await _dump_bank_rows(conn, "async_operations", bank_id)
-    rows["graph_maintenance_queue"] = await _dump_bank_rows(conn, "graph_maintenance_queue", bank_id)
-    rows["entity_maintenance_queue"] = await memories.dump_entity_maintenance_queue(
-        conn=conn, fq_table=fq_table, bank_id=bank_id
-    )
-    return rows
-
-
-async def _dump_invalidated_units(conn: Any, bank_id: str, memories: Any) -> list[dict]:
-    """The curation archive (facts a user invalidated but can still revert), from the store that holds it.
+async def _iter_invalidated_units(conn_or_backend: Any, bank_id: str, memories: Any) -> AsyncIterator[list[dict]]:
+    """The curation archive (facts a user invalidated but can still revert), by page, from the store that holds it.
 
     A store that cannot list its archive exports without it, loudly: the archive used to be read
     from a SQL table a store-owned bank leaves empty, so the export silently carried none (#4969).
     """
     try:
-        return await memories.dump_archived_memories(conn=conn, fq_table=fq_table, bank_id=bank_id)
+        async for page in memories.iter_archived_memories(
+            backend=conn_or_backend, fq_table=fq_table, bank_id=bank_id, page_size=_ROW_PAGE
+        ):
+            yield page
     except NotImplementedError:
         logger.warning(
             "[transfer] The memories store cannot list archived memories; bank %s is exported without "
             "its curation archive",
             bank_id,
         )
-        return []
 
 
 # One page of a store scan/listing. Export is a bulk operation and the store pages server-side,
@@ -1119,7 +898,9 @@ async def _load_documents_from_store(
         return _LoadedExport()
 
     selected_ids = [it["id"] for it in doc_items]
-    loaded = await _load_facts_from_store(memories, bank_id, selected_ids, include_lifecycle=include_lifecycle)
+    loaded = await _load_facts_from_store(
+        memories, bank_id, selected_ids, include_lifecycle=include_lifecycle, whole_bank=wanted is None
+    )
     await _attach_entities_from_store(memories, bank_id, loaded)
     _attach_causal_relations_from_store(loaded)
 
@@ -1142,8 +923,10 @@ async def _load_documents_from_store(
     return _LoadedExport(documents=documents, unit_index=loaded.unit_index)
 
 
-async def _scan_all_memories(memories: Any, bank_id: str, fact_types: list[str] | None) -> list[Any]:
-    """Every memory of the given fact types, walked to exhaustion."""
+async def _scan_all_memories(
+    memories: Any, bank_id: str, fact_types: list[str] | None, document_id: str | None = None
+) -> list[Any]:
+    """Every memory of the given fact types (of one document, when named), walked to exhaustion."""
     out: list[Any] = []
     token = ""
     while True:
@@ -1152,6 +935,7 @@ async def _scan_all_memories(memories: Any, bank_id: str, fact_types: list[str] 
             fq_table=None,
             bank_id=bank_id,
             fact_types=fact_types,
+            document_id=document_id,
             limit=_STORE_PAGE,
             page_token=token,
             include_edges=True,
@@ -1163,13 +947,19 @@ async def _scan_all_memories(memories: Any, bank_id: str, fact_types: list[str] 
 
 
 async def _load_facts_from_store(
-    memories: Any, bank_id: str, doc_ids: list[str], include_lifecycle: bool = False
+    memories: Any, bank_id: str, doc_ids: list[str], include_lifecycle: bool = False, whole_bank: bool = True
 ) -> _LoadedFacts:
-    """Non-observation facts grouped by document, ordered the way the SQL loader orders them."""
-    wanted = set(doc_ids)
-    stored = [
-        m for m in await _scan_all_memories(memories, bank_id, list(_EXPORTED_FACT_TYPES)) if m.document_id in wanted
-    ]
+    """Non-observation facts grouped by document, ordered the way the SQL loader orders them.
+
+    ``whole_bank`` is False when the caller picked the documents: those are then read one document
+    at a time, a scan a store can answer from the document alone, rather than by walking every
+    memory of the bank to keep the few that belong to them."""
+    fact_types = list(_EXPORTED_FACT_TYPES)
+    if whole_bank:
+        wanted = set(doc_ids)
+        stored = [m for m in await _scan_all_memories(memories, bank_id, fact_types) if m.document_id in wanted]
+    else:
+        stored = [m for d in doc_ids for m in await _scan_all_memories(memories, bank_id, fact_types, document_id=d)]
     stored.sort(key=lambda m: (m.document_id, m.created_at or datetime.min.replace(tzinfo=UTC), m.unit_id))
 
     loaded = _LoadedFacts()
@@ -1179,6 +969,8 @@ async def _load_facts_from_store(
         bucket.append(
             TransferFact(
                 text=memory.text,
+                # Carried so an import can point mental-model evidence at the fact's new id.
+                source_id=str(memory.unit_id),
                 fact_type=memory.fact_type,
                 context=memory.context,
                 event_date=memory.event_date,

@@ -58,7 +58,8 @@ COPY hindsight-embed/pyproject.toml ./hindsight-embed/
 RUN ln -s api hindsight-api-slim
 
 # Sync dependencies using appropriate extras based on INCLUDE_LOCAL_MODELS
-# local-ml: torch, sentence-transformers, transformers, einops, flashrank (mlx is macOS arm64 only)
+# local-ml: torch, sentence-transformers, transformers, einops, flashrank, av (PyAV: knowledge-bank
+# audio/video, with its own ffmpeg libraries) (mlx is macOS arm64 only)
 # embedded-db: pg0-embedded (always included for embedded PostgreSQL support)
 # ONNX Runtime embeddings are intentionally not bundled into the official
 # standalone image; install the local-onnx extra in custom images when needed.
@@ -102,26 +103,42 @@ RUN npm ci --ignore-scripts -w @vectorize-io/hindsight-client \
 # =============================================================================
 FROM node:24-slim AS cp-builder
 
-# Create directory structure matching the monorepo layout
-# This is required because build:standalone script expects .next/standalone/memory-poc/hindsight-control-plane
+# Mirror the monorepo layout under /app/memory-poc: next.config sets the
+# monorepo root to the control plane's parent directory.
+WORKDIR /app/memory-poc
+
+# Install from the root lockfile so the image gets exactly the pinned versions
+# and the root package.json overrides (security pins). The lockfile records the
+# linux glibc/musl native bindings for lightningcss and tailwind oxide, so
+# `npm ci` picks the right one for the build platform.
+# --ignore-scripts skips the root `prepare` git-hooks setup.
+# Previously this stage ran `npm install` on the control plane's package.json
+# alone, to get those native bindings. That re-resolved every version on each
+# build (a fresh npm release broke CI, #5785), skipped the root overrides, and
+# installed only the glibc sharp, which the alpine cp-only image can't load.
+COPY package.json package-lock.json ./
+COPY hindsight-control-plane/package.json ./hindsight-control-plane/
+# Only the SDK manifest here, so an SDK code change doesn't rerun the install.
+COPY hindsight-clients/typescript/package.json ./hindsight-clients/typescript/
+# npm skips an optional dependency it fails to download without failing the
+# install, so a network blip can leave out a platform native binding and
+# `next build` dies with "Failed to load native binding" (#5975). Load the
+# bindings the build needs and reinstall if one is missing. (next fetches its
+# own @next/swc binary when it is missing, so it isn't listed.)
+RUN for attempt in 1 2 3; do \
+      npm ci --ignore-scripts -w @vectorize-io/hindsight-control-plane \
+      && node -e 'for (const m of ["lightningcss", "@tailwindcss/oxide"]) require(m); require(require.resolve("@swc/core", { paths: ["node_modules/next-intl"] }))' \
+      && break; \
+      [ "$attempt" -lt 3 ] || exit 1; \
+      echo "native bindings missing after npm ci, retrying ($attempt)"; \
+    done
+
+# Built SDK (the workspace symlink in node_modules points here), then the
+# Control Plane source (excluding node_modules via .dockerignore)
+COPY --from=sdk-builder /app/hindsight-clients/typescript ./hindsight-clients/typescript/
+COPY hindsight-control-plane/ ./hindsight-control-plane/
+
 WORKDIR /app/memory-poc/hindsight-control-plane
-
-# Install Control Plane dependencies
-# Only copy package.json (not package-lock.json) to ensure npm installs
-# correct platform-specific native bindings for lightningcss/tailwindcss
-COPY hindsight-control-plane/package.json ./
-# Remove the file: dependency on SDK (we'll copy it directly later)
-RUN sed -i '/"@vectorize-io\/hindsight-client":/d' package.json \
-    && npm install
-
-# Copy Control Plane source (excluding node_modules via .dockerignore)
-COPY hindsight-control-plane/ ./
-# Remove package-lock.json to avoid conflicts with installed native bindings
-# Also remove the file: dependency from package.json (restored by COPY above)
-RUN rm -f package-lock.json && sed -i '/"@vectorize-io\/hindsight-client":/d' package.json
-
-# Copy built SDK directly into node_modules (more reliable than npm link in Docker)
-COPY --from=sdk-builder /app/hindsight-clients/typescript ./node_modules/@vectorize-io/hindsight-client
 
 # Accept base path as build argument for reverse proxy deployments
 # Usage: docker build --build-arg NEXT_PUBLIC_BASE_PATH=/hindsight ...
@@ -203,9 +220,13 @@ ENV PATH="/app/api/.venv/bin:${PATH}"
 # Pre-download ML models to avoid runtime download (conditional)
 # Only runs if both PRELOAD_ML_MODELS=true AND INCLUDE_LOCAL_MODELS=true
 # Includes retry logic with exponential backoff for transient network failures
+# The knowledge banks' EmbeddingGemma 2 (~1.5 GB) is fetched with snapshot_download rather than
+# loaded: building the 740M model just to cache it would cost ~3 GB of build RAM for nothing.
 ARG PRELOAD_ML_MODELS
 ARG INCLUDE_LOCAL_MODELS
-ENV HF_HUB_DOWNLOAD_TIMEOUT=600
+# The 600s HF download timeout is set inside the python call, not as an ENV: an ENV
+# stays in the image and lets a blocked huggingface.co check at startup outlast the
+# 300s watchdog (#6494).
 RUN if [ "$PRELOAD_ML_MODELS" = "true" ] && [ "$INCLUDE_LOCAL_MODELS" = "true" ]; then \
     MAX_RETRIES=3; \
     RETRY_DELAY=10; \
@@ -217,7 +238,10 @@ from sentence_transformers import SentenceTransformer, CrossEncoder; \
 print('Downloading embedding model...'); \
 SentenceTransformer('BAAI/bge-small-en-v1.5'); \
 print('Downloading cross-encoder model...'); \
-CrossEncoder('cross-encoder/ms-marco-MiniLM-L-6-v2'); \
+CrossEncoder('hindsight-ai/hs-rerank-1'); \
+print('Downloading knowledge-bank embedding model...'); \
+from huggingface_hub import snapshot_download; \
+snapshot_download('google/embeddinggemma-2'); \
 print('Models cached successfully')" && break; \
       if [ "$i" -lt "$MAX_RETRIES" ]; then \
         echo "Attempt $i failed, retrying in ${RETRY_DELAY}s..."; \
@@ -225,7 +249,7 @@ print('Models cached successfully')" && break; \
         RETRY_DELAY=$((RETRY_DELAY * 2)); \
       fi; \
     done; \
-    if [ "$i" -eq "$MAX_RETRIES" ] && ! /app/api/.venv/bin/python -c "from sentence_transformers import SentenceTransformer; SentenceTransformer('BAAI/bge-small-en-v1.5')" 2>/dev/null; then \
+    if [ "$i" -eq "$MAX_RETRIES" ] && ! /app/api/.venv/bin/python -c "from sentence_transformers import SentenceTransformer; from huggingface_hub import snapshot_download; SentenceTransformer('BAAI/bge-small-en-v1.5'); snapshot_download('google/embeddinggemma-2', local_files_only=True)" 2>/dev/null; then \
       echo "ERROR: Failed to download models after $MAX_RETRIES attempts"; \
       exit 1; \
     fi; \
@@ -262,6 +286,9 @@ WORKDIR /app/control-plane
 COPY --from=cp-builder /app/memory-poc/hindsight-control-plane/standalone ./
 COPY --from=cp-builder /app/memory-poc/hindsight-control-plane/.next/static ./.next/static
 COPY --from=cp-builder /app/memory-poc/hindsight-control-plane/public ./public
+# next/image needs sharp, and this image is musl while cp-builder is glibc. Fail
+# the build if the bundle lacks the musl binding (it shipped without one, #5785).
+RUN node -e "require('/app/control-plane/node_modules/sharp')"
 
 WORKDIR /app
 
@@ -384,9 +411,13 @@ ENV PATH="/app/api/.venv/bin:${PATH}"
 # Pre-download ML models to avoid runtime download (conditional)
 # Only runs if both PRELOAD_ML_MODELS=true AND INCLUDE_LOCAL_MODELS=true
 # Includes retry logic with exponential backoff for transient network failures
+# The knowledge banks' EmbeddingGemma 2 (~1.5 GB) is fetched with snapshot_download rather than
+# loaded: building the 740M model just to cache it would cost ~3 GB of build RAM for nothing.
 ARG PRELOAD_ML_MODELS
 ARG INCLUDE_LOCAL_MODELS
-ENV HF_HUB_DOWNLOAD_TIMEOUT=600
+# The 600s HF download timeout is set inside the python call, not as an ENV: an ENV
+# stays in the image and lets a blocked huggingface.co check at startup outlast the
+# 300s watchdog (#6494).
 RUN if [ "$PRELOAD_ML_MODELS" = "true" ] && [ "$INCLUDE_LOCAL_MODELS" = "true" ]; then \
     MAX_RETRIES=3; \
     RETRY_DELAY=10; \
@@ -398,7 +429,10 @@ from sentence_transformers import SentenceTransformer, CrossEncoder; \
 print('Downloading embedding model...'); \
 SentenceTransformer('BAAI/bge-small-en-v1.5'); \
 print('Downloading cross-encoder model...'); \
-CrossEncoder('cross-encoder/ms-marco-MiniLM-L-6-v2'); \
+CrossEncoder('hindsight-ai/hs-rerank-1'); \
+print('Downloading knowledge-bank embedding model...'); \
+from huggingface_hub import snapshot_download; \
+snapshot_download('google/embeddinggemma-2'); \
 print('Models cached successfully')" && break; \
       if [ "$i" -lt "$MAX_RETRIES" ]; then \
         echo "Attempt $i failed, retrying in ${RETRY_DELAY}s..."; \
@@ -406,7 +440,7 @@ print('Models cached successfully')" && break; \
         RETRY_DELAY=$((RETRY_DELAY * 2)); \
       fi; \
     done; \
-    if [ "$i" -eq "$MAX_RETRIES" ] && ! /app/api/.venv/bin/python -c "from sentence_transformers import SentenceTransformer; SentenceTransformer('BAAI/bge-small-en-v1.5')" 2>/dev/null; then \
+    if [ "$i" -eq "$MAX_RETRIES" ] && ! /app/api/.venv/bin/python -c "from sentence_transformers import SentenceTransformer; from huggingface_hub import snapshot_download; SentenceTransformer('BAAI/bge-small-en-v1.5'); snapshot_download('google/embeddinggemma-2', local_files_only=True)" 2>/dev/null; then \
       echo "ERROR: Failed to download models after $MAX_RETRIES attempts"; \
       exit 1; \
     fi; \

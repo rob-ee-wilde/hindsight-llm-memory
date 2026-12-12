@@ -10,9 +10,7 @@ import {
   ChevronRight,
   Eye,
   FlaskConical,
-  Globe,
   Paperclip,
-  User,
 } from "lucide-react";
 import { useTranslations } from "next-intl";
 import { toast } from "sonner";
@@ -40,6 +38,7 @@ import {
 import { client } from "@/lib/api";
 import { useBank } from "@/lib/bank-context";
 import { cn } from "@/lib/utils";
+import { FEATURE_ICONS } from "@/lib/feature-icons";
 
 type PromptPreviewOperation = "retain" | "consolidation" | "reflect";
 
@@ -103,6 +102,7 @@ const FIELD_BAR: Record<string, string> = {
   retain_custom_instructions: "bg-emerald-400",
   retain_extract_causal_links: "bg-rose-400",
   retain_extraction_mode: "bg-blue-400",
+  default_timezone: "bg-teal-400",
 };
 
 /**
@@ -645,7 +645,11 @@ function FactRow({ fact, fileNames }: { fact: Fact; fileNames?: Map<number, stri
               : "bg-sky-100 text-sky-900 dark:bg-sky-500/25 dark:text-sky-100"
           )}
         >
-          {isExperience ? <User className="h-3 w-3" /> : <Globe className="h-3 w-3" />}
+          {isExperience ? (
+            <FEATURE_ICONS.experience className="h-3 w-3" />
+          ) : (
+            <FEATURE_ICONS.worldFacts className="h-3 w-3" />
+          )}
           {fact.fact_type}
         </span>
 

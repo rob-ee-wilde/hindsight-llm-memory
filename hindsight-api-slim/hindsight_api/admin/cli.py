@@ -5,17 +5,17 @@ and TRUNCATE CASCADE — all inherently PG-specific.
 """
 
 import asyncio
-import io
 import json
 import logging
 import os
 import struct
 import uuid
 import zipfile
+from collections.abc import AsyncIterator, Iterator
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import IO, Any
 
 import asyncpg
 import typer
@@ -23,11 +23,11 @@ import typer
 from ..config import DEFAULT_DATABASE_SCHEMA, HindsightConfig, load_dotenv_for_entrypoint
 from ..db_url import is_oracle_url
 from ..engine.memories import get_memories, sql_memories
-from ..engine.memory_engine import _current_schema
+from ..engine.retain.attachment_store import ATTACHMENT_SWEEP_GRACE, reclaim_unreferenced_attachments
 from ..engine.retain.bank_utils import _vector_index_clause, bank_indexes_are_store_owned
 from ..engine.schema import fq_table_explicit as _fq_table
 from ..engine.storage import bank_storage_prefix, create_file_storage
-from ..engine.transfer import TransferScope, stream_export_bank
+from ..engine.transfer import BankNotFoundError, TransferScope, stream_export_bank
 from ..engine.vector_index_health import (
     BankIndexResult,
     drop_orphaned_bank_indexes,
@@ -36,6 +36,9 @@ from ..engine.vector_index_health import (
 )
 from ..extensions import TenantExtension, load_extension
 from ..pg0 import parse_pg0_url, resolve_database_url
+from ..schema_context import _current_schema
+from ..utils import configure_stdio, mask_network_location
+from .reembed import SchemaReembed, finish_schema, reembed_schema
 
 # Setup logging
 logging.basicConfig(
@@ -80,6 +83,12 @@ BACKUP_TABLES = [
     "async_operations",
     "webhooks",
     "file_storage",
+    # Knowledge banks: documents FK to banks, passages FK to documents.
+    "kb_documents",
+    "kb_passages",
+    "kb_passage_vectors",
+    "kb_staged_passages",
+    "kb_staged_passage_vectors",
     "audit_log",
     "llm_requests",
     "graph_maintenance_queue",
@@ -118,8 +127,15 @@ _COPY_BINARY_SIGNATURE = b"PGCOPY\n\xff\r\n\x00"
 _COPY_BINARY_HEADER_LEN = len(_COPY_BINARY_SIGNATURE) + 8
 
 
-def _strip_binary_copy_fields(data: bytes, plan: TableRestorePlan) -> bytes:
-    """Drop `plan.dropped_field_indices` from every tuple of a binary COPY stream.
+def _read_exact(src: IO[bytes], n: int) -> bytes:
+    data = src.read(n)
+    if len(data) != n:
+        raise ValueError("Backup stream ends mid-tuple")
+    return data
+
+
+def _iter_stripped_copy(src: IO[bytes], plan: TableRestorePlan, chunk_size: int = 1 << 20) -> Iterator[bytes]:
+    """Yield a binary COPY stream with `plan.dropped_field_indices` removed from every tuple.
 
     Restore used to reject a backup whose columns the target no longer had — the
     preflight raised "target is missing backup columns …", which made any backup
@@ -130,23 +146,22 @@ def _strip_binary_copy_fields(data: bytes, plan: TableRestorePlan) -> bytes:
     stream would desynchronise (or, worse, land values in the wrong columns). So the
     stream itself is rewritten here.
 
+    It reads ``src`` a field at a time and yields about ``chunk_size`` bytes at once,
+    so memory stays bounded by the largest single field, not by the table (#7209).
+
     Tuple format: int16 field count, then per field an int32 length (-1 for NULL)
     followed by that many bytes. An int16 of -1 is the end-of-data trailer.
     """
-    if not plan.dropped_field_indices:
-        return data
-    if not data.startswith(_COPY_BINARY_SIGNATURE):
+    header = _read_exact(src, _COPY_BINARY_HEADER_LEN)
+    if not header.startswith(_COPY_BINARY_SIGNATURE):
         raise ValueError("Backup stream is not in PostgreSQL binary COPY format")
-
-    (extension_len,) = struct.unpack_from("!i", data, len(_COPY_BINARY_SIGNATURE) + 4)
-    pos = _COPY_BINARY_HEADER_LEN + extension_len
-    out = bytearray(data[:pos])
+    (extension_len,) = struct.unpack_from("!i", header, len(_COPY_BINARY_SIGNATURE) + 4)
+    out = bytearray(header + _read_exact(src, extension_len))
 
     dropped = set(plan.dropped_field_indices)
     kept_count = plan.source_field_count - len(dropped)
     while True:
-        (field_count,) = struct.unpack_from("!h", data, pos)
-        pos += 2
+        (field_count,) = struct.unpack("!h", _read_exact(src, 2))
         if field_count == -1:  # end-of-data trailer
             out += struct.pack("!h", -1)
             break
@@ -156,15 +171,23 @@ def _strip_binary_copy_fields(data: bytes, plan: TableRestorePlan) -> bytes:
             )
         out += struct.pack("!h", kept_count)
         for index in range(field_count):
-            (length,) = struct.unpack_from("!i", data, pos)
-            pos += 4
-            payload = b"" if length == -1 else data[pos : pos + length]
-            pos += max(length, 0)
+            length_bytes = _read_exact(src, 4)
+            (length,) = struct.unpack("!i", length_bytes)
+            payload = b"" if length == -1 else _read_exact(src, length)
             if index in dropped:
                 continue
-            out += struct.pack("!i", length)
+            out += length_bytes
             out += payload
-    return bytes(out)
+        if len(out) >= chunk_size:
+            yield bytes(out)
+            out.clear()
+    yield bytes(out)
+
+
+async def _aiter(chunks: Iterator[bytes]) -> AsyncIterator[bytes]:
+    # ponytail: reads the zip member on the event loop; fine for this one-shot CLI.
+    for chunk in chunks:
+        yield chunk
 
 
 async def _table_columns(conn: asyncpg.Connection, schema: str, table: str) -> list[BackupColumn]:
@@ -192,7 +215,7 @@ async def _validate_restore_schema(
     A column the target no longer has is **not** an error: a migration that drops a
     column would otherwise make every backup taken before it permanently
     unrestorable. Such columns are skipped (their fields are stripped from the
-    stream by ``_strip_binary_copy_fields``) and reported, so the operator sees what
+    stream by ``_iter_stripped_copy``) and reported, so the operator sees what
     was discarded instead of the restore failing outright.
 
     Type mismatches remain fatal. Type equality is an exact ``format_type`` string
@@ -366,31 +389,32 @@ async def _backup(
                 for i, table in enumerate(backup_tables, 1):
                     typer.echo(f"  [{i}/{len(backup_tables)}] Backing up {table}...", nl=False)
 
-                    buffer = io.BytesIO()
-
                     columns = await _table_columns(conn, schema, table)
+                    member_name = f"{table}.bin"
 
                     # Pin the ordered columns into both the stream and manifest.
                     # PostgreSQL binary COPY does not encode column identities, so
                     # restore must validate this shape before truncating any data.
                     # asyncpg requires schema_name as separate parameter
-                    await conn.copy_from_table(
-                        table,
-                        schema_name=schema,
-                        columns=[column.name for column in columns],
-                        output=buffer,
-                        format="binary",
-                    )
-
-                    data = buffer.getvalue()
-                    zf.writestr(f"{table}.bin", data)
+                    # Streamed straight into the zip member: holding the table in memory
+                    # cost ~3x its size and OOM-killed hosts on large file_storage (#7209).
+                    # force_zip64: a streamed member cannot seek back to widen its header,
+                    # so without it a member over 4 GiB fails to write.
+                    with zf.open(member_name, "w", force_zip64=True) as member:
+                        await conn.copy_from_table(
+                            table,
+                            schema_name=schema,
+                            columns=[column.name for column in columns],
+                            output=member,
+                            format="binary",
+                        )
 
                     # Get row count for manifest. Through the Postgres store, which alone may
                     # name its own tables (#4969) — this walks every table of the schema.
                     row_count = await pg_store.admin_count_rows(conn=conn, schema=schema, table=table)
                     tables[table] = {
                         "rows": row_count,
-                        "size_bytes": len(data),
+                        "size_bytes": zf.getinfo(member_name).file_size,
                         "columns": [{"name": column.name, "type_name": column.type_name} for column in columns],
                     }
 
@@ -453,17 +477,18 @@ async def _restore(
                     typer.echo(f"  [{i}/{len(backup_tables)}] Restoring {table}... {expected_rows} rows")
 
                     plan = restore_plans[table]
-                    # Strips the fields of any column the target no longer has;
-                    # a no-op when the schemas still line up.
-                    buffer = io.BytesIO(_strip_binary_copy_fields(zf.read(filename), plan))
-                    # asyncpg requires schema_name as separate parameter
-                    await conn.copy_to_table(
-                        table,
-                        schema_name=schema,
-                        columns=plan.columns,
-                        source=buffer,
-                        format="binary",
-                    )
+                    with zf.open(filename) as member:
+                        # Streamed from the zip member, never read whole (#7209). The fields
+                        # of any column the target no longer has are stripped on the way.
+                        source = _aiter(_iter_stripped_copy(member, plan)) if plan.dropped_field_indices else member
+                        # asyncpg requires schema_name as separate parameter
+                        await conn.copy_to_table(
+                            table,
+                            schema_name=schema,
+                            columns=plan.columns,
+                            source=source,
+                            format="binary",
+                        )
 
                 typer.echo("  Synchronizing identity sequences...")
                 await _sync_owned_sequences(conn, schema, backup_tables)
@@ -712,6 +737,17 @@ class RepairSweep:
 
     banks: list[BankIndexResult]
     skipped_schemas: list[str]
+    # Observations removed because a source memory they cite no longer exists (#5937);
+    # in a dry run, how many would be.
+    orphan_observations: int = 0
+    # Observations whose keyword index was re-tokenized from their text (#5299, VectorChord only);
+    # in a dry run, how many would be.
+    rebuilt_search_vectors: int = 0
+    # Counted apart from ``banks``, which stays empty on a backend without per-bank indexes.
+    banks_scanned: int = 0
+    # Attachments their document does not reference, left by retains that failed
+    # (#6350), with --attachments; in a dry run, how many would be removed.
+    unreferenced_attachments: int = 0
 
 
 async def _run_repair_bank(
@@ -721,24 +757,35 @@ async def _run_repair_bank(
     schema: str | None,
     bank_id: str | None,
     dry_run: bool,
+    attachments: bool = False,
 ) -> RepairSweep:
-    """Reconcile per-(bank, fact_type) vector index coverage over a raw connection.
+    """Reconcile per-(bank, fact_type) vector index coverage, and remove orphan observations.
 
     A single autocommit connection is used because ``CREATE INDEX CONCURRENTLY``
-    cannot run inside a transaction block.
+    cannot run inside a transaction block. The index step is skipped on a backend
+    without per-bank indexes; the observation sweep runs everywhere.
 
     Deliberately unbudgeted, unlike the background operation: this is an operator
     asking for convergence now, across as many banks as they named.
     """
     schemas = [schema] if schema else await _resolve_schemas(base_schema)
     index_clause = _vector_index_clause()
-    # Guarded by the command, but assert so this helper is never called for a
-    # backend without per-bank indexes.
-    assert index_clause is not None
+    # sql_memories(), not get_memories(): the sweep reads this Postgres schema's own rows. A
+    # bank a custom store owns has none here, so it finds nothing to remove.
+    pg_store = sql_memories()
 
     conn = await _admin_connect(db_url)
     results: list[BankIndexResult] = []
     skipped_schemas: list[str] = []
+    orphan_observations = 0
+    rebuilt_search_vectors = 0
+    banks_scanned = 0
+    unreferenced_attachments = 0
+    # The daily sweep's rule with no lower bound, so it collects what leaked before
+    # the sweep existed. get_memories(), not the SQL store: whether an attachment is
+    # referenced is a question about the document, which a custom store may own.
+    attachments_before = datetime.now(timezone.utc) - ATTACHMENT_SWEEP_GRACE
+    attachments_after = datetime(1970, 1, 1, tzinfo=timezone.utc)
     try:
         for target_schema in schemas:
             # The whole schema is inside the guard, not just list_bank_ids. Planning a
@@ -755,15 +802,48 @@ async def _run_repair_bank(
             # the two lists.
             bank_ids: list[str] = []
             schema_results: list[BankIndexResult] = []
+            schema_orphans = 0
+            schema_rebuilt = 0
+            schema_attachments = 0
+            schema_banks_done = 0
+            schema_file_storage = _admin_file_storage(conn, target_schema) if attachments else None
             try:
                 bank_ids = [bank_id] if bank_id else await list_bank_ids(conn, target_schema)
                 for bid in bank_ids:
-                    schema_results.append(
-                        await reconcile_bank_vector_indexes(conn, target_schema, bid, index_clause, dry_run=dry_run)
+                    if index_clause is not None:
+                        schema_results.append(
+                            await reconcile_bank_vector_indexes(conn, target_schema, bid, index_clause, dry_run=dry_run)
+                        )
+                    schema_orphans += await pg_store.admin_sweep_orphan_observations(
+                        conn=conn, schema=target_schema, bank_id=bid, dry_run=dry_run
                     )
+                    # After the sweep, so observations it just removed are not re-tokenized.
+                    schema_rebuilt += await pg_store.admin_rebuild_observation_search_vectors(
+                        conn=conn, schema=target_schema, bank_id=bid, dry_run=dry_run
+                    )
+                    if schema_file_storage is not None:
+                        # The shared rule resolves tables through fq_table.
+                        token = _current_schema.set(target_schema)
+                        try:
+                            schema_attachments += await reclaim_unreferenced_attachments(
+                                conn,
+                                schema_file_storage,
+                                get_memories(),
+                                bid,
+                                created_after=attachments_after,
+                                created_before=attachments_before,
+                                dry_run=dry_run,
+                            )
+                        finally:
+                            _current_schema.reset(token)
+                    schema_banks_done += 1
             except Exception as exc:  # noqa: BLE001 — one bad schema must not abort the sweep
                 results.extend(schema_results)
-                done = f", {len(schema_results)} of {len(bank_ids)} bank(s) done" if schema_results else ""
+                orphan_observations += schema_orphans
+                rebuilt_search_vectors += schema_rebuilt
+                unreferenced_attachments += schema_attachments
+                banks_scanned += schema_banks_done
+                done = f", {schema_banks_done} of {len(bank_ids)} bank(s) done" if schema_banks_done else ""
                 typer.echo(f"  schema '{target_schema}': skipped ({exc}){done}", err=True)
                 skipped_schemas.append(target_schema)
                 if isinstance(exc, asyncpg.PostgresConnectionError | asyncpg.InterfaceError):
@@ -784,6 +864,10 @@ async def _run_repair_bank(
                     break
                 continue
             results.extend(schema_results)
+            orphan_observations += schema_orphans
+            rebuilt_search_vectors += schema_rebuilt
+            unreferenced_attachments += schema_attachments
+            banks_scanned += schema_banks_done
             # Only in --all mode: an index whose bank row is gone is unreachable
             # from every bank-scoped path, so this is the one place that can collect
             # it. Normally finds nothing — delete_bank drops a bank's indexes while it
@@ -796,7 +880,7 @@ async def _run_repair_bank(
             # handled inside drop_orphaned_bank_indexes; this catches only the catalog
             # read behind it.
             orphans: list[str] = []
-            if not bank_id:
+            if not bank_id and index_clause is not None:
                 try:
                     orphans = await drop_orphaned_bank_indexes(conn, target_schema, dry_run=dry_run)
                 except Exception as exc:  # noqa: BLE001 — the banks were repaired; orphan collection is a nicety
@@ -815,9 +899,23 @@ async def _run_repair_bank(
                 f"{sum(r.dropped for r in schema_results)} dropped, "
                 f"{sum(r.skipped for r in schema_results)} to-create (dry-run), "
                 f"{sum(r.would_drop for r in schema_results)} to-drop (dry-run), "
-                f"{sum(r.failed for r in schema_results)} failed"
+                f"{sum(r.failed for r in schema_results)} failed, "
+                f"{schema_orphans} orphan observation(s) {'to remove (dry-run)' if dry_run else 'removed'}, "
+                f"{schema_rebuilt} observation keyword index(es) {'to rebuild (dry-run)' if dry_run else 'rebuilt'}"
+                + (
+                    f", {schema_attachments} unreferenced attachment(s) {'to remove (dry-run)' if dry_run else 'removed'}"
+                    if attachments
+                    else ""
+                )
             )
-        return RepairSweep(banks=results, skipped_schemas=skipped_schemas)
+        return RepairSweep(
+            banks=results,
+            skipped_schemas=skipped_schemas,
+            orphan_observations=orphan_observations,
+            rebuilt_search_vectors=rebuilt_search_vectors,
+            banks_scanned=banks_scanned,
+            unreferenced_attachments=unreferenced_attachments,
+        )
     finally:
         await conn.close()
 
@@ -844,10 +942,28 @@ def repair_bank(
     dry_run: bool = typer.Option(
         False,
         "--dry-run",
-        help="Report what would be repaired without creating or dropping any index.",
+        help="Report what would be repaired without creating, dropping or deleting anything.",
+    ),
+    attachments: bool = typer.Option(
+        False,
+        "--attachments",
+        help="Also delete attachments their document does not reference (left by retains that failed), "
+        "however old. Reads each document that has attachments.",
     ),
 ):
-    """Reconcile per-(bank, fact_type) vector index coverage.
+    """Repair a bank's derived state: vector index coverage, orphan observations, and (under
+    VectorChord) the observations' keyword index.
+
+    Orphan observations cite a source memory that no longer exists. Every delete
+    path removes them today, but older releases leaked some (#5937); they stay
+    recallable and export skips them. Each one is deleted and its surviving
+    sources are requeued, the same rule a live delete applies; they are
+    re-consolidated on the bank's next consolidation run.
+
+    Under VectorChord, an observation's keyword index is re-tokenized from its
+    current text. Before #5299 a consolidation rewrite or merge changed the text
+    without it, so keyword recall kept matching the old wording. Every
+    observation is rebuilt, since a stale one cannot be told apart from the rest.
 
     With HINDSIGHT_API_VECTOR_INDEX_MIN_ROWS at its default of 0 every bank is
     owed all three indexes from the moment it exists, and this rebuilds whatever
@@ -874,6 +990,15 @@ def repair_bank(
     Reach for the command when you want convergence without waiting for a write:
     after a restore or upgrade, after a backend switch, or to shed indexes in
     bulk on a deployment recovering from lock-table exhaustion (#3485).
+
+    With --attachments, also deletes the images and files of retains that failed
+    after the API stored them: attachments, a day or more old, that their
+    document's text does not reference — the document was never created, or the
+    update that brought them failed. The daily maintenance sweep applies the same
+    rule to the past week only; this covers everything before it (#6350). It reads
+    every document that has an attachment, through the memories store, so it is
+    opt-in rather than part of every repair.
+
     Idempotent and safe to re-run.
     """
     if bool(bank_id) == all_banks:
@@ -886,17 +1011,20 @@ def repair_bank(
         typer.echo("Set HINDSIGHT_API_DATABASE_URL environment variable.", err=True)
         raise typer.Exit(1)
 
-    # Backend guard: backends with a single global vector index (AlloyDB ScaNN,
-    # Oracle) have no per-bank indexes to repair.
+    if is_oracle_url(config.database_url):
+        typer.echo("Error: repair-bank is PostgreSQL-only; Oracle backends are not supported.", err=True)
+        raise typer.Exit(1)
+
+    # Backends with a single global vector index (AlloyDB ScaNN) have no per-bank
+    # indexes to repair; the observation sweep still runs.
     if _vector_index_clause() is None:
-        typer.echo("Configured vector backend does not use per-bank vector indexes — nothing to repair.")
-        return
+        typer.echo("Configured vector backend does not use per-bank vector indexes — skipping index repair.")
 
     target = f"bank '{bank_id}'" if bank_id else "all banks"
     scope = f"schema '{schema}'" if schema else "base schema and all discovered tenant schemas"
-    typer.echo(f"Repairing per-bank vector indexes for {target} across {scope}...")
+    typer.echo(f"Repairing {target} across {scope}...")
     if dry_run:
-        typer.echo("Dry run: no indexes will be created or dropped.")
+        typer.echo("Dry run: nothing will be created, dropped or deleted.")
 
     sweep = asyncio.run(
         _run_repair_bank(
@@ -905,11 +1033,12 @@ def repair_bank(
             schema=schema,
             bank_id=bank_id,
             dry_run=dry_run,
+            attachments=attachments,
         )
     )
     results = sweep.banks
 
-    total_banks = len(results)
+    total_banks = sweep.banks_scanned
     total_present = sum(r.already_present for r in results)
     total_created = sum(r.created for r in results)
     total_dropped = sum(r.dropped for r in results)
@@ -920,7 +1049,16 @@ def repair_bank(
         f"Done: {total_banks} bank(s) scanned, "
         f"{total_present} already present, {total_created} created, {total_dropped} dropped, "
         f"{total_skipped} to-create (dry-run), {total_would_drop} to-drop (dry-run), "
-        f"{total_failed} failed"
+        f"{total_failed} failed, "
+        f"{sweep.orphan_observations} orphan observation(s) {'to remove (dry-run)' if dry_run else 'removed'}, "
+        f"{sweep.rebuilt_search_vectors} observation keyword index(es) "
+        f"{'to rebuild (dry-run)' if dry_run else 'rebuilt'}"
+        + (
+            f", {sweep.unreferenced_attachments} unreferenced attachment(s) "
+            f"{'to remove (dry-run)' if dry_run else 'removed'}"
+            if attachments
+            else ""
+        )
     )
     # Both are reported before either exits. They are independent — a sweep can have
     # failed builds in one schema and be unable to look at another — and raising on
@@ -1042,6 +1180,15 @@ async def _move_bank_rows(
             raise RenameBankError(f"bank '{old_bank_id}' does not exist in schema '{schema}'")
         if await conn.fetchval(f"SELECT 1 FROM {banks} WHERE bank_id = $1", new_bank_id):
             raise RenameBankError(f"bank '{new_bank_id}' already exists in schema '{schema}'")
+        # The API refuses a bank under another bank's alias (it would take the name over,
+        # since a real bank wins resolution). Onto its own alias is the end of the
+        # migration aliases exist for: the alias is the bank's id now, so it goes.
+        aliases = _fq_table("bank_aliases", schema)
+        alias_owner = await conn.fetchval(f"SELECT bank_id FROM {aliases} WHERE alias = $1", new_bank_id)
+        if alias_owner is not None and alias_owner != old_bank_id:
+            raise RenameBankError(f"'{new_bank_id}' is an alias of bank '{alias_owner}' in schema '{schema}'")
+        if alias_owner is not None:  # a dry run rolls this back with the rest
+            await conn.execute(f"DELETE FROM {aliases} WHERE alias = $1", new_bank_id)
         # An operation's task_payload names its bank, so one run after the rename
         # would work on (and could recreate) the old id.
         active = await conn.fetchval(
@@ -1384,7 +1531,16 @@ def export_bank_command(
     target_schema = schema or config.database_schema or DEFAULT_DATABASE_SCHEMA
     typer.echo(f"Exporting bank '{bank_id}' from schema '{target_schema}'...")
 
-    size = asyncio.run(_run_export_bank(config.database_url, bank_id, output, target_schema, include_history))
+    try:
+        size = asyncio.run(_run_export_bank(config.database_url, bank_id, output, target_schema, include_history))
+    except BankNotFoundError:
+        # Name the instance: a bank missing here is often a bank that lives on another one.
+        database = mask_network_location(config.database_url)
+        typer.echo(
+            f"Error: bank '{bank_id}' not found in schema '{target_schema}' of {database}; no archive written.",
+            err=True,
+        )
+        raise typer.Exit(1)
 
     typer.echo(f"Exported bank '{bank_id}' to {output} ({size} bytes)")
 
@@ -1396,7 +1552,6 @@ async def _run_import_bank(archive_path: Path, schema: str, target_bank_id: str 
     from ..engine.memory_engine import MemoryEngine
     from ..models import RequestContext
 
-    archive_bytes = archive_path.read_bytes()
     # run_migrations=True so a fresh target instance is provisioned at this
     # instance's embedding dimension / vector / text-search backend before restore.
     engine = MemoryEngine(run_migrations=True)
@@ -1404,12 +1559,14 @@ async def _run_import_bank(archive_path: Path, schema: str, target_bank_id: str 
     try:
         _current_schema.set(schema)
         context = RequestContext(internal=True, user_initiated=True)
-        return await engine.import_bank_async(
-            archive_bytes,
-            context,
-            target_bank_id=target_bank_id,
-            scope=TransferScope(data=True, bank_config=True, history=include_history),
-        )
+        # The open file, not its bytes: the restore reads the archive entry by entry.
+        with archive_path.open("rb") as archive:
+            return await engine.import_bank_async(
+                archive,
+                context,
+                target_bank_id=target_bank_id,
+                scope=TransferScope(data=True, bank_config=True, history=include_history),
+            )
     finally:
         await engine.close()
 
@@ -1450,7 +1607,7 @@ def import_bank_command(
         f"{result.facts_imported} fact(s), {result.observations_imported} observation(s), "
         f"{result.mental_models_imported} mental model(s), "
         f"{result.mental_model_history_imported} mm-history row(s), "
-        f"{result.knowledge_pages_imported} knowledge page(s), {result.directives_imported} directive(s), "
+        f"{result.knowledge_pages_imported} page(s), {result.directives_imported} directive(s), "
         f"{result.webhooks_imported} webhook(s), {result.history_rows_imported} history row(s)"
     )
 
@@ -1651,7 +1808,219 @@ def worker_status(
         typer.echo("")
 
 
+async def _run_reembed(
+    db_url: str, schemas: list[str], *, finish: bool, batch_size: int, concurrency: int, sleep_s: float
+) -> list[SchemaReembed]:
+    from ..engine.embeddings import create_embeddings_from_env, embedding_model_id
+
+    resolved_url = await resolve_database_url(db_url)
+    embeddings = None
+    if not finish:
+        embeddings = create_embeddings_from_env()
+        await embeddings.initialize()
+        typer.echo(f"New embedding model: {embedding_model_id(embeddings)}")
+    conn = await _admin_connect(db_url)
+    results: list[SchemaReembed] = []
+    try:
+        for target_schema in schemas:
+            if finish:
+                results.append(await finish_schema(conn, target_schema))
+            else:
+                assert embeddings is not None
+                typer.echo(f"Re-embedding schema '{target_schema}'...")
+                results.append(
+                    await reembed_schema(
+                        conn,
+                        resolved_url,
+                        target_schema,
+                        embeddings,
+                        batch_size=batch_size,
+                        concurrency=concurrency,
+                        sleep_s=sleep_s,
+                    )
+                )
+    finally:
+        await conn.close()
+    return results
+
+
+@app.command(name="reembed")
+def reembed(
+    schema: str | None = typer.Option(
+        None, "--schema", "-s", help="Schema to re-embed. Mutually exclusive with --all-schemas."
+    ),
+    all_schemas: bool = typer.Option(
+        False, "--all-schemas", help="Re-embed the base schema and every discovered tenant schema, one at a time."
+    ),
+    finish: bool = typer.Option(
+        False, "--finish", help="Remove the write guard, once every server runs the new embedding model."
+    ),
+    batch_size: int = typer.Option(256, "--batch-size", help="Rows embedded and written per transaction."),
+    concurrency: int = typer.Option(
+        4,
+        "--concurrency",
+        min=1,
+        help="Batches sent to the embedding model at once. Postgres still sees one connection.",
+    ),
+    sleep_s: float = typer.Option(0.0, "--sleep", help="Seconds to pause between batches, to go easy on Postgres."),
+):
+    """Re-embed every stored vector with the embedding model configured in the environment.
+
+    Run it with the NEW model's HINDSIGHT_API_EMBEDDINGS_* settings; servers keep running on the
+    old one. Recall keeps working on the old vectors (without their index) while the new ones are
+    written to a side column in small batches; then a short write lock swaps the columns. From
+    then on Postgres refuses vector writes from servers still on the old model (workers retry
+    them later, HTTP answers 503): restart every server with the new model, then run
+    `reembed --finish`. Until a server restarts its recall embeds queries with the old model.
+
+    PostgreSQL only. Resumable: re-run after an interruption and it continues.
+    """
+    if bool(schema) == all_schemas:
+        typer.echo("Error: pass exactly one of --schema <name> or --all-schemas.", err=True)
+        raise typer.Exit(2)
+    config = HindsightConfig.from_env()
+    if not config.database_url:
+        typer.echo("Error: Database URL not configured.", err=True)
+        raise typer.Exit(1)
+    if is_oracle_url(config.database_url):
+        typer.echo("Error: reembed is PostgreSQL-only.", err=True)
+        raise typer.Exit(1)
+    if get_memories().store_owned:
+        typer.echo("Error: a custom memories store owns the vectors; it must re-embed them itself.", err=True)
+        raise typer.Exit(1)
+
+    schemas = [schema] if schema else asyncio.run(_resolve_schemas(config.database_schema))
+    results = asyncio.run(
+        _run_reembed(
+            config.database_url,
+            schemas,
+            finish=finish,
+            batch_size=batch_size,
+            concurrency=concurrency,
+            sleep_s=sleep_s,
+        )
+    )
+    for r in results:
+        rows = f", {r.rows_embedded} rows embedded" if r.rows_embedded else ""
+        typer.echo(f"  {r.schema}: {r.status}{rows}")
+    if not finish:
+        typer.echo("Next: restart every server with the new model, then run `hindsight-admin reembed --finish`.")
+
+
+async def _build_knowledge_vector_indexes(db_url: str, schema: str) -> None:
+    from ..knowledge.store import PostgresKnowledgeStore
+
+    conn = await _admin_connect(db_url)
+    token = _current_schema.set(schema)
+    try:
+        await PostgresKnowledgeStore(None).build_vector_indexes(conn, schema)
+    finally:
+        _current_schema.reset(token)
+        await conn.close()
+
+
+@app.command(name="repair-knowledge-bank")
+def repair_knowledge_bank(
+    # Required although it is the only scope today: every knowledge bank shares the repaired tables.
+    # It leaves room for a per-bank --bank, as repair-bank has, once a repair step works per bank.
+    all_banks: bool = typer.Option(
+        False, "--all", help="Repair every knowledge bank in the base schema and all discovered tenant schemas."
+    ),
+    schema: str | None = typer.Option(
+        None,
+        "--schema",
+        "-s",
+        help="Limit to a single schema. Defaults to the base schema plus discovered tenant schemas.",
+    ),
+    dry_run: bool = typer.Option(False, "--dry-run", help="Report what would be repaired without changing anything."),
+):
+    """Repair the knowledge banks' derived state. Run it with the server stopped and the server's settings.
+
+    Backends: the server refuses to start when stored knowledge-bank passages sit on another backend than
+    HINDSIGHT_API_VECTOR_EXTENSION / HINDSIGHT_API_TEXT_SEARCH_EXTENSION — after a backend switch, or
+    after upgrading to 1.3.1+ from an older release on a non-default backend, where knowledge banks
+    always used pgvector HNSW and native text search (#7264). This moves them onto the configured
+    backends: vector indexes of another type are dropped and every bank's is built again, and the
+    text-search column and index are rebuilt. Nothing is re-embedded. Every knowledge bank shares
+    these tables, so the repair is per schema, not per bank.
+
+    PostgreSQL only. Memory banks are not touched: see repair-bank.
+    """
+    from ..migrations import convert_knowledge_backends
+
+    if not all_banks:
+        typer.echo("Error: pass --all (the repair covers every knowledge bank in a schema).", err=True)
+        raise typer.Exit(2)
+    config = HindsightConfig.from_env()
+    if not config.database_url:
+        typer.echo("Error: Database URL not configured.", err=True)
+        raise typer.Exit(1)
+    if is_oracle_url(config.database_url):
+        typer.echo("Error: repair-knowledge-bank is PostgreSQL-only.", err=True)
+        raise typer.Exit(1)
+
+    resolved_url = asyncio.run(resolve_database_url(config.database_url))
+    schemas = [schema] if schema else asyncio.run(_resolve_schemas(config.database_schema))
+    dropped_verb = "would be dropped" if dry_run else "dropped"
+    converted = "would be converted" if dry_run else "converted"
+    typer.echo(f"Backends: vector={config.vector_extension}, text search={config.text_search_extension}")
+    failed_schemas: list[str] = []
+    for target_schema in schemas:
+        # Per schema, as repair-bank does: one broken tenant (a missing extension, a failed index
+        # build) must not leave every schema after it unrepaired, and so unable to start.
+        try:
+            result = convert_knowledge_backends(resolved_url, config, schema=target_schema, dry_run=dry_run)
+            if not dry_run:
+                asyncio.run(_build_knowledge_vector_indexes(resolved_url, target_schema))
+        except Exception as e:
+            typer.echo(f"  {target_schema}: FAILED: {e}", err=True)
+            failed_schemas.append(target_schema)
+            continue
+        if result.no_knowledge_tables:
+            typer.echo(f"  {result.schema}: no knowledge-bank tables (migrations not run), skipped")
+            continue
+        text_search = converted if result.text_search_converted else "already matching"
+        typer.echo(
+            f"  {result.schema}: {len(result.dropped_vector_indexes)} vector index(es) {dropped_verb}, "
+            f"text search {text_search}"
+        )
+    if failed_schemas:
+        typer.echo(
+            f"Failed on {len(failed_schemas)} schema(s): {', '.join(failed_schemas)}. "
+            "Re-run once the cause is cleared.",
+            err=True,
+        )
+        raise typer.Exit(1)
+    if dry_run:
+        typer.echo("Without --dry-run, every knowledge bank's missing vector index would then be built.")
+    else:
+        typer.echo("Done. Knowledge banks are on the configured backends; start the server.")
+
+
+@app.command(
+    name="chatgpt",
+    context_settings={"allow_extra_args": True, "ignore_unknown_options": True, "help_option_names": []},
+)
+def chatgpt(ctx: typer.Context):
+    """Sign in with ChatGPT for the chatgpt LLM provider (login | status | logout)."""
+    from ..engine.providers.chatgpt_auth import main as chatgpt_main
+
+    raise typer.Exit(chatgpt_main(ctx.args))
+
+
+@app.command(
+    name="cloud",
+    context_settings={"allow_extra_args": True, "ignore_unknown_options": True, "help_option_names": []},
+)
+def cloud(ctx: typer.Context):
+    """Sign in to Hindsight Cloud for the hindsight decision model (login | status | logout)."""
+    from ..engine.providers.cloud_auth import main as cloud_main
+
+    raise typer.Exit(cloud_main(ctx.args))
+
+
 def main():
+    configure_stdio()
     load_dotenv_for_entrypoint()
     app()
 

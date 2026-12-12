@@ -8,19 +8,35 @@ description: "Long-term memory for Grok Bot and Cursor. Each Bot keeps its own H
 
 Long-term memory for [Grok Bot](https://x.ai) and Cursor, shared across your Bots and your other AI tools.
 
-Each Grok Bot keeps its own conversation and learned context, so one Bot cannot see what another worked out, and a scheduled routine starts every run from zero. [Hindsight](https://vectorize.io/hindsight) gives each Bot its own memory bank plus one shared bank for the whole team, and lets Bots read the banks your other agents (Claude Code, ChatGPT, Hermes, OpenClaw) already write to.
+Each Grok Bot keeps its own conversation and learned context, so one Bot cannot see what another worked out, and a scheduled routine starts every run from zero. [Hindsight](https://hindsight.ai) gives each Bot its own memory bank plus one shared bank for the whole team, and lets Bots read the banks your other agents (Claude Code, ChatGPT, Hermes, OpenClaw) already write to.
 
 :::tip Hindsight Cloud (recommended)
-[Sign up free](https://ui.hindsight.vectorize.io/signup). The plugin connects with OAuth, so there is no API key to copy and nothing to configure.
+[Sign up free](https://ui.hindsight.ai/signup). The plugin connects with OAuth, so there is no API key to copy and nothing to configure.
 :::
 
 ## Install
 
-1. In Grok Bot, select **Connect apps** below the message box to open the **Marketplace**. Search for **Hindsight**, open it and select **Add**.
-2. Grok Bot asks you to connect Hindsight. Sign in on Hindsight's own page and choose the organization to authorize.
-3. Ask any Bot to "set up Hindsight memory". The `memory-setup` skill checks the connection and creates the banks below. Name the Bot first: its name becomes its bank id, so a Bot still called "Grok Bot" is asked for a name before setup continues.
+:::info Marketplace listing in review
+Hindsight is not in the Grok Bot or Cursor marketplace yet. Set it up by hand until the listing is approved. This page will be updated when it lands.
+:::
 
-The same plugin works in Cursor: install it from the Cursor Marketplace.
+### Grok Bot
+
+Paste [`connect-prompt.md`](https://github.com/vectorize-io/hindsight/blob/main/hindsight-integrations/grok-bot/connect-prompt.md) to any Bot. It tells the Bot to add Hindsight as a custom connector, walks it through the OAuth sign-in, and then carries the same rules the skills carry: which bank to write to, when to recall, how to hand work to another Bot, and which tools never to call.
+
+Name the Bot first. Its name becomes its bank id, so a Bot still called "Grok Bot" is asked for a name before setup continues.
+
+### Cursor
+
+Copy the plugin into Cursor's local plugin folder, then reload:
+
+```bash
+git clone https://github.com/vectorize-io/hindsight
+mkdir -p ~/.cursor/plugins/local
+cp -r hindsight/hindsight-integrations/grok-bot ~/.cursor/plugins/local/hindsight
+```
+
+Restart Cursor, or run **Developer: Reload Window**.
 
 ## Memory Banks
 
@@ -31,7 +47,7 @@ The same plugin works in Cursor: install it from the Cursor Marketplace.
 | `grok-bot::shared` | What every Bot should know, handoffs between Bots, and the "About the user" profile. | Any Bot |
 | Your other banks | Memory from your other AI tools. | Those tools only; Bots read them |
 
-The plugin connects to the root [MCP server](/developer/mcp-server), `https://api.hindsight.vectorize.io/mcp`, which reaches every bank in the organization you authorize.
+The plugin connects to the root [MCP server](/developer/mcp-server), `https://api.hindsight.ai/mcp`, which reaches every bank in the organization you authorize.
 
 ## How It Works
 

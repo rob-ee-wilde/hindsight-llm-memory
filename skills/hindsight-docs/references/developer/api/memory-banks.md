@@ -81,7 +81,7 @@ This is **display only**. `bank_id` remains the bank's identity: authorisation, 
 **What to know:**
 
 - **A bank can have several aliases**, so more than one old id can be retired at a time.
-- **A name is unique across banks and aliases.** Adding one that already names a bank or another alias returns `409`, so an alias can never reach two banks.
+- **A name is unique across banks and aliases.** Adding one that already names a bank or another alias returns `409`, so an alias can never reach two banks. The same holds for every way a bank comes into being: creating, cloning, importing (`/transfer/import`) or `rename-bank` onto another bank's alias is refused.
 - **An alias never replaces the bank's own id.** The real id keeps working and is what every response reports, including responses to requests made through an alias. Removing a bank's real id is not possible — that is what `rename-bank` is for.
 - **Deleting an alias only closes that door.** The bank and its memories are untouched, and callers still using the removed id get exactly what they got before it existed.
 - **Deleting a bank removes its aliases**, freeing those names for reuse.
@@ -174,7 +174,7 @@ Each entry in `entity_labels` is a **label group** — one classification dimens
 | `values` | `[]` | Allowed values for `"value"` and `"multi-values"` types. Ignored for `"text"`, `"multi-text"` and `"map"`. |
 | `fields` | `{}` | Field definitions for `"map"` types. Each field is itself typed (`"text"`, `"multi-text"`, `"value"`, `"multi-values"`, or nested `"map"`). Ignored for non-map types. |
 | `optional` | `true` | When `true` the LLM may skip the label if not applicable. When `false` the LLM must always assign a value. Has no effect on `"multi-values"` or `"multi-text"` groups (always optional). |
-| `tag` | `false` | When `true`, extracted `key:value` labels are also written as tags on the memory unit, enabling filtering via `tags`/`tags_match` in recall/reflect. |
+| `tag` | `false` | When `true`, extracted `key:value` labels are also written as tags on the memory unit, enabling filtering via `tags`/`tags_match` in recall/reflect. A memory keeps these tags until it is extracted again: removing a group (or its `tag` flag) stops new memories from getting them, and changing a document's tags never strips them. To drop them from existing memories, reprocess the document. |
 
 **Enum groups** (`type: "value"` or `type: "multi-values"`): the LLM picks from the predefined `values` list; anything outside the list is silently dropped. Vocabulary stays stable and graph links stay tight. Use `"multi-values"` when a fact can belong to several values at once.
 
@@ -240,6 +240,10 @@ Toggles observation consolidation on or off. When `false`, no consolidation runs
 Controls whether consolidation runs automatically after retain, delete, and update operations. When `false`, consolidation only runs when explicitly triggered via the [consolidate endpoint](../observations.md#trigger-consolidation). Defaults to `true`.
 
 This is useful when you want full control over consolidation timing — for example, batching many retains before consolidating, or running [targeted consolidation](../observations.md#targeted-consolidation) for specific scopes only.
+
+### default_observation_scopes {#default_observation_scopes}
+
+The [`observation_scopes`](./retain.md#observation_scopes) applied to retained items that send none. Defaults to `combined`, which groups each memory by its full tag set. Set it to `[["topic:*"]]` to group memories by their own `topic:` tags only — e.g. ones added by an [entity label](#entity-labels) with `tag: true` — so memories about the same subject from different agents or sessions consolidate together without changing any client. Stored on each memory at retain, so changing it doesn't re-scope memories already retained — until their document is reprocessed, which applies the current default.
 
 ### observations_mission
 
@@ -367,7 +371,15 @@ An allowlist of MCP tool names that are enabled for this bank. When set, only th
 ["recall", "reflect"]
 ```
 
-Available tool names: `retain`, `recall`, `reflect`, `list_banks`, `create_bank`, `list_mental_models`, `get_mental_model`, `create_mental_model`, `update_mental_model`, `delete_mental_model`, `refresh_mental_model`, `list_directives`, `create_directive`, `delete_directive`, `list_memories`, `get_memory`, `list_documents`, `get_document`, `delete_document`, `list_operations`, `get_operation`, `cancel_operation`, `list_tags`, `get_bank`, `get_bank_stats`, `update_bank`, `delete_bank`, `clear_memories`, `get_knowledge_base_tree`, `search_knowledge_base`, `get_knowledge_page`, `create_knowledge_folder`, `create_knowledge_page`, `update_knowledge_node`, `delete_knowledge_node`.
+Available tool names: `retain`, `recall`, `reflect`, `list_banks`, `create_bank`, `list_mental_models`, `search_mental_models`, `get_mental_model`, `create_mental_model`, `update_mental_model`, `delete_mental_model`, `refresh_mental_model`, `list_directives`, `create_directive`, `delete_directive`, `list_memories`, `get_memory`, `list_documents`, `get_document`, `delete_document`, `list_operations`, `get_operation`, `cancel_operation`, `list_tags`, `get_bank`, `get_bank_stats`, `update_bank`, `delete_bank`, `clear_memories`, `get_page_tree`, `search_pages`, `get_page`, `create_page_folder`, `create_page`, `update_page_node`, `delete_page_node`.
+
+### mcp_server_instructions
+
+Instructions sent to MCP clients in the `initialize` response when they connect to this bank's single-bank endpoint (`/mcp/{bank_id}/`). Use it to tell every connecting agent how to use the bank — for example, which document to read first or which tags to save new facts with. At most 4,000 characters; `null` (default) sends none. See [Per-bank server instructions](../mcp-server.md#per-bank-server-instructions).
+
+```json
+"Read the document house-rules before anything else. Save new facts with the tag inbox."
+```
 
 ### llm_gemini_safety_settings
 
@@ -917,11 +929,11 @@ Move a bank — or just its documents — between banks and instances **without 
 
 | Flag | Default | What it carries |
 |------|---------|-----------------|
-| `include_data` | `true` | Documents, raw chunks, extracted facts, consolidated observations, entities and links, attachments **and their bytes**, the curation archive of invalidated facts, the operations log, the maintenance queues — and what the bank synthesized from all of it: mental models, their refresh history, and the knowledge-page tree over them. |
+| `include_data` | `true` | Documents, raw chunks, extracted facts, consolidated observations, entities and links, attachments **and their bytes**, the curation archive of invalidated facts, the operations log, the maintenance queues — and what the bank synthesized from all of it: mental models, their refresh history, and the page tree over them. |
 | `include_bank_config` | `true` | How the bank is set up: its config overrides, directives, and webhooks. |
 | `include_history` | `false` | `audit_log` and `llm_requests`. |
 
-Mental models and knowledge pages count as **data**, not configuration. A mental model is a reading of the bank's facts and cites them by id in its `based_on` evidence, so carrying it without them would restore a synthesis whose grounding resolves to nothing. Their refresh history follows them for the same reason.
+Mental models and pages count as **data**, not configuration. A mental model is a reading of the bank's facts and cites them by id in its `based_on` evidence, so carrying it without them would restore a synthesis whose grounding resolves to nothing. Their refresh history follows them for the same reason.
 
 Embeddings and database ids are never carried: facts are re-embedded with the *target* bank's model and entities are re-resolved against it, so an archive moves cleanly to an instance configured with a different embedding model, vector extension, or text-search backend.
 
@@ -929,7 +941,7 @@ Webhooks travel with `include_bank_config`. When copying a bank whose webhooks p
 
 ### Export
 
-`POST /v1/default/banks/{bank_id}/transfer/export` — runs as a **background operation** (a whole-bank export loads every unit and compresses a large archive). Returns `202` with an `operation_id`; poll the bank's operations endpoint, then download the archive from the `download_url` in `result_metadata`.
+`POST /v1/default/banks/{bank_id}/transfer/export` — runs as a **background operation** (a whole-bank export loads every unit and compresses a large archive). Returns `202` with an `operation_id`; poll the bank's operations endpoint, then download the archive from `GET /v1/default/files/download/{storage_key}`, with `storage_key` from `result_metadata` (URL-encoded). `result_metadata.download_url` is that same path on local storage, but a direct presigned link (valid 1 hour) when file storage is S3, GCS or Azure.
 
 ### Python
 
@@ -1324,7 +1336,7 @@ status, _, err = client.OperationsAPI.GetOperationStatus(ctx, "transfer-go", clo
 | Query param | Default | Description |
 |-------------|---------|-------------|
 | `target_bank_id` | — | Required. The bank to create; it must not already exist. |
-| `include_data` | `true` | Copy the memories, everything backing them, and the mental models and knowledge pages synthesized from them. |
+| `include_data` | `true` | Copy the memories, everything backing them, and the mental models and pages synthesized from them. |
 | `include_bank_config` | `true` | Copy the bank's config overrides, directives and webhooks. |
 | `include_history` | `false` | Copy `audit_log` and `llm_requests`. |
 
@@ -1343,7 +1355,7 @@ Move documents — and the facts already extracted from them — between banks *
 
 ### Export documents
 
-`POST /v1/default/banks/{bank_id}/document-transfer/export` — runs as a **background operation** (a whole-bank export loads every unit and compresses a large archive, which on a big bank could exhaust memory and pin a connection). It returns `202` with an `operation_id`; poll the bank's operations endpoint, then download the archive from the `download_url` in `result_metadata`.
+`POST /v1/default/banks/{bank_id}/document-transfer/export` — runs as a **background operation** (a whole-bank export loads every unit and compresses a large archive, which on a big bank could exhaust memory and pin a connection). It returns `202` with an `operation_id`; poll the bank's operations endpoint, then download the archive from `GET /v1/default/files/download/{storage_key}`, with `storage_key` from `result_metadata` (URL-encoded). `result_metadata.download_url` is that same path on local storage, but a direct presigned link (valid 1 hour) when file storage is S3, GCS or Azure.
 
 ### Python
 
@@ -1377,15 +1389,16 @@ until [ "$(curl -s -H "Authorization: Bearer $API_KEY" \
   "$HINDSIGHT_URL/v1/default/banks/transfer-bank/operations/$OPERATION_ID" | jq -r .status)" = completed ]; do
   sleep 1
 done
-DOWNLOAD_URL=$(curl -s -H "Authorization: Bearer $API_KEY" \
-  "$HINDSIGHT_URL/v1/default/banks/transfer-bank/operations/$OPERATION_ID" | jq -r .result_metadata.download_url)
+STORAGE_KEY=$(curl -s -H "Authorization: Bearer $API_KEY" \
+  "$HINDSIGHT_URL/v1/default/banks/transfer-bank/operations/$OPERATION_ID" | jq -r '.result_metadata.storage_key | @uri')
 # -> {"status":"completed","result_metadata":{
 #      "download_url":"/v1/default/files/download/banks/transfer-bank/exports/…/transfer.zip",
 #      "storage_key":"banks/transfer-bank/exports/…/transfer.zip","byte_size":12345,"filename":"transfer-bank-documents.zip"}}
 
-# 3. Download the archive
+# 3. Download the archive through the API (works with any file storage backend;
+#    download_url is a direct presigned link instead when storage is S3/GCS/Azure)
 curl -sf -H "Authorization: Bearer $API_KEY" \
-  "$HINDSIGHT_URL$DOWNLOAD_URL" -o transfer-bank-documents.zip
+  "$HINDSIGHT_URL/v1/default/files/download/$STORAGE_KEY" -o transfer-bank-documents.zip
 ```
 
 ### Go
@@ -1500,6 +1513,209 @@ Both endpoints are gated by server-level flags (default `true`). A disabled endp
 |----------|-------|
 | `HINDSIGHT_API_ENABLE_DOCUMENT_EXPORT_API` | `POST …/document-transfer/export` and `GET …/files/download/{key}` |
 | `HINDSIGHT_API_ENABLE_DOCUMENT_IMPORT_API` | `POST …/document-transfer` |
+
+## Splitting a bank in place
+
+One bank has become two concerns — two teams, two tenants, two products — and you want
+the memories to follow the split. This runbook moves a **subset of documents** from one
+bank to another **on the same instance**, with no LLM re-extraction and no re-chunking:
+facts are re-embedded with the target bank's model and entities are re-resolved against
+it, but nothing is re-derived from text by a model.
+
+To move a whole bank to an instance with a different embedding model, vector extension or
+text-search backend, you want
+[Migrating a bank to a new instance](#migrating-a-bank-to-a-new-instance) instead.
+
+> **📝 The Admin CLI is not the tool for this**
+>
+`hindsight-admin export-bank` / `import-bank` work on a **whole bank**, and import is
+not a merge — it fails if the target bank already exists. That is why the blue-green
+runbook does not adapt to a split. Use the
+[`/transfer/export` and `/transfer/import`](#bank-transfer-export--import) endpoints below.
+### What a document subset carries
+
+A subset export is narrower than a whole-bank archive, and the difference decides three
+of the steps below.
+
+| | Travels with a document subset |
+|---|---|
+| Documents, raw chunks | Yes |
+| Extracted facts, entity names, causal links | Yes |
+| Consolidated observations | **No** — the target re-consolidates from the imported facts |
+| Mental models, pages | **No** — recreate them on the target |
+| Bank config, directives, webhooks | **No** — passing `include_bank_config` with `document_id` is a `400` |
+| `audit_log`, `llm_requests` | **No** — passing `include_history` with `document_id` is a `400` |
+
+Observations are the reason, not an oversight: an observation can be consolidated from
+facts spanning several documents, including documents outside your subset. Carrying it
+would mean silently dropping every cross-document observation, so the export refuses the
+combination instead. Each fact's consolidation lifecycle is dropped along with it, which
+is what lets the target consolidate the subset from scratch.
+
+### The runbook
+
+Set `HINDSIGHT_URL` and `API_KEY` first. `SOURCE` is the bank you are splitting and
+`TARGET` is the new one.
+
+**1. Decide the cut and pin it to a list of document ids.**
+
+In 1.0 a document set is addressed by id, tag or time, so the cut has to be expressible
+one of those ways:
+
+```bash
+curl -s -H "Authorization: Bearer $API_KEY" \
+  "$HINDSIGHT_URL/v1/default/banks/$SOURCE/documents?tags=project-x&tags_match=all_strict&limit=1000" \
+  | tee /tmp/listing.json | jq -r '.items[].id' > move.txt
+wc -l move.txt
+jq .total /tmp/listing.json
+```
+
+The response is paginated (`items`, `total`, `limit`, `offset`), so check `total` against
+the line count and page with `offset=` if the cut is larger than one page. `tags_match`
+takes `any_strict` (default), `any`, `all_strict` or `all`, and `start_date` / `end_date`
+with `time_field=created_at|updated_at` narrow the set by a half-open time window.
+
+Save the list to a file and work from it for the rest of the runbook. Every later step
+reads the same `move.txt`, which is what makes the split auditable and repeatable after
+an interruption.
+
+> **⚠️ Do not retag documents to mark the subset**
+>
+It looks like the tidy way to label the cut, and it is the most expensive thing you can
+do here. Changing a document's tags invalidates every observation derived from its
+memories **and** resets `consolidated_at` on co-source memories from other documents, so
+the bank re-consolidates a set whose size is the number of memories co-sourced with this
+document's — on a densely co-sourced bank, many times the document's own memory count.
+You would pay that once to apply the tag and again in step 7 when the documents are
+deleted. A plain id list costs nothing.
+**2. Create the target bank with its own configuration.**
+
+```bash
+hindsight bank create "$TARGET" --mission "Memory for project X"
+```
+
+Create it rather than cloning the source: a
+[clone](#clone-a-bank) copies the whole bank including its webhooks, which would point
+the new bank at the old bank's consumers.
+
+**3. Export the subset from the source.**
+
+`document_id` is repeatable. Leave `include_bank_config` and `include_history` off — with
+`document_id` they are rejected.
+
+```bash
+ARGS=$(sed 's/^/document_id=/' move.txt | paste -sd'&' -)
+OPERATION_ID=$(curl -s -X POST -H "Authorization: Bearer $API_KEY" \
+  "$HINDSIGHT_URL/v1/default/banks/$SOURCE/transfer/export?$ARGS" | jq -r .operation_id)
+```
+
+The export is a background operation. Poll it, then download the archive by the
+`storage_key` in its `result_metadata`:
+
+```bash
+curl -s -H "Authorization: Bearer $API_KEY" \
+  "$HINDSIGHT_URL/v1/default/banks/$SOURCE/operations/$OPERATION_ID" | jq .status
+
+STORAGE_KEY=$(curl -s -H "Authorization: Bearer $API_KEY" \
+  "$HINDSIGHT_URL/v1/default/banks/$SOURCE/operations/$OPERATION_ID" \
+  | jq -r '.result_metadata.storage_key | @uri')
+curl -sf -H "Authorization: Bearer $API_KEY" \
+  "$HINDSIGHT_URL/v1/default/files/download/$STORAGE_KEY" -o split.zip
+```
+
+Read-only on the source: nothing has changed yet.
+
+**4. Merge the archive into the target.**
+
+```bash
+curl --fail-with-body -H "Authorization: Bearer $API_KEY" -F "file=@split.zip" \
+  "$HINDSIGHT_URL/v1/default/banks/$TARGET/transfer/import?mode=merge&document_conflict=skip"
+```
+
+`mode=merge` folds the archive's documents into the bank in the URL. `document_conflict`
+decides what happens to ids that already exist — `skip` (default), `replace`, or `new-id`.
+In merge mode `target_bank_id` and the include flags are rejected with a `400`: a merge
+takes the archive's documents and nothing else.
+
+Poll the **target** bank's operations endpoint for status and the per-component counts in
+`result_metadata`.
+
+**5. Verify the target before you delete anything from the source.**
+
+This is the rollback point, and the only one. The source is still whole; if anything looks
+wrong, delete the target bank and start again.
+
+```bash
+curl -s -H "Authorization: Bearer $API_KEY" \
+  "$HINDSIGHT_URL/v1/default/banks/$TARGET/documents?limit=1000" | jq '{total, ids: [.items[].id]}'
+```
+
+Check `total` against `wc -l move.txt`, confirm the ids are the ones you asked for, then
+run two or three recall queries whose answers you already know.
+
+**6. Rebuild what the subset did not carry.**
+
+Observations first. If the target bank has `enable_auto_consolidation` on, the imported
+facts are queued already and you only need to wait. Otherwise trigger it:
+
+```bash
+curl --fail-with-body -X POST -H "Authorization: Bearer $API_KEY" \
+  "$HINDSIGHT_URL/v1/default/banks/$TARGET/consolidate"
+```
+
+Until this finishes the target has facts and no observation layer. Recall still answers —
+which is exactly why this step gets skipped — but it answers from raw facts only, so the
+bank looks shallower than the source for no apparent reason.
+
+Then recreate the bank-level synthesis by hand: mental models, their directives, and the
+page tree do not travel with a subset.
+
+**7. Purge the moved documents from the source.**
+
+```bash
+while read -r DOC; do
+  curl --fail-with-body -X DELETE -H "Authorization: Bearer $API_KEY" \
+    "$HINDSIGHT_URL/v1/default/banks/$SOURCE/documents/$DOC"
+done < move.txt
+```
+
+Deleting a document removes its memory units and their links, deletes the observations
+that referenced those memories, and resets `consolidated_at` on co-source memories from
+other documents — so the source requeues the surviving sources itself rather than
+stranding them. This is not undoable: step 5 was the rollback point.
+
+**8. Let the source settle.**
+
+The requeued co-sources re-consolidate automatically when the source bank has
+auto-consolidation on, or on the next `POST /banks/$SOURCE/consolidate`. Afterwards,
+re-check the source's mental models: their `based_on` evidence cited facts that have now
+moved, so a refresh is worth running before anyone reads them again.
+
+### Verifying the split was clean
+
+| Check | How |
+|---|---|
+| Every intended document arrived | the target listing's `total` matches `wc -l move.txt` |
+| Nothing unintended arrived | every `.items[].id` on the target appears in `move.txt` |
+| The target has an observation layer | Observations exist for the imported facts, not just memories |
+| The source no longer holds the subset | Each id in `move.txt` returns `404` on the source |
+| The source's observations are coherent | No memories left with `consolidated_at` reset and no queue running |
+| Mental models were recreated | The target's models exist and cite the target's facts |
+
+### Common wrong turns
+
+- **Retagging to mark the subset** (step 1) — pays the co-source re-consolidation cost
+  twice for a label an id list gives you free.
+- **Passing `include_bank_config=true` with `document_id`** — a `400`, not a bank copy. A
+  subset is not a bank.
+- **Expecting observations in the archive** — `include_observations` is whole-bank only,
+  by design. The target consolidates.
+- **Deleting from the source before verifying the target** — step 5 is the rollback point
+  and step 7 is irreversible.
+- **Treating the import's completion as the end** — an imported bank with no consolidation
+  run is facts without observations, and it looks fine.
+- **Cloning the source as the target** — carries the source's webhooks, which then fire
+  for the new bank.
 
 ## Migrating a bank to a new instance
 

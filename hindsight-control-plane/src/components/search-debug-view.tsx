@@ -1,6 +1,6 @@
 "use client";
 
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { useTranslations } from "next-intl";
 import { client } from "@/lib/api";
 import { resolveTemporalWindow } from "@/lib/temporal-window";
@@ -20,21 +20,14 @@ import {
 import { FactType, FactTypeFilter } from "@/components/fact-type-filter";
 import { Label } from "@/components/ui/label";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
-import {
-  Search,
-  Clock,
-  ChevronRight,
-  ChevronDown,
-  Database,
-  ArrowDown,
-  Calendar,
-} from "lucide-react";
+import { Search, Clock, ChevronRight, ChevronDown, ArrowDown, Calendar } from "lucide-react";
 import { Spinner } from "@/components/ui/spinner";
 import JsonView from "react18-json-view";
 import "react18-json-view/src/style.css";
 import { MemoryDetailModal } from "./memory-detail-modal";
 import { AttachmentStrip, RetainedAttachment } from "@/components/ui/inline-attachment-text";
 import { EntityChip, TagChip } from "@/components/ui/facet-chip";
+import { FEATURE_ICONS } from "@/lib/feature-icons";
 
 type Budget = "low" | "mid" | "high";
 type TagsMatch = "any" | "all" | "any_strict" | "all_strict" | "exact";
@@ -122,6 +115,13 @@ export function SearchDebugView() {
   // observations block — and "what is this fact about" is the first thing worth
   // seeing in a results list. Untick it to recall without the extra lookup.
   const [includeEntities, setIncludeEntities] = useState(true);
+  // null = not touched: the request omits it and the bank's resolved
+  // recall_prefer_observations decides, which is also what the switch shows.
+  // bankPreferObservations is null until (or if never) the bank config loads;
+  // then the switch's shown value is sent explicitly so it can't mislead.
+  const [preferObservations, setPreferObservations] = useState<boolean | null>(null);
+  const [bankPreferObservations, setBankPreferObservations] = useState<boolean | null>(null);
+  const shownPreferObservations = preferObservations ?? bankPreferObservations ?? false;
   const [windowStart, setWindowStart] = useState("");
   const [windowEnd, setWindowEnd] = useState("");
   const [tags, setTags] = useState("");
@@ -176,6 +176,22 @@ export function SearchDebugView() {
     setSelectedMemoryId(traceResult.id || traceResult.node_id || null);
   };
 
+  useEffect(() => {
+    setPreferObservations(null);
+    setBankPreferObservations(null);
+    if (!currentBank) return;
+    let cancelled = false;
+    client
+      .getBankConfig(currentBank)
+      .then((resp) => {
+        if (!cancelled) setBankPreferObservations(Boolean(resp.config.recall_prefer_observations));
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [currentBank]);
+
   const temporalWindow = resolveTemporalWindow(windowStart, windowEnd);
   // How many collapsed options differ from their defaults, so a hidden setting
   // still shows on the Options toggle.
@@ -184,6 +200,7 @@ export function SearchDebugView() {
     Boolean(queryDate),
     includeChunks,
     !includeEntities,
+    shownPreferObservations !== (bankPreferObservations ?? false),
     Boolean(tags.trim()),
     Boolean(windowStart || windowEnd),
   ].filter(Boolean).length;
@@ -239,6 +256,9 @@ export function SearchDebugView() {
           entities: includeEntities ? { max_tokens: 500 } : null,
           chunks: includeChunks ? { max_tokens: 8192 } : null,
         },
+        ...((preferObservations !== null || bankPreferObservations === null) && {
+          prefer_observations: shownPreferObservations,
+        }),
         ...(queryDate && { query_timestamp: queryDate }),
         ...(temporalWindow.value && { temporal_window: temporalWindow.value }),
         ...(parsedTags.length > 0 && { tags: parsedTags, tags_match: tagsMatch }),
@@ -263,7 +283,7 @@ export function SearchDebugView() {
     return (
       <Card className="border-dashed">
         <CardContent className="flex flex-col items-center justify-center py-16">
-          <Database className="h-12 w-12 text-muted-foreground mb-4" />
+          <FEATURE_ICONS.memoryBanks className="h-12 w-12 text-muted-foreground mb-4" />
           <h3 className="text-xl font-semibold mb-2">{t("noBankSelected")}</h3>
           <p className="text-muted-foreground">{t("noBankSelectedDescription")}</p>
         </CardContent>
@@ -378,6 +398,19 @@ export function SearchDebugView() {
                     />
                   </div>
                 </Row>
+                <Row
+                  label={t("preferObservations")}
+                  description={t("helpPreferObservations")}
+                  htmlFor="recall-prefer-observations"
+                >
+                  <div className="flex sm:justify-end">
+                    <Switch
+                      id="recall-prefer-observations"
+                      checked={shownPreferObservations}
+                      onCheckedChange={setPreferObservations}
+                    />
+                  </div>
+                </Row>
               </Section>
 
               <Section title={t("sectionFilters")}>
@@ -425,7 +458,7 @@ export function SearchDebugView() {
                       </Button>
                     )}
                   </div>
-                  <div className="flex items-center gap-2">
+                  <div className="flex flex-col gap-2 sm:flex-row sm:items-center">
                     <Input
                       type="datetime-local"
                       value={windowStart}
@@ -517,7 +550,7 @@ export function SearchDebugView() {
                 <Card className="border-orange-500/30 bg-orange-500/5">
                   <CardHeader className="py-3">
                     <CardTitle className="text-base flex items-center gap-2">
-                      <Database className="h-4 w-4 text-orange-500" />
+                      <FEATURE_ICONS.observations className="h-4 w-4 text-orange-500" />
                       <span>Observations</span>
                       <span className="text-xs text-muted-foreground">({observations.length})</span>
                     </CardTitle>
@@ -547,7 +580,7 @@ export function SearchDebugView() {
                 {results.length === 0 && (!observations || observations.length === 0) ? (
                   <Card>
                     <CardContent className="flex flex-col items-center justify-center py-12">
-                      <Search className="h-12 w-12 text-muted-foreground mb-4" />
+                      <FEATURE_ICONS.memories className="h-12 w-12 text-muted-foreground mb-4" />
                       <p className="text-muted-foreground">{t("noMemoriesFound")}</p>
                     </CardContent>
                   </Card>
@@ -1091,7 +1124,7 @@ export function SearchDebugView() {
                               </div>
                               <div className="text-sm text-muted-foreground mt-0.5">
                                 <span className="font-mono text-xs">
-                                  reranker_score × recency_boost(±10%) × temporal_boost(±10%) ×
+                                  reranker_score × recency_boost × temporal_boost(±10%) ×
                                   proof_boost(±5%)
                                 </span>
                               </div>
@@ -1130,8 +1163,14 @@ export function SearchDebugView() {
                                 // the displayed total (e.g. 0.999 × recency-boost 1.100 ≈ 1.099).
                                 const boost = (signal: number, alpha: number) =>
                                   1 + alpha * (signal - 0.5);
+                                // recency_boost is sent by servers that make the recency
+                                // weight configurable; older ones always used 0.2.
                                 const recBoost =
-                                  sc.recency !== undefined ? boost(sc.recency, 0.2) : undefined;
+                                  sc.recency_boost !== undefined
+                                    ? sc.recency_boost
+                                    : sc.recency !== undefined
+                                      ? boost(sc.recency, 0.2)
+                                      : undefined;
                                 const tmpBoost =
                                   sc.temporal !== undefined ? boost(sc.temporal, 0.2) : undefined;
                                 const proofBoost =
@@ -1271,7 +1310,7 @@ export function SearchDebugView() {
       {!loading && !results && (
         <Card className="border-dashed">
           <CardContent className="flex flex-col items-center justify-center py-16">
-            <Search className="h-12 w-12 text-muted-foreground mb-4" />
+            <FEATURE_ICONS.recall className="h-12 w-12 text-muted-foreground mb-4" />
             <h3 className="text-lg font-semibold mb-2">{t("readyToRecall")}</h3>
             <p className="text-muted-foreground text-center max-w-md">
               {t("readyToRecallDescription")}

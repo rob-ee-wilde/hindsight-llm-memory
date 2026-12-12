@@ -120,6 +120,16 @@ func main() {
 	}
 	// [/docs:list-mental-models]
 
+	// [docs:search-mental-models]
+	// Hybrid search (full-text + vector) over every mental model, the ones behind pages included
+	results, _, _ := client.MentalModelsAPI.SearchMentalModels(ctx, mmBankID).
+		Q("team communication").Limit(5).Execute()
+
+	for _, hit := range results.Results {
+		fmt.Printf("%.3f  %s: %s\n", hit.Score, hit.Name, hit.Snippet)
+	}
+	// [/docs:search-mental-models]
+
 	if len(mentalModels.GetItems()) == 0 {
 		fmt.Println("mental-models.go: All examples passed (no mental models created yet)")
 		cleanupMentalModels(client, ctx, apiURL)
@@ -143,6 +153,16 @@ func main() {
 
 	fmt.Printf("Refresh operation ID: %s\n", refreshResult.GetOperationId())
 	// [/docs:refresh-mental-model]
+
+	// [docs:full-refresh-mental-model]
+	// Rewrite the content from scratch this once; the model keeps its mode
+	fullReq := hindsight.NewRefreshMentalModelRequest()
+	fullReq.SetMode("full")
+	fullResult, _, _ := client.MentalModelsAPI.RefreshMentalModel(ctx, mmBankID, mentalModelID).
+		RefreshMentalModelRequest(*fullReq).Execute()
+
+	fmt.Printf("Full refresh operation ID: %s\n", fullResult.GetOperationId())
+	// [/docs:full-refresh-mental-model]
 
 	// [docs:clear-mental-model]
 	// Clear a mental model's content, then refresh for a full re-synthesis

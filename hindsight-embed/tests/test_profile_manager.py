@@ -2,7 +2,12 @@
 
 import builtins
 import json
+import os
 import pathlib
+import re
+import stat
+import subprocess
+import sys
 from pathlib import Path
 from unittest.mock import Mock, patch
 
@@ -10,8 +15,11 @@ import pytest
 
 from hindsight_embed.profile_manager import (
     ProfileManager,
+    parse_env_file,
     resolve_active_profile,
+    set_cli_profile_override,
     validate_profile_exists,
+    write_private_file,
 )
 
 
@@ -23,8 +31,6 @@ def temp_hindsight_dir(tmp_path, monkeypatch):
     This works with the dynamic path resolution in ProfileManager.
     """
     # Clear any CLI profile override for test isolation
-    from hindsight_embed.cli import set_cli_profile_override
-
     set_cli_profile_override(None)
 
     # Clear HINDSIGHT_EMBED_PROFILE env var
@@ -50,6 +56,31 @@ def profile_manager(temp_hindsight_dir):
 
 class TestProfileManager:
     """Tests for ProfileManager class."""
+
+    @pytest.mark.skipif(sys.platform == "win32", reason="POSIX file modes")
+    def test_profile_file_stays_owner_only(self, profile_manager, temp_hindsight_dir):
+        """A profile holds API keys: create and every rewrite leave it 0600 (#7053)."""
+        old_umask = os.umask(0o022)
+        try:
+            profile_manager.create_profile("keys", {"HINDSIGHT_API_LLM_API_KEY": "sk-test"})
+            config_path = temp_hindsight_dir / "profiles" / "keys.env"
+            assert stat.S_IMODE(config_path.stat().st_mode) == 0o600
+
+            # A rewrite (what `profile set-env` does) must not widen it back to 0644.
+            profile_manager.create_profile("keys", {"HINDSIGHT_API_LLM_PROVIDER": "openai"})
+            assert stat.S_IMODE(config_path.stat().st_mode) == 0o600
+        finally:
+            os.umask(old_umask)
+
+    @pytest.mark.skipif(sys.platform == "win32", reason="POSIX file modes")
+    def test_write_private_file_tightens_existing_file(self, tmp_path):
+        """An existing world-readable file is narrowed to 0600 before the secret lands (#7053)."""
+        path = tmp_path / "embed"
+        path.write_text("old")
+        path.chmod(0o644)
+        write_private_file(path, "HINDSIGHT_API_LLM_API_KEY=sk-test\n")
+        assert stat.S_IMODE(path.stat().st_mode) == 0o600
+        assert path.read_text() == "HINDSIGHT_API_LLM_API_KEY=sk-test\n"
 
     def test_create_profile_success(self, profile_manager, temp_hindsight_dir):
         """Test creating a new profile."""
@@ -430,10 +461,7 @@ class TestResolveActiveProfile:
         profile_manager.create_profile("from-file", {"KEY": "value"})
         profile_manager.set_active_profile("from-file")
 
-        # Import cli to set override
-        from hindsight_embed import cli
-
-        cli.set_cli_profile_override("from-flag")
+        set_cli_profile_override("from-flag")
 
         # Env var should win
         assert resolve_active_profile() == "from-env"
@@ -446,10 +474,7 @@ class TestResolveActiveProfile:
         profile_manager.create_profile("from-file", {"KEY": "value"})
         profile_manager.set_active_profile("from-file")
 
-        # Import cli to set override
-        from hindsight_embed import cli
-
-        cli.set_cli_profile_override("from-flag")
+        set_cli_profile_override("from-flag")
 
         # CLI flag should win
         assert resolve_active_profile() == "from-flag"
@@ -459,9 +484,7 @@ class TestResolveActiveProfile:
         # No env var or CLI flag
         monkeypatch.delenv("HINDSIGHT_EMBED_PROFILE", raising=False)
 
-        from hindsight_embed import cli
-
-        cli.set_cli_profile_override(None)
+        set_cli_profile_override(None)
 
         profile_manager.create_profile("from-file", {"KEY": "value"})
         profile_manager.set_active_profile("from-file")
@@ -474,12 +497,30 @@ class TestResolveActiveProfile:
         # No env var, CLI flag, or active file
         monkeypatch.delenv("HINDSIGHT_EMBED_PROFILE", raising=False)
 
-        from hindsight_embed import cli
-
-        cli.set_cli_profile_override(None)
+        set_cli_profile_override(None)
 
         # Default should be used
         assert resolve_active_profile() == ""
+
+    def test_cli_flag_applies_under_python_m(self, profile_manager):
+        """`python -m hindsight_embed.cli --profile X` must resolve X (#5543).
+
+        That form loads cli.py twice (as __main__ and as hindsight_embed.cli), so
+        this has to run in a real subprocess to catch the bug.
+        """
+        profile_manager.create_profile("demo", 9177, {"KEY": "value"})
+
+        result = subprocess.run(
+            [sys.executable, "-m", "hindsight_embed.cli", "--profile", "demo", "profile", "show"],
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+
+        assert result.returncode == 0, result.stderr
+        out = re.sub(r"\x1b\[[0-9;]*m", "", result.stdout)
+        assert "Active profile: demo" in out
+        assert "Port: 9177" in out
 
 
 class TestValidateProfileExists:
@@ -506,3 +547,25 @@ class TestValidateProfileExists:
         captured = capsys.readouterr()
         assert "Profile 'nonexistent' not found" in captured.err
         assert "hindsight-embed configure --profile nonexistent" in captured.err
+
+
+def test_parse_env_file_strips_dotenv_quotes(tmp_path):
+    """A hand-written KEY="value" must not forward its quotes (#5301)."""
+    env_file = tmp_path / "p.env"
+    env_file.write_text(
+        'HINDSIGHT_API_LLM_API_KEY="test-key"\n'
+        "export HINDSIGHT_API_LLM_MODEL='gpt-4.1-mini'\n"
+        'HINDSIGHT_API_PORT="9100"\n'
+        "# comment\n"
+        'MISMATCHED="value\n'
+        "PLAIN=a=b\n",
+        encoding="utf-8",
+    )
+    assert parse_env_file(env_file) == {
+        "HINDSIGHT_API_LLM_API_KEY": "test-key",
+        "HINDSIGHT_API_LLM_MODEL": "gpt-4.1-mini",
+        "HINDSIGHT_API_PORT": "9100",
+        "MISMATCHED": '"value',
+        "PLAIN": "a=b",
+    }
+    assert parse_env_file(tmp_path / "missing.env") == {}

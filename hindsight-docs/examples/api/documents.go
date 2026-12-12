@@ -69,6 +69,18 @@ func main() {
 	fmt.Printf("Memory units: %d\n", doc.GetMemoryUnitCount())
 	// [/docs:document-get]
 
+	// [docs:document-history]
+	// What each retain, fact edit and consolidation did to this document, newest first
+	history, _, err := client.DocumentsAPI.GetDocumentHistory(ctx, "my-bank", "meeting-2024-03-15").Limit(50).Execute()
+	if err != nil {
+		log.Fatalf("Failed to get document history: %v", err)
+	}
+	for _, event := range history.GetItems() {
+		removed := event.GetObservationsRemoved()
+		fmt.Printf("%s: +%d facts, observations removed: %v\n", event.GetKind(), event.GetFactsAdded(), removed.GetIds())
+	}
+	// [/docs:document-history]
+
 	// [docs:document-update-tags]
 	// Replace the document's tags (the full set it should end up with)
 	updateResult, _, err := client.DocumentsAPI.UpdateDocument(ctx, "my-bank", "meeting-2024-03-15").
@@ -91,6 +103,28 @@ func main() {
 		log.Fatalf("Expected no tags after clearing, got %v (err %v)", cleared.GetTags(), err)
 	}
 
+	// Start from two tags so the partial update below has one to remove and one to keep.
+	if _, _, err = client.DocumentsAPI.UpdateDocument(ctx, "my-bank", "meeting-2024-03-15").
+		UpdateDocumentRequest(hindsight.UpdateDocumentRequest{Tags: []string{"team-a", "team-b"}}).
+		Execute(); err != nil {
+		log.Fatalf("Failed to set tags: %v", err)
+	}
+
+	// [docs:document-update-tags-partial]
+	// Add one tag and remove another; every other tag stays
+	_, _, err = client.DocumentsAPI.UpdateDocument(ctx, "my-bank", "meeting-2024-03-15").
+		UpdateDocumentRequest(hindsight.UpdateDocumentRequest{AddTags: []string{"team-c"}, RemoveTags: []string{"team-a"}}).
+		Execute()
+	if err != nil {
+		log.Fatalf("Failed to update tags: %v", err)
+	}
+	// [/docs:document-update-tags-partial]
+
+	partial, _, err := client.DocumentsAPI.GetDocument(ctx, "my-bank", "meeting-2024-03-15").Execute()
+	if err != nil || fmt.Sprint(partial.GetTags()) != "[team-b team-c]" {
+		log.Fatalf("Expected [team-b team-c] after the partial update, got %v (err %v)", partial.GetTags(), err)
+	}
+
 	// [docs:document-delete]
 	client.DocumentsAPI.DeleteDocument(ctx, "my-bank", "meeting-2024-03-15").Execute()
 	// [/docs:document-delete]
@@ -104,6 +138,15 @@ func main() {
 	for _, d := range docs.Items {
 		fmt.Printf("%s: %d memories\n", d.Id, d.GetMemoryUnitCount())
 	}
+
+	// Compound tag filter: tagged team-a OR team-b, and NOT archived (JSON-encoded)
+	grouped, _, err := client.DocumentsAPI.ListDocuments(ctx, "my-bank").
+		TagGroups(`[{"or":[{"tags":["team-a"]},{"tags":["team-b"]}]},{"not":{"tags":["archived"]}}]`).
+		Execute()
+	if err != nil {
+		log.Fatalf("Failed to list documents: %v", err)
+	}
+	fmt.Printf("Grouped: %d documents\n", grouped.Total)
 	// [/docs:document-list]
 
 	// Cleanup (not shown in docs)

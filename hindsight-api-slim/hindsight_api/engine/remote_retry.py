@@ -10,6 +10,7 @@ by passing a policy rather than by re-deriving what "transient" means.
 
 import asyncio
 import logging
+import random
 import threading
 import time
 from collections.abc import Awaitable, Callable
@@ -31,6 +32,12 @@ T = TypeVar("T")
 # Everything else in the 4xx range (auth, validation, not-found) is a client-side
 # problem that retrying cannot fix.
 _TRANSIENT_STATUS_CODES = frozenset({408, 409, 425, 429})
+
+# Our own exception types that declare a failure permanent: a content-policy
+# refusal or a rejected credential repeats on every replay, whatever transport
+# error it was raised from. Matched by name, like the set below, because
+# llm_interface sits above this module in the import graph.
+_PERMANENT_EXCEPTION_NAMES = frozenset({"ProviderAuthError", "ProviderContentPolicyError"})
 
 # Exception class names treated as transient when the exception carries no HTTP
 # status code. Matching by name keeps this module free of a hard litellm/openai
@@ -129,16 +136,36 @@ def status_code_of(exc: BaseException) -> int | None:
 
 def is_transient_remote_error(exc: BaseException) -> bool:
     """
-    Return True when ``exc`` is worth retrying.
+    Return True when ``exc``, or the error it was raised from, is worth retrying.
 
     A status code, when present, is authoritative: 5xx and the transient 4xx set
     are retryable, every other 4xx (401/403 auth, 400/422 validation, 404) is
     permanent and must fail fast. Without a status code we fall back to
     transport-level exception types and known SDK exception names.
+
+    Each layer that wraps an error with ``raise ... from`` is followed down to the
+    one that carries the verdict: a reranker 429 two wrappers under a reflect tool
+    failure is still a 429 (#6140). The outermost link that has a verdict wins, so
+    a wrapper with its own status code, or one that already declared the failure
+    permanent (a content refusal, a rejected key), is never overruled by what it wraps.
     """
-    status = status_code_of(exc)
-    if status is not None:
-        return status >= 500 or status in _TRANSIENT_STATUS_CODES
+    seen: set[int] = set()
+    link: BaseException | None = exc
+    while link is not None and id(link) not in seen:
+        seen.add(id(link))
+        if any(cls.__name__ in _PERMANENT_EXCEPTION_NAMES for cls in type(link).__mro__):
+            return False
+        status = status_code_of(link)
+        if status is not None:
+            return status >= 500 or status in _TRANSIENT_STATUS_CODES
+        if _is_transient_transport_error(link):
+            return True
+        link = link.__cause__
+    return False
+
+
+def _is_transient_transport_error(exc: BaseException) -> bool:
+    """A transport-level failure or known SDK error name, for errors without a status code."""
     if isinstance(exc, (httpx.TimeoutException, httpx.NetworkError, httpx.RemoteProtocolError)):
         return True
     if isinstance(exc, (aiohttp.ClientConnectionError, aiohttp.ClientPayloadError)):
@@ -146,6 +173,12 @@ def is_transient_remote_error(exc: BaseException) -> bool:
     if isinstance(exc, (TimeoutError, ConnectionError)):
         return True
     return type(exc).__name__ in _TRANSIENT_EXCEPTION_NAMES
+
+
+def jittered_backoff(attempt: int, initial_backoff: float, max_backoff: float) -> float:
+    """Exponential backoff for ``attempt`` (0-based), capped at ``max_backoff``, with +/-20% jitter."""
+    backoff = min(initial_backoff * (2**attempt), max_backoff)
+    return backoff * random.uniform(0.8, 1.2)
 
 
 def _retry_delay_for(
@@ -183,9 +216,7 @@ def _retry_delay_for(
         )
         return None
 
-    backoff = min(policy.initial_backoff * (2**attempt), policy.max_backoff)
-    jitter = backoff * 0.2 * (2 * (time.time() % 1) - 1)
-    sleep_for = min(max(0.0, backoff + jitter), budget.remaining)
+    sleep_for = min(jittered_backoff(attempt, policy.initial_backoff, policy.max_backoff), budget.remaining)
     budget.spend(sleep_for)
     logger.warning(
         f"{provider} call failed (attempt {attempt + 1}/{attempts}, {status_label}), "

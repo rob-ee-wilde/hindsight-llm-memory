@@ -5,7 +5,6 @@ guard the fix in CI — unlike the real-LLM integration test, which only trigger
 the path stochastically.
 """
 
-from hindsight_api.engine.response_models import LLMCallResult, TokenUsage
 import logging
 import types
 import uuid
@@ -30,7 +29,8 @@ from hindsight_api.engine.consolidation.consolidator import (
     _TemporalBounds,
 )
 from hindsight_api.engine.db_utils import acquire_with_retry
-from hindsight_api.engine.memories import RecallArms
+from hindsight_api.engine.memories import RecallArms, get_memories
+from hindsight_api.engine.response_models import LLMCallResult, TokenUsage
 from hindsight_api.engine.search.types import RetrievalResult
 
 #: Dates the skipped CREATE would have been stamped with; the fold must carry them onto the twin.
@@ -375,8 +375,8 @@ def test_dedup_decision_legacy_raw_text_defaults_to_keep(caplog) -> None:
 def test_dedup_prompt_contract_requests_json_not_key_value() -> None:
     prompt = _DEDUP_PROMPT.format(new="The agent checked health at 14:07.", existing="Health was checked.")
 
-    assert '{"action": "merge", "text": "...", "reason": "..."}' in prompt
-    assert '{"action": "keep", "text": "", "reason": "..."}' in prompt
+    assert '{"action": "merge", "reason": "...", "text": "..."}' in prompt
+    assert '{"action": "keep", "reason": "...", "text": ""}' in prompt
     assert '"text" to an empty string' in prompt
     assert "Do NOT use key=value" in prompt
     assert 'respond action="merge"' not in prompt
@@ -536,6 +536,21 @@ async def test_dedup_update_excludes_self() -> None:
     conn.execute.assert_not_called()
 
 
+async def test_dedup_probe_skips_keyword_arm() -> None:
+    # Dedup reads only the dense arm; asking for the keyword arm ranks every matching observation
+    # just to discard it (seconds per probe on large banks, #7368). Both create and update probes.
+    kwargs, _, _ = _ctx()
+    with _patch_embed(), _patch_probe([]) as get_store:
+        await _dedup_reconcile_create(**kwargs)
+        create_call = get_store().recall_unified.await_args
+    kwargs, _, _ = _update_ctx()
+    with _patch_probe([]) as get_store:
+        await _dedup_reconcile_update(**kwargs)
+        update_call = get_store().recall_unified.await_args
+    assert create_call.kwargs["enable_text_search"] is False
+    assert update_call.kwargs["enable_text_search"] is False
+
+
 async def test_dedup_update_no_twin_above_threshold() -> None:
     kwargs, conn, llm = _update_ctx(threshold=0.97)
     with _patch_probe([_obs("loosely related", 0.8)]):
@@ -633,6 +648,9 @@ async def test_dedup_create_fold_uses_only_live_new_sources() -> None:
     assert conn.fetchval.await_args.args[2] == [live_source_id]
 
 
+# Seeds source liveness through a mocked `conn`, which a store-owned bank never reads: the
+# preflight asks the store, finds nothing, and short-circuits before the behaviour under test.
+@pytest.mark.memory_backend_incompatible
 async def test_dedup_create_all_new_sources_deleted_returns_none() -> None:
     kwargs, conn, llm = _ctx()
     kwargs["create_source_ids"] = [uuid.uuid4(), uuid.uuid4()]
@@ -687,6 +705,9 @@ async def test_dedup_update_fold_uses_only_live_updated_sources() -> None:
     conn.execute.assert_awaited()  # fold succeeded → updated row deleted
 
 
+# Seeds source liveness through a mocked `conn`, which a store-owned bank never reads: the
+# preflight asks the store, finds nothing, and short-circuits before the behaviour under test.
+@pytest.mark.memory_backend_incompatible
 async def test_dedup_update_all_updated_sources_deleted_skips_fold_and_delete() -> None:
     kwargs, conn, llm = _update_ctx()
     conn.fetchrow_result = {"source_memory_ids": [uuid.uuid4(), uuid.uuid4()]}
@@ -705,10 +726,15 @@ async def test_dedup_update_all_updated_sources_deleted_skips_fold_and_delete() 
 
 
 def _batch_engine():
-    return types.SimpleNamespace(_consolidation_llm_config=types.SimpleNamespace(with_config=lambda *a, **k: object()))
+    return types.SimpleNamespace(
+        embeddings=object(),
+        _consolidation_llm_config=types.SimpleNamespace(with_config=lambda *a, **k: object()),
+        _validator_with_hook=lambda name: None,
+        decision_engine_for=lambda operation: None,
+    )
 
 
-async def _run_create_batch(create_action_result: str):
+async def _run_create_batch(create_action_result: str, twin_id: str | None = None):
     from hindsight_api.engine.consolidation import consolidator as C
 
     mem_id = str(uuid.uuid4())
@@ -721,19 +747,33 @@ async def _run_create_batch(create_action_result: str):
             "_find_related_observations",
             new=AsyncMock(return_value=types.SimpleNamespace(results=[], source_facts={})),
         ),
+        patch.object(
+            C.embedding_utils,
+            "generate_embeddings_batch",
+            new=AsyncMock(side_effect=lambda _backend, texts, **_kw: [[0.1] for _ in texts]),
+        ),
         patch.object(C, "_consolidate_batch_with_llm", new=AsyncMock(return_value=llm_result)),
         patch.object(C, "_effective_scope_limit", return_value=-1),
         patch.object(C, "_config_for_scope", side_effect=lambda config, _tags: config),
         patch.object(C, "_dedup_active", return_value=True),
-        patch.object(C, "_any_live_source_memory", new=AsyncMock(return_value=True)),
-        patch.object(C, "_embed_observation_text", new=AsyncMock(return_value="[0.1, 0.2, 0.3]")),
-        # No twin above threshold: the adjudicator's no-merge verdict is what makes the
-        # batch fall through to the CREATE.
+        patch.object(C, "_live_source_ids", new=AsyncMock(side_effect=lambda _pool, _bank, ids: {str(i) for i in ids})),
+        patch.object(
+            C,
+            "_embed_observation_texts",
+            new=AsyncMock(side_effect=lambda _engine, texts, _perf: {t: "[0.1, 0.2, 0.3]" for t in texts}),
+        ),
+        # No twin by default: the adjudicator's no-merge verdict is what makes the batch fall
+        # through to the CREATE. With ``twin_id`` it calls a merge, and the fold succeeds.
         patch.object(
             C,
             "_dedup_adjudicate",
-            new=AsyncMock(return_value=_DedupOutcome(best_id=None, merged_text="", should_merge=False)),
+            new=AsyncMock(
+                return_value=_DedupOutcome(best_id=twin_id, merged_text="twin", should_merge=twin_id is not None)
+            ),
         ),
+        patch.object(C, "_apply_dedup_create_fold", new=AsyncMock(return_value=twin_id)),
+        # The twin joins the write set; locking it reads rows this fake connection does not model.
+        patch("hindsight_api.engine.memories.pg.consolidation.lock_consolidation_write_set", new=AsyncMock()),
         patch.object(C, "_apply_create_action", new=AsyncMock(return_value=create_action_result)) as create_action,
     ):
         result = await C._process_memory_batch(
@@ -743,11 +783,15 @@ async def _run_create_batch(create_action_result: str):
             bank_id="bank1",
             memories=memories,
             request_context=object(),
-            config=object(),
+            # The fold logs the threshold it merged at.
+            config=types.SimpleNamespace(consolidation_dedup_threshold=0.97),
         )
     return result, create_action, mem_id
 
 
+# Seeds source liveness through a mocked `conn`, which a store-owned bank never reads: the
+# preflight asks the store, finds nothing, and short-circuits before the behaviour under test.
+@pytest.mark.memory_backend_incompatible
 async def test_process_batch_creates_when_dedup_target_vanished() -> None:
     # Caller contract: when the adjudicator finds no twin to fold into, _process_memory_batch
     # must still CREATE the observation instead of dropping it.
@@ -759,6 +803,20 @@ async def test_process_batch_creates_when_dedup_target_vanished() -> None:
     assert result == ([{"action": "created"}], 0, False)
 
 
+# Seeds source liveness through a mocked `conn`, which a store-owned bank never reads: the
+# preflight asks the store, finds nothing, and short-circuits before the behaviour under test.
+@pytest.mark.memory_backend_incompatible
+async def test_process_batch_reports_merged_when_create_folds_into_twin() -> None:
+    # #7061: a CREATE folded into its existing twin wrote no observation. Reported as
+    # "created", it hid every merge from the stats (observations_merged was always 0).
+    result, create_action, _mem_id = await _run_create_batch("created", twin_id=str(uuid.uuid4()))
+    create_action.assert_not_awaited()
+    assert result == ([{"action": "merged"}], 0, False)
+
+
+# Seeds source liveness through a mocked `conn`, which a store-owned bank never reads: the
+# preflight asks the store, finds nothing, and short-circuits before the behaviour under test.
+@pytest.mark.memory_backend_incompatible
 async def test_process_batch_reports_skipped_when_create_skipped() -> None:
     # _apply_create_action returns "skipped" (all sources deleted in the write txn) ->
     # _process_memory_batch must NOT mark the memory created; it falls through to skipped.
@@ -766,7 +824,127 @@ async def test_process_batch_reports_skipped_when_create_skipped() -> None:
     assert result == ([{"action": "skipped", "reason": "no_durable_knowledge"}], 0, False)
 
 
+# Seeds source liveness through a mocked `conn`, which a store-owned bank never reads: the
+# preflight asks the store, finds nothing, and short-circuits before the behaviour under test.
+@pytest.mark.memory_backend_incompatible
 async def test_process_batch_reports_created_when_create_created() -> None:
     # _apply_create_action returns "created" -> the memory is marked created.
     result, _create_action, _mem_id = await _run_create_batch("created")
     assert result == ([{"action": "created"}], 0, False)
+
+
+# Seeds source liveness through a mocked `conn`, which a store-owned bank never reads: the
+# preflight asks the store, finds nothing, and short-circuits before the behaviour under test.
+@pytest.mark.memory_backend_incompatible
+async def test_process_batch_embeds_all_actions_in_one_call() -> None:
+    # #5552: a response's actions are embedded in ONE embedder call, not one call per action.
+    # A create that copies an update's text is dropped before the call, so it is not embedded.
+    # So is an action with blank text: embedders that reject empty input would fail the batch.
+    from hindsight_api.engine.consolidation import consolidator as C
+
+    mem_ids = [str(uuid.uuid4()) for _ in range(3)]
+    memories = [{"id": mid, "text": f"fact {i}", "tags": []} for i, mid in enumerate(mem_ids)]
+    obs_id = uuid.uuid4()
+    observation = types.SimpleNamespace(id=obs_id, text="Old observation.")
+    llm_result = C._BatchLLMResult(
+        updates=[
+            C._UpdateAction(observation_id=str(obs_id), text="Updated.", source_fact_ids=[mem_ids[0]]),
+            C._UpdateAction(observation_id=str(obs_id), text="  ", source_fact_ids=[mem_ids[1]]),
+        ],
+        creates=[
+            C._CreateAction(text="First new.", source_fact_ids=[mem_ids[1]]),
+            C._CreateAction(text="Second new.", source_fact_ids=[mem_ids[2]]),
+            C._CreateAction(text="Updated.", source_fact_ids=[mem_ids[2]]),
+            C._CreateAction(text="", source_fact_ids=[mem_ids[2]]),
+        ],
+    )
+    embed = AsyncMock(side_effect=lambda _backend, texts, **_kw: [[float(i)] for i in range(len(texts))])
+    with (
+        patch.object(
+            C,
+            "_find_related_observations",
+            new=AsyncMock(return_value=types.SimpleNamespace(results=[observation], source_facts={})),
+        ),
+        patch.object(C, "_consolidate_batch_with_llm", new=AsyncMock(return_value=llm_result)),
+        patch.object(C, "_effective_scope_limit", return_value=-1),
+        patch.object(C, "_config_for_scope", side_effect=lambda config, _tags: config),
+        patch.object(C, "_dedup_active", return_value=False),
+        patch.object(C, "_live_source_ids", new=AsyncMock(side_effect=lambda _pool, _bank, ids: {str(i) for i in ids})),
+        patch.object(C.embedding_utils, "generate_embeddings_batch", new=embed),
+        # The write set's up-front lock (#5433) reads the observation's sources, a query this fake
+        # connection does not model; this test is about the embedder call, not the locks.
+        patch.object(get_memories(), "lock_consolidation_write_set", new=AsyncMock()),
+        patch.object(C, "_apply_update_action", new=AsyncMock(return_value="updated")) as update_action,
+        patch.object(C, "_apply_create_action", new=AsyncMock(return_value="created")) as create_action,
+    ):
+        await C._process_memory_batch(
+            pool=_DedupBackend(_DedupConn()),
+            memory_engine=types.SimpleNamespace(
+                embeddings=object(),
+                _consolidation_llm_config=types.SimpleNamespace(with_config=lambda *a, **k: object()),
+                _validator_with_hook=lambda name: None,
+                decision_engine_for=lambda operation: None,
+            ),
+            llm_config=object(),
+            bank_id="bank1",
+            memories=memories,
+            request_context=object(),
+            config=object(),
+        )
+    # The first call is the recall queries (#5647); the second is every action's text.
+    assert embed.await_count == 2
+    assert embed.await_args.args[1] == ["Updated.", "First new.", "Second new."]
+    assert update_action.await_count == 1
+    assert update_action.await_args.kwargs["prepared"].embedding_str == "[0.0]"
+    assert [c.kwargs["prepared"].embedding_str for c in create_action.await_args_list] == ["[1.0]", "[2.0]"]
+
+
+async def test_process_batch_embeds_recall_queries_in_one_call() -> None:
+    # #5647: the batch's related-observation recalls get their query vectors from ONE
+    # embedder call, made query-side, and each recall gets the vector of its own fact.
+    from hindsight_api.engine.consolidation import consolidator as C
+
+    memories = [{"id": str(uuid.uuid4()), "text": f"fact {i}", "tags": []} for i in range(3)]
+    embed = AsyncMock(side_effect=lambda _backend, texts, **_kw: [[float(i)] for i in range(len(texts))])
+    find = AsyncMock(return_value=types.SimpleNamespace(results=[], source_facts={}))
+    with (
+        patch.object(C, "_find_related_observations", new=find),
+        patch.object(C, "_consolidate_batch_with_llm", new=AsyncMock(return_value=C._BatchLLMResult())),
+        patch.object(C, "_effective_scope_limit", return_value=-1),
+        patch.object(C, "_config_for_scope", side_effect=lambda config, _tags: config),
+        patch.object(C, "_dedup_active", return_value=False),
+        patch.object(C, "_live_source_ids", new=AsyncMock(side_effect=lambda _pool, _bank, ids: {str(i) for i in ids})),
+        patch.object(C.embedding_utils, "generate_embeddings_batch", new=embed),
+    ):
+        await C._process_memory_batch(
+            pool=_DedupBackend(_DedupConn()),
+            memory_engine=_batch_engine(),
+            llm_config=object(),
+            bank_id="bank1",
+            memories=memories,
+            request_context=object(),
+            config=object(),
+        )
+    embed.assert_awaited_once()
+    assert embed.await_args.args[1] == ["fact 0", "fact 1", "fact 2"]
+    assert embed.await_args.kwargs["input_type"] == "query"
+    assert {c.kwargs["query"]: c.kwargs["query_embedding"] for c in find.await_args_list} == {
+        "fact 0": [0.0],
+        "fact 1": [1.0],
+        "fact 2": [2.0],
+    }
+
+
+def test_dedup_key_order_survives_ollama_alphabetical_sort() -> None:
+    """Ollama's native path sorts schema properties alphabetically (ollama/ollama#18717).
+
+    The grammar then forces that order. If the prompt shows another order, the model
+    tries to write a key the grammar forbids and keeps generating inside ``text``,
+    stalling consolidation (#6952). Schema order, sorted order and prompt order must agree.
+    """
+    keys = list(_DedupDecision.model_json_schema()["properties"])
+    assert keys == sorted(keys)
+    for shape in ('{{"action": "merge"', '{{"action": "keep"'):
+        line = next(ln for ln in _DEDUP_PROMPT.splitlines() if ln.startswith(shape))
+        positions = [line.index(f'"{k}"') for k in keys]
+        assert positions == sorted(positions), line

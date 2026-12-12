@@ -60,6 +60,30 @@ describe("ControlPlaneClient error handling", () => {
     );
   });
 
+  it("sends a refused UI session to the login form", async () => {
+    fetchSpy.mockResolvedValueOnce(
+      new Response(JSON.stringify({ error: "Unauthorized" }), {
+        status: 401,
+        headers: { "x-hindsight-session-required": "1" },
+      })
+    );
+
+    await expect(client.getBankConfig("bank-a")).rejects.toThrow("Unauthorized");
+    expect(window.location.href).toBe("/login?returnTo=%2Fen%2Fdashboard");
+  });
+
+  it("keeps a valid session on the page when the dataplane answers 401", async () => {
+    fetchSpy.mockResolvedValueOnce(
+      new Response(
+        JSON.stringify({ error: "Failed to fetch bank config", upstream: { status: 401 } }),
+        { status: 401 }
+      )
+    );
+
+    await expect(client.getBankConfig("bank-a")).rejects.toMatchObject({ status: 401 });
+    expect(window.location.href).toBe("");
+  });
+
   it("does not show upstream response details for 5xx failures", async () => {
     fetchSpy.mockResolvedValueOnce(
       new Response(
@@ -82,6 +106,45 @@ describe("ControlPlaneClient error handling", () => {
         description: "HTTP 500",
       })
     );
+  });
+
+  it("reads every knowledge bank page by page until the total", async () => {
+    const bank = (id: string) => ({ bank_id: id });
+    fetchSpy
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify({ banks: [bank("a"), bank("b")], total: 3, limit: 100, offset: 0 }))
+      )
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify({ banks: [bank("c")], total: 3, limit: 100, offset: 2 }))
+      );
+
+    const banks = await client.listAllKnowledgeBanks();
+
+    expect(banks.map((b) => b.bank_id)).toEqual(["a", "b", "c"]);
+    expect(String(fetchSpy.mock.calls[1][0])).toContain("offset=2");
+    expect(fetchSpy).toHaveBeenCalledTimes(2);
+  });
+
+  it("hands a knowledge search its 503 reason, without a toast", async () => {
+    fetchSpy.mockResolvedValueOnce(
+      new Response(JSON.stringify({ detail: "knowledge embedder unavailable" }), { status: 503 })
+    );
+
+    await expect(
+      client.searchKnowledgeBank("docs", { query: "q", max_tokens: 500 })
+    ).rejects.toMatchObject({ message: "knowledge embedder unavailable", status: 503 });
+    expect(toast.error).not.toHaveBeenCalled();
+    expect(toast.warning).not.toHaveBeenCalled();
+  });
+
+  it("still hides a knowledge search's 500 details", async () => {
+    fetchSpy.mockResolvedValueOnce(
+      new Response(JSON.stringify({ detail: "Traceback ..." }), { status: 500 })
+    );
+
+    await expect(
+      client.searchKnowledgeBank("docs", { query: "q", max_tokens: 500 })
+    ).rejects.toMatchObject({ message: "HTTP 500", status: 500 });
   });
 });
 
@@ -264,7 +327,7 @@ describe("ControlPlaneClient direct fetch error formatting", () => {
     });
   });
 
-  it("passes the knowledge-base export flag to the transfer route", async () => {
+  it("passes the pages export flag to the transfer route", async () => {
     fetchSpy.mockResolvedValueOnce(new Response(new Blob(["zip"]), { status: 200 }));
 
     await client.exportDocuments("bank-a", undefined, false, true);

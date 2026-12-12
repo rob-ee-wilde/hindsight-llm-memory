@@ -21,15 +21,21 @@ from hindsight_api.api import create_app
 from hindsight_api.engine.chunk_ids import build_chunk_id
 from hindsight_api.engine.consolidation.consolidator import (
     _apply_create_observation,
-    _embed_observation_text,
+    _embed_observation_texts,
 )
 from hindsight_api.engine.db_utils import acquire_with_retry
 from hindsight_api.engine.memories.base import MemoriesExtension
 from hindsight_api.engine.memories.postgres import PostgresMemories
+from hindsight_api.engine.retain import bank_utils
 from hindsight_api.engine.schema import fq_store_table
 from hindsight_api.engine.storage import bank_storage_prefix
 from hindsight_api.engine.transfer import import_documents
-from hindsight_api.engine.transfer.importer import _EMBED_BATCH_SIZE, _embed_in_batches, parse_archive
+from hindsight_api.engine.transfer.importer import (
+    _EMBED_BATCH_SIZE,
+    _embed_in_batches,
+    parse_archive,
+    parse_bank_archive,
+)
 from hindsight_api.engine.transfer.schema import (
     SCHEMA_VERSION,
     TransferCausalRelation,
@@ -41,37 +47,17 @@ from hindsight_api.engine.transfer.schema import (
     TransferObservationSource,
 )
 from hindsight_api.extensions import (
-    OperationValidatorExtension,
-    RecallContext,
-    ReflectContext,
-    RetainContext,
-    RetainResult,
+    BankWriteContext,
+    BankWriteOperation,
+    ImportArchiveDocument,
+    ImportContext,
+    OperationValidationError,
+    RetainSource,
     ValidationResult,
 )
 from hindsight_api.webhooks.manager import WebhookManager
-
-
-class _RetainResultCapture(OperationValidatorExtension):
-    """Records each RetainResult the engine reports via on_retain_complete.
-
-    The pre-operation validators are required by the abstract base; they always
-    accept so they don't interfere with the operations under test.
-    """
-
-    def __init__(self) -> None:
-        self.results: list[RetainResult] = []
-
-    async def validate_retain(self, ctx: RetainContext) -> ValidationResult:
-        return ValidationResult.accept()
-
-    async def validate_recall(self, ctx: RecallContext) -> ValidationResult:
-        return ValidationResult.accept()
-
-    async def validate_reflect(self, ctx: ReflectContext) -> ValidationResult:
-        return ValidationResult.accept()
-
-    async def on_retain_complete(self, result: RetainResult) -> None:
-        self.results.append(result)
+from tests.llm_trace_drain import drain_traces
+from tests.retain_result_capture import RetainResultCapture
 
 
 async def _seed_observation(*, pool, memory, bank_id, source_memory_ids, observation_text):
@@ -81,7 +67,7 @@ async def _seed_observation(*, pool, memory, bank_id, source_memory_ids, observa
     response into a single transaction (#3876) — so this seeds a fixture observation with the
     same pair of calls.
     """
-    embedding_str = await _embed_observation_text(memory, observation_text)
+    embedding_str = (await _embed_observation_texts(memory, [observation_text]))[observation_text]
     async with acquire_with_retry(pool) as conn:
         async with conn.transaction():
             return await _apply_create_observation(
@@ -301,6 +287,14 @@ async def test_documents_written_in_one_batch_keep_their_own_facts_chunks_and_ca
         await memory.delete_bank(dst, request_context=request_context)
 
 
+def test_every_dumped_table_has_an_export_order():
+    """_dump_bank_rows orders by _DUMP_ORDER_BY[table]; a carried table missing from it would
+    only fail at export time (#5998)."""
+    from hindsight_api.engine.transfer.export import _BANK_ROW_TABLES, _DUMP_ORDER_BY
+
+    assert set(_DUMP_ORDER_BY) == set(_BANK_ROW_TABLES)
+
+
 def test_export_bank_covers_schema():
     """Every bank-scoped table must be classified by export_bank — logical, carried,
     history, or explicitly skipped — so a future migration can't silently drop one."""
@@ -367,11 +361,11 @@ def test_remap_mental_model_evidence_updates_current_and_history():
 def test_topological_page_order_is_parent_first():
     """Nodes always sort so a parent precedes its children (self-FK safe)."""
     from hindsight_api.engine.transfer.importer import _topological_page_order
-    from hindsight_api.engine.transfer.schema import TransferKnowledgePage
+    from hindsight_api.engine.transfer.schema import TransferPage
 
     def _page(pid, parent):
         kind = "page" if pid.startswith("p") else "folder"
-        return TransferKnowledgePage(id=pid, parent_id=parent, kind=kind, name=pid)
+        return TransferPage(id=pid, parent_id=parent, kind=kind, name=pid)
 
     # Deliberately shuffled: child before parent, grandchild before both.
     pages = [_page("pC", "fB"), _page("fB", "fA"), _page("fA", None), _page("pRoot", None)]
@@ -385,14 +379,14 @@ def test_topological_page_order_tolerates_cycles_and_dangling_parents():
     """A cycle or missing parent (only possible in a corrupt export) is emitted
     rather than dropped, so the DB FK — not a silent loss — surfaces it."""
     from hindsight_api.engine.transfer.importer import _topological_page_order
-    from hindsight_api.engine.transfer.schema import TransferKnowledgePage
+    from hindsight_api.engine.transfer.schema import TransferPage
 
     cycle = [
-        TransferKnowledgePage(id="a", parent_id="b", kind="folder", name="a"),
-        TransferKnowledgePage(id="b", parent_id="a", kind="folder", name="b"),
+        TransferPage(id="a", parent_id="b", kind="folder", name="a"),
+        TransferPage(id="b", parent_id="a", kind="folder", name="b"),
     ]
     assert {p.id for p in _topological_page_order(cycle)} == {"a", "b"}
-    dangling = [TransferKnowledgePage(id="x", parent_id="missing", kind="page", name="x")]
+    dangling = [TransferPage(id="x", parent_id="missing", kind="page", name="x")]
     assert [p.id for p in _topological_page_order(dangling)] == ["x"]
 
 
@@ -1015,18 +1009,16 @@ async def test_bank_roundtrip_carries_mental_model_history(memory, request_conte
 @pytest.mark.asyncio
 @pytest.mark.memory_backend_incompatible
 async def test_bank_roundtrip_carries_knowledge_pages(memory, request_context):
-    """A whole-bank archive restores the Knowledge Pages tree — nested folders +
+    """A whole-bank archive restores the Pages tree — nested folders +
     pages, parent_id / mental_model_id / managed / sort_order preserved — and
     regenerates each backing mental model's embedding + lexical state on the
     target, so pages stay searchable after import (#3308, #3323)."""
     bank = _unique_bank("bank_kb")
     try:
         await memory.ensure_bank_profile(bank, request_context=request_context)
-        root = await memory.create_knowledge_folder(bank, "Runbooks", managed=True, request_context=request_context)
-        sub = await memory.create_knowledge_folder(
-            bank, "Billing", parent_id=root["id"], request_context=request_context
-        )
-        page = await memory.create_knowledge_page(
+        root = await memory.create_page_folder(bank, "Runbooks", managed=True, request_context=request_context)
+        sub = await memory.create_page_folder(bank, "Billing", parent_id=root["id"], request_context=request_context)
+        page = await memory.create_page(
             bank,
             name="Net-30 policy",
             source_query="what is our billing policy",
@@ -1035,11 +1027,19 @@ async def test_bank_roundtrip_carries_knowledge_pages(memory, request_context):
             request_context=request_context,
         )
         # A root-level page (NULL parent) exercises the non-nested path too.
-        await memory.create_knowledge_page(
+        await memory.create_page(
             bank,
             name="Overview",
             source_query="overview",
             content="Company overview and mission statement.",
+            request_context=request_context,
+        )
+        # A standalone model beside the pages: only it counts as a mental model (#5665).
+        await memory.create_mental_model(
+            bank_id=bank,
+            name="Coding preferences",
+            source_query="How does the user like code written?",
+            content="Functional style.",
             request_context=request_context,
         )
 
@@ -1048,10 +1048,8 @@ async def test_bank_roundtrip_carries_knowledge_pages(memory, request_context):
                 (n["id"], n["kind"], n["parent_id"], n["mental_model_id"], n["managed"], n["name"]) for n in nodes
             )
 
-        before = _tree(await memory.list_knowledge_nodes(bank, request_context=request_context))
-        before_search = await memory.search_knowledge_pages(
-            bank, "net-30 billing", limit=5, request_context=request_context
-        )
+        before = _tree(await memory.list_page_nodes(bank, request_context=request_context))
+        before_search = await memory.search_pages(bank, "net-30 billing", limit=5, request_context=request_context)
         assert any(r["id"] == page["id"] for r in before_search), "page should be searchable before export"
 
         from hindsight_api.engine.transfer import export_bank
@@ -1059,26 +1057,29 @@ async def test_bank_roundtrip_carries_knowledge_pages(memory, request_context):
         backend = await memory._get_backend()
         async with acquire_with_retry(backend) as conn:
             archive = await export_bank(conn, bank)
+        with zipfile.ZipFile(io.BytesIO(archive)) as zf:
+            manifest = parse_bank_archive(zf).manifest
+        assert manifest.mental_model_count == 1
+        assert manifest.knowledge_page_count == 4
         # Delete then restore into the same id — exact round-trip, no PK collisions.
         await memory.delete_bank(bank, request_context=request_context)
         result = await memory.import_bank_async(archive, request_context)
         assert result.knowledge_pages_imported == 4  # 2 folders + 2 pages
+        assert result.mental_models_imported == 1
 
         # Tree restored exactly: ids, parents, backing mental models, managed flag.
-        after = _tree(await memory.list_knowledge_nodes(bank, request_context=request_context))
+        after = _tree(await memory.list_page_nodes(bank, request_context=request_context))
         assert after == before
 
         # Backing mental models re-embedded on the target (no NULL vectors), so both
-        # the vector and lexical arms of knowledge search work again.
+        # the vector and lexical arms of page search work again.
         async with acquire_with_retry(backend) as conn:
             null_embeddings = await conn.fetchval(
                 f"SELECT count(*) FROM {fq_store_table('mental_models')} WHERE bank_id = $1 AND embedding IS NULL",
                 bank,
             )
         assert null_embeddings == 0, "restored mental models must be re-embedded"
-        after_search = await memory.search_knowledge_pages(
-            bank, "net-30 billing", limit=5, request_context=request_context
-        )
+        after_search = await memory.search_pages(bank, "net-30 billing", limit=5, request_context=request_context)
         assert any(r["id"] == page["id"] for r in after_search), "page must be searchable after import"
     finally:
         await memory.delete_bank(bank, request_context=request_context)
@@ -1114,6 +1115,27 @@ async def test_import_bank_refuses_existing_bank(memory, request_context):
             await memory.import_bank_async(archive, request_context)
     finally:
         await memory.delete_bank(bank, request_context=request_context)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("bad_target", ["b" * 300, "imp\nbad", "_reserved"], ids=["too-long", "newline", "underscore"])
+async def test_bank_import_refuses_an_invalid_new_bank_id(memory, request_context, bad_target):
+    """A restore applies the same id rules as a direct create, on both the HTTP submit and the
+    direct restore the admin CLI uses, and creates no bank (#5540)."""
+    source = _unique_bank("import_bad_id_src")
+    try:
+        await _retain(memory, source, "Alice works at Google.", request_context, "doc-1")
+        archive = await _export_bank_archive(memory, source)
+        with pytest.raises(OperationValidationError) as submitted:
+            await memory.submit_bank_import_async(source, archive, request_context, target_bank_id=bad_target)
+        assert submitted.value.status_code == 400
+        with pytest.raises(OperationValidationError) as restored:
+            await memory.import_bank_async(archive, request_context, target_bank_id=bad_target)
+        assert restored.value.status_code == 400
+        backend = await memory._get_backend()
+        assert await bank_utils.bank_exists(backend, bad_target) is False
+    finally:
+        await memory.delete_bank(source, request_context=request_context)
 
 
 @pytest.mark.asyncio
@@ -1484,18 +1506,79 @@ async def test_export_import_observations(memory, request_context):
 
 
 @pytest.mark.asyncio
+async def test_import_observations_in_bounded_batches(memory, request_context, monkeypatch):
+    """Observations go in one transaction per batch, and every batch is counted (#5418).
+
+    One insert for the whole set outgrew PostgreSQL's 1 GB message on a large bank.
+    """
+    from hindsight_api.engine.transfer import importer
+
+    src = _unique_bank("transfer_obs_batch_src")
+    dst = _unique_bank("transfer_obs_batch_dst")
+    try:
+        created = await _retain(memory, src, "Alice works at Google. Bob works at Microsoft.", request_context, "doc-1")
+        assert len(created) >= 2, f"setup: retain created {len(created)} facts, need at least 2"
+        backend = await memory._get_backend()
+        for index, text in enumerate(["Alice is employed.", "Bob is employed."]):
+            await _seed_observation(
+                pool=backend,
+                memory=memory,
+                bank_id=src,
+                source_memory_ids=[uuid.UUID(str(created[index]))],
+                observation_text=text,
+            )
+        archive = await memory.export_documents_async(src, request_context, include_observations=True)
+        exported = parse_archive(archive).manifest.observation_count
+        assert exported >= 2
+
+        monkeypatch.setattr(importer, "_OBSERVATION_BATCH_SIZE", 1)
+        result = await _import(memory, dst, archive, request_context)
+
+        assert result["observations_imported"] == exported
+        stored = await memory.list_memory_units(dst, fact_type="observation", request_context=request_context)
+        assert stored["total"] == exported
+    finally:
+        await memory.delete_bank(src, request_context=request_context)
+        await memory.delete_bank(dst, request_context=request_context)
+
+
+def test_document_batches_cap_documents_and_facts(monkeypatch):
+    """A batch closes at the document cap or the fact cap; a document over the fact cap rides alone."""
+    from hindsight_api.engine.transfer import importer
+
+    monkeypatch.setattr(importer, "_DOCUMENT_BATCH_SIZE", 3)
+    monkeypatch.setattr(importer, "_FACT_BATCH_SIZE", 10)
+
+    def doc(doc_id: str, facts: int) -> TransferDocument:
+        return TransferDocument(id=doc_id, facts=[TransferFact(text="f", fact_type="world")] * facts)
+
+    docs = [doc("a", 4), doc("b", 4), doc("c", 4), doc("d", 25), doc("e", 1), doc("f", 1), doc("g", 1), doc("h", 1)]
+    batches = [[document.id for document in batch] for batch in importer._document_batches(iter(docs))]
+
+    assert batches == [["a", "b"], ["c"], ["d"], ["e", "f", "g"], ["h"]]
+
+
+@pytest.mark.asyncio
 @pytest.mark.memory_backend_incompatible
 async def test_export_import_mental_models_and_knowledge_pages(memory, request_context):
     """The document-transfer flags carry optional bank knowledge into a target bank."""
-    source = _unique_bank("transfer_knowledge_src")
-    target = _unique_bank("transfer_knowledge_dst")
+    source = _unique_bank("transfer_pages_src")
+    target = _unique_bank("transfer_pages_dst")
     try:
         await _retain(memory, source, "Alice works at Google.", request_context, "doc-1")
-        page = await memory.create_knowledge_page(
+        page = await memory.create_page(
             source,
             name="Work policy",
             source_query="what is the work policy",
             content="People's workplaces are useful context.",
+            request_context=request_context,
+        )
+        # A standalone model next to the page: the counts keep the two apart (#5665).
+        await memory.create_mental_model(
+            bank_id=source,
+            name="Coding preferences",
+            source_query="How does the user like code written?",
+            content="Functional style.",
             request_context=request_context,
         )
 
@@ -1517,14 +1600,14 @@ async def test_export_import_mental_models_and_knowledge_pages(memory, request_c
         assert result["mental_models_imported"] == 1
         assert result["knowledge_pages_imported"] == 1
 
+        # Both rows arrive; only the standalone one counts as a mental model.
         mental_models = await memory.list_mental_models(target, with_staleness=True, request_context=request_context)
-        assert mental_models.total == 1
-        assert mental_models.items[0]["name"] == "Work policy"
-        nodes = await memory.list_knowledge_nodes(target, request_context=request_context)
+        assert {m["name"] for m in mental_models.items} == {"Work policy", "Coding preferences"}
+        standalone = await memory.list_mental_models(target, exclude_pages=True, request_context=request_context)
+        assert [m["name"] for m in standalone.items] == ["Coding preferences"]
+        nodes = await memory.list_page_nodes(target, request_context=request_context)
         assert [(node["name"], node["mental_model_id"]) for node in nodes] == [("Work policy", page["mental_model_id"])]
-        search_results = await memory.search_knowledge_pages(
-            target, "work policy", limit=5, request_context=request_context
-        )
+        search_results = await memory.search_pages(target, "work policy", limit=5, request_context=request_context)
         assert any(result["name"] == "Work policy" for result in search_results)
     finally:
         await memory.delete_bank(source, request_context=request_context)
@@ -1565,7 +1648,7 @@ async def test_import_fires_retain_complete_hook(memory, request_context):
     await _retain(memory, src, "Bob works at Microsoft.", request_context, "doc-2")
     archive = await memory.export_documents_async(src, request_context)
 
-    capture = _RetainResultCapture()
+    capture = RetainResultCapture()
     original_validator = memory._operation_validator
     memory._operation_validator = capture
     try:
@@ -1585,8 +1668,259 @@ async def test_import_fires_retain_complete_hook(memory, request_context):
             assert res.llm_output_tokens == 0
             assert res.llm_total_tokens == 0
             assert res.processed_content_tokens == 0
+            # ...which a re-retain the chunk dedup skipped also reports, so the
+            # result says it is an import, and carries the document's text.
+            assert res.source == RetainSource.IMPORT
+            assert res.contents[0]["content"] in ("Alice works at Google.", "Bob works at Microsoft.")
             # unit_ids are reported per content item, with the created facts.
             assert res.unit_ids and res.unit_ids[0]
+    finally:
+        memory._operation_validator = original_validator
+        await memory.delete_bank(src, request_context=request_context)
+        await memory.delete_bank(dst, request_context=request_context)
+
+
+class _ImportGateValidator(RetainResultCapture):
+    """Records every import gate call and refuses imports when told to."""
+
+    def __init__(self, *, refuse: bool = False) -> None:
+        super().__init__()
+        self.refuse = refuse
+        self.imports: list[ImportContext] = []
+
+    async def validate_import(self, ctx: ImportContext) -> ValidationResult:
+        self.imports.append(ctx)
+        if self.refuse:
+            return ValidationResult.reject("import not permitted", status_code=402)
+        return ValidationResult.accept()
+
+
+async def _export_bank_archive(memory, bank_id) -> bytes:
+    from hindsight_api.engine.transfer import export_bank
+
+    backend = await memory._get_backend()
+    async with acquire_with_retry(backend) as conn:
+        return await export_bank(conn, bank_id)
+
+
+@pytest.mark.asyncio
+async def test_retain_reports_retain_source(memory, request_context):
+    """An ordinary retain is reported as RETAIN, so only imports are marked IMPORT."""
+    bank = _unique_bank("transfer_source_retain")
+    capture = RetainResultCapture()
+    original_validator = memory._operation_validator
+    memory._operation_validator = capture
+    try:
+        await _retain(memory, bank, "Alice works at Google.", request_context, "doc-1")
+        assert [r.source for r in capture.results] == [RetainSource.RETAIN]
+    finally:
+        memory._operation_validator = original_validator
+        await memory.delete_bank(bank, request_context=request_context)
+
+
+@pytest.mark.asyncio
+async def test_bank_restore_reports_each_document_as_imported(memory, request_context):
+    """A whole-bank restore brings documents in just as a document import does, so it
+    reports them the same way: once each, as IMPORT, with zero tokens."""
+    source = _unique_bank("restore_hook_src")
+    target = _unique_bank("restore_hook_dst")
+    await _retain(memory, source, "Alice works at Google.", request_context, "doc-1")
+    await _retain(memory, source, "Bob works at Microsoft.", request_context, "doc-2")
+    archive = await _export_bank_archive(memory, source)
+
+    gate = _ImportGateValidator()
+    original_validator = memory._operation_validator
+    memory._operation_validator = gate
+    try:
+        submission = await memory.submit_bank_import_async(source, archive, request_context, target_bank_id=target)
+        status = await memory.get_operation_status(source, submission["operation_id"], request_context=request_context)
+        assert status["status"] == "completed", status
+
+        assert [(c.bank_id, sorted(d.document_id for d in c.documents)) for c in gate.imports] == [
+            (target, ["doc-1", "doc-2"])
+        ]
+        assert sorted(r.document_id for r in gate.results) == ["doc-1", "doc-2"]
+        for res in gate.results:
+            assert res.bank_id == target
+            assert res.source == RetainSource.IMPORT
+            assert res.llm_total_tokens == 0
+            assert res.processed_content_tokens == 0
+            assert res.unit_ids and res.unit_ids[0]
+    finally:
+        memory._operation_validator = original_validator
+        await memory.delete_bank(source, request_context=request_context)
+        await memory.delete_bank(target, request_context=request_context)
+
+
+@pytest.mark.asyncio
+async def test_clone_reports_nothing_as_imported(memory, request_context):
+    """A clone copies documents the tenant already has: it is neither gated nor reported
+    as an import, though it runs the same restore underneath."""
+    source = _unique_bank("clone_hook_src")
+    target = _unique_bank("clone_hook_dst")
+    await _retain(memory, source, "Alice works at Google.", request_context, "doc-1")
+
+    gate = _ImportGateValidator()
+    original_validator = memory._operation_validator
+    memory._operation_validator = gate
+    try:
+        submission = await memory.submit_bank_clone_async(source, target, request_context)
+        status = await memory.get_operation_status(source, submission["operation_id"], request_context=request_context)
+        assert status["status"] == "completed", status
+        clone_facts = await memory.list_memory_units(target, limit=100, request_context=request_context)
+        assert clone_facts["total"] > 0
+
+        assert gate.imports == []
+        assert gate.results == []
+    finally:
+        memory._operation_validator = original_validator
+        await memory.delete_bank(source, request_context=request_context)
+        await memory.delete_bank(target, request_context=request_context)
+
+
+@pytest.mark.asyncio
+# Cuts the clone's connections through Postgres's own session view.
+@pytest.mark.memory_backend_incompatible
+async def test_clone_survives_a_pooler_cutting_a_long_held_connection(memory, request_context, monkeypatch):
+    """A clone holds no transaction open across its reads, so a pooler cutting one fails nothing (#6666).
+
+    It used to read the whole source under one transaction. On a large bank that ran for
+    tens of minutes, a pooler or proxy with a connection-lifetime limit closed it, and every
+    retry failed the same way. Here, late in the read, every connection the clone has read
+    through is cut if it is still holding a transaction open — what such a pooler does.
+    """
+    from hindsight_api.engine.transfer import export as export_mod
+
+    source = _unique_bank("clone_cut_src")
+    target = _unique_bank("clone_cut_dst")
+    await _retain(memory, source, "Alice works at Google.", request_context, "doc-1")
+
+    read_pids: set[int] = set()
+    real_dump_bank_rows = export_mod._dump_bank_rows
+    real_load_pages = export_mod._load_pages
+
+    async def recording_dump_bank_rows(conn, table, bank_id):
+        read_pids.add(await conn.fetchval("SELECT pg_backend_pid()"))
+        return await real_dump_bank_rows(conn, table, bank_id)
+
+    async def cut_then_load_pages(conn, bank_id):
+        backend = await memory._get_backend()
+        async with acquire_with_retry(backend) as pooler:
+            await pooler.execute(
+                "SELECT pg_terminate_backend(pid) FROM pg_stat_activity "
+                "WHERE pid = ANY($1::int[]) AND state = 'idle in transaction'",
+                list(read_pids),
+            )
+        return await real_load_pages(conn, bank_id)
+
+    monkeypatch.setattr(export_mod, "_dump_bank_rows", recording_dump_bank_rows)
+    monkeypatch.setattr(export_mod, "_load_pages", cut_then_load_pages)
+    try:
+        submission = await memory.submit_bank_clone_async(source, target, request_context)
+        status = await memory.get_operation_status(source, submission["operation_id"], request_context=request_context)
+        assert status["status"] == "completed", status
+        assert read_pids, "the clone never read the bank's own rows"
+        source_facts = await memory.list_memory_units(source, limit=100, request_context=request_context)
+        clone_facts = await memory.list_memory_units(target, limit=100, request_context=request_context)
+        assert source_facts["total"] > 0
+        assert sorted(u["text"] for u in clone_facts["items"]) == sorted(u["text"] for u in source_facts["items"])
+    finally:
+        await memory.delete_bank(source, request_context=request_context)
+        await memory.delete_bank(target, request_context=request_context)
+
+
+@pytest.mark.asyncio
+async def test_import_gate_sees_the_archive_and_can_refuse_a_document_import(memory, request_context):
+    """The gate runs at submission with the archive's documents; a refusal reaches the
+    caller and nothing is queued or written."""
+    src = _unique_bank("import_gate_src")
+    dst = _unique_bank("import_gate_dst")
+    await _retain(memory, src, "Alice works at Google.", request_context, "doc-1")
+    archive = await memory.export_documents_async(src, request_context)
+
+    gate = _ImportGateValidator(refuse=True)
+    original_validator = memory._operation_validator
+    memory._operation_validator = gate
+    try:
+        with pytest.raises(OperationValidationError) as exc:
+            await memory.import_documents_async(dst, archive, request_context)
+        assert exc.value.status_code == 402
+        assert [(c.bank_id, c.documents) for c in gate.imports] == [
+            (dst, [ImportArchiveDocument(document_id="doc-1", content="Alice works at Google.")])
+        ]
+        assert gate.results == []
+        backend = await memory._get_backend()
+        async with acquire_with_retry(backend) as conn:
+            exists = await conn.fetchval(f"SELECT 1 FROM {fq_store_table('banks')} WHERE bank_id = $1", dst)
+        assert exists is None, "a refused import must not create the bank"
+    finally:
+        memory._operation_validator = original_validator
+        await memory.delete_bank(src, request_context=request_context)
+        await memory.delete_bank(dst, request_context=request_context)
+
+
+@pytest.mark.asyncio
+async def test_import_gate_can_refuse_a_bank_restore(memory, request_context):
+    """A refused restore never creates the target bank."""
+    source = _unique_bank("restore_gate_src")
+    target = _unique_bank("restore_gate_dst")
+    await _retain(memory, source, "Alice works at Google.", request_context, "doc-1")
+    archive = await _export_bank_archive(memory, source)
+
+    gate = _ImportGateValidator(refuse=True)
+    original_validator = memory._operation_validator
+    memory._operation_validator = gate
+    try:
+        with pytest.raises(OperationValidationError):
+            await memory.submit_bank_import_async(source, archive, request_context, target_bank_id=target)
+        assert [c.bank_id for c in gate.imports] == [target]
+        assert gate.results == []
+        backend = await memory._get_backend()
+        async with acquire_with_retry(backend) as conn:
+            exists = await conn.fetchval(f"SELECT 1 FROM {fq_store_table('banks')} WHERE bank_id = $1", target)
+        assert exists is None
+    finally:
+        memory._operation_validator = original_validator
+        await memory.delete_bank(source, request_context=request_context)
+
+
+class _ImportRejectingValidator(RetainResultCapture):
+    """Rejects bank writes to one bank, the way a bank-scoped API key policy would."""
+
+    def __init__(self, forbidden_bank: str) -> None:
+        super().__init__()
+        self.forbidden_bank = forbidden_bank
+        self.writes: list[BankWriteContext] = []
+
+    async def validate_bank_write(self, ctx: BankWriteContext) -> ValidationResult:
+        self.writes.append(ctx)
+        if ctx.bank_id == self.forbidden_bank:
+            return ValidationResult.reject("bank not permitted", status_code=403)
+        return ValidationResult.accept()
+
+
+@pytest.mark.asyncio
+async def test_import_into_existing_bank_runs_bank_write_validator(memory, request_context):
+    """Importing into a bank that already exists goes through validate_bank_write (#5137).
+
+    Before, only a brand-new bank was gated (by validate_create_bank), so a validator
+    scoping keys to banks never saw an import into someone else's existing bank.
+    """
+    src = _unique_bank("transfer_guard_src")
+    dst = _unique_bank("transfer_guard_dst")
+    await _retain(memory, src, "Alice works at Google.", request_context, "doc-1")
+    await _retain(memory, dst, "Bob works at Microsoft.", request_context, "doc-2")
+    archive = await memory.export_documents_async(src, request_context)
+
+    validator = _ImportRejectingValidator(forbidden_bank=dst)
+    original_validator = memory._operation_validator
+    memory._operation_validator = validator
+    try:
+        with pytest.raises(OperationValidationError) as exc:
+            await memory.import_documents_async(dst, archive, request_context)
+        assert exc.value.status_code == 403
+        assert [(w.bank_id, w.operation) for w in validator.writes] == [(dst, BankWriteOperation.IMPORT_DOCUMENTS)]
+        assert validator.results == []
     finally:
         memory._operation_validator = original_validator
         await memory.delete_bank(src, request_context=request_context)
@@ -1874,7 +2208,7 @@ async def test_import_rejects_invalid_on_conflict(memory, request_context):
             config=None,
             format_date_fn=memory._format_readable_date,
             bank_id="any-bank",
-            archive_bytes=buffer.getvalue(),
+            archive=buffer.getvalue(),
             on_conflict="bogus",
         )
 
@@ -2229,9 +2563,10 @@ class _StoreOwnedMemories:
     iter_transfer_documents = MemoriesExtension.iter_transfer_documents
     load_transfer_documents = MemoriesExtension.load_transfer_documents
     load_transfer_observations = MemoriesExtension.load_transfer_observations
-    dump_entity_maintenance_queue = MemoriesExtension.dump_entity_maintenance_queue
-    dump_archived_memories = MemoriesExtension.dump_archived_memories
+    iter_entity_maintenance_queue = MemoriesExtension.iter_entity_maintenance_queue
+    iter_archived_memories = MemoriesExtension.iter_archived_memories
     transfer_document_exists = MemoriesExtension.transfer_document_exists
+    transfer_documents_existing = MemoriesExtension.transfer_documents_existing
 
     def store_owned_for(self, bank_id: str) -> bool:
         return True
@@ -2265,7 +2600,7 @@ async def test_export_bank_asks_for_the_store_when_the_caller_did_not_pass_one(m
 
 
 @pytest.mark.asyncio
-async def test_resolve_target_id_asks_the_store_that_holds_the_document(monkeypatch):
+async def test_the_conflict_check_asks_the_store_that_holds_the_document(monkeypatch):
     """Every `on_conflict` mode depends on the existence check, and it was SQL-only.
 
     For a bank whose document store is external the SQL row is absent, so the check always said "no
@@ -2281,14 +2616,17 @@ async def test_resolve_target_id_asks_the_store_that_holds_the_document(monkeypa
 
     monkeypatch.setattr(memories_mod, "get_memories", lambda: store)
 
+    existing = await importer_mod._existing_document_ids(None, "bank-x", ["doc-1", "doc-absent"])
+    assert existing == {"doc-1"}
+
     # Present in the store: skip declines, new-id remaps, replace keeps the id.
-    assert await importer_mod._resolve_target_id(None, "bank-x", "doc-1", "skip") is None
-    remapped = await importer_mod._resolve_target_id(None, "bank-x", "doc-1", "new-id")
+    assert importer_mod._target_id_given("doc-1", "doc-1" in existing, "skip") is None
+    remapped = importer_mod._target_id_given("doc-1", "doc-1" in existing, "new-id")
     assert remapped not in (None, "doc-1")
-    assert await importer_mod._resolve_target_id(None, "bank-x", "doc-1", "replace") == "doc-1"
+    assert importer_mod._target_id_given("doc-1", "doc-1" in existing, "replace") == "doc-1"
 
     # Absent from the store: no conflict, the original id is used.
-    assert await importer_mod._resolve_target_id(None, "bank-x", "doc-absent", "skip") == "doc-absent"
+    assert importer_mod._target_id_given("doc-absent", "doc-absent" in existing, "skip") == "doc-absent"
 
 
 class _RecordingStoreOwned(_StoreOwnedMemories):
@@ -2333,7 +2671,8 @@ class _BankRowsOnlyConn:
 
     async def fetchval(self, sql: str, *args):
         self.fetched.append(sql)
-        return None
+        # The bank's own row exists (the export refuses a missing bank); nothing else does.
+        return 1 if sql.startswith("SELECT 1 FROM") and "banks" in sql else None
 
 
 class _FakeStoreOwned(_StoreOwnedMemories):
@@ -2423,9 +2762,43 @@ async def test_export_of_a_store_owned_bank_contains_its_memories():
 
     texts = [f["text"] for f in doc["facts"]]
     assert texts == ["the cause", "the effect"], texts
+    # Each fact names its id in this bank, so an import can repoint mental-model evidence at it.
+    assert [f["source_id"] for f in doc["facts"]] == ["unit-cause", "unit-effect"]
     # The entity name has to come back through the store's registry, not a SQL join.
     assert doc["facts"][0]["entities"] == ["Ada Lovelace"], doc["facts"][0]
     # And the causal edge has to survive as an ordinal into this document's fact list.
+    assert doc["facts"][1]["causal_relations"] == [{"relation_type": "caused_by", "target_fact_index": 0}]
+
+
+class _CountsItsScans(_FakeStoreOwned):
+    """Records the ``document_id`` every scan names, and answers a document scan with only that
+    document's memories, as a store does."""
+
+    def __init__(self):
+        super().__init__()
+        self.scanned: list[str | None] = []
+
+    async def scan_memories(self, *, bank_id, fact_types=None, page_token="", document_id=None, **_kw):
+        self.scanned.append(document_id)
+        page = await super().scan_memories(bank_id=bank_id, fact_types=fact_types, page_token=page_token)
+        if document_id is not None:
+            page.memories = [m for m in page.memories if m.document_id == document_id]
+        return page
+
+
+@pytest.mark.asyncio
+async def test_a_document_subset_export_reads_only_those_documents():
+    """Exporting named documents reads each of them, never a walk of every memory in the bank
+    that keeps the few belonging to them — on a large bank that walk is the whole export's cost."""
+    from hindsight_api.engine.transfer.export import export_documents
+
+    store = _CountsItsScans()
+    archive = await export_documents(None, "bank-x", [store._DOC_ID], memories=store)
+
+    assert store.scanned and None not in store.scanned, store.scanned
+    with zipfile.ZipFile(io.BytesIO(archive)) as zf:
+        doc = json.loads(zf.read(next(n for n in zf.namelist() if n.startswith("documents/"))))
+    assert [f["text"] for f in doc["facts"]] == ["the cause", "the effect"]
     assert doc["facts"][1]["causal_relations"] == [{"relation_type": "caused_by", "target_fact_index": 0}]
 
 
@@ -2434,7 +2807,7 @@ async def test_export_bank_of_a_store_owned_bank_carries_its_memories():
     """The whole-bank archive takes memories from the store and everything else from SQL.
 
     `export_bank` is a superset of the document export: only the memories move, while bank config,
-    mental models, directives, webhooks, knowledge pages and the history tails stay in Postgres for
+    mental models, directives, webhooks, pages and the history tails stay in Postgres for
     every deployment. Both halves are asserted, because routing all of it to the store would lose
     the config and routing none of it would lose the memories.
     """
@@ -2667,6 +3040,55 @@ async def test_restored_operations_log_cannot_re_run_the_source_bank_work(memory
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("renamed", [False, True])
+async def test_restored_failed_operation_keeps_its_record_but_not_its_task(memory, request_context, renamed):
+    """A failed operation restores as history only: its task is not carried, so it cannot be retried.
+
+    Its ``task_payload`` is the task the source bank ran. Retrying it in the copy would
+    re-run the source's work there, like the in-flight rows the restore already drops.
+    Covers a restore under the archive's own bank id (operation ids kept) and a renamed one.
+    """
+    from hindsight_api.engine.transfer import export_bank
+
+    source = _unique_bank("ops_failed_src")
+    target = _unique_bank("ops_failed_dst") if renamed else source
+    try:
+        await _retain(memory, source, "Frank plays the cello.", request_context, "doc-1")
+        backend = await memory._get_backend()
+        async with acquire_with_retry(backend) as conn:
+            await conn.execute(
+                f"INSERT INTO {fq_store_table('async_operations')} "
+                f"(operation_id, bank_id, operation_type, status, task_payload) "
+                f"VALUES ($1, $2, 'export_bank', 'failed', $3::jsonb)",
+                uuid.uuid4(),
+                source,
+                json.dumps({"type": "export_bank", "bank_id": "some-other-bank", "_schema": "public"}),
+            )
+            archive = await export_bank(conn, source, file_storage=memory._file_storage)
+        if not renamed:
+            await memory.delete_bank(source, request_context=request_context)
+
+        await memory.import_bank_async(archive, request_context, target_bank_id=target)
+
+        async with acquire_with_retry(backend) as conn:
+            row = await conn.fetchrow(
+                f"SELECT operation_id, task_payload FROM {fq_store_table('async_operations')} "
+                f"WHERE bank_id = $1 AND operation_type = 'export_bank' AND status = 'failed'",
+                target,
+            )
+        assert row is not None, "the failed operation is kept as the copy's history"
+        assert row["task_payload"] is None
+
+        with pytest.raises(OperationValidationError) as exc:
+            await memory.retry_operation(target, str(row["operation_id"]), request_context=request_context)
+        assert exc.value.status_code == 409
+    finally:
+        await memory.delete_bank(source, request_context=request_context)
+        if renamed:
+            await memory.delete_bank(target, request_context=request_context)
+
+
+@pytest.mark.asyncio
 # Seeds the attachment link with a raw INSERT that needs the document's SQL row.
 @pytest.mark.memory_backend_incompatible
 async def test_attachment_bytes_travel_with_the_bank(memory, request_context):
@@ -2749,6 +3171,51 @@ async def _seed_attachment(memory, bank_id: str, payload: bytes, attachment_hash
     return stored[0].storage_key
 
 
+@pytest.mark.asyncio
+# Forges the attachment's recorded size with a raw UPDATE: a real 4 GB blob is too big for a test.
+@pytest.mark.memory_backend_incompatible
+async def test_an_attachment_recorded_over_4_gb_is_written_as_zip64(memory, request_context):
+    """An attachment over 4 GB opens its entry as Zip64 instead of failing the export (#6745).
+
+    The entry header is sent before the bytes, so the recorded size is what decides it.
+    History tables grow without bound, so they are always Zip64; small attachments stay plain.
+    """
+    from hindsight_api.engine.transfer import TransferScope, export_bank
+
+    source = _unique_bank("att_z64_src")
+    target = _unique_bank("att_z64_dst")
+    payload = b"\x89PNG\r\n\x1a\n-small-bytes-big-recorded-size"
+    try:
+        await _retain(memory, source, "Grace shared a diagram.", request_context, "doc-1")
+        await _seed_attachment(memory, source, payload, "c" * 64)
+        await _seed_attachment(memory, source, payload + b"-plain", "d" * 64)
+        backend = await memory._get_backend()
+        async with acquire_with_retry(backend) as conn:
+            await conn.execute(
+                f"UPDATE {fq_store_table('attachments')} SET byte_size = $1 "
+                f"WHERE bank_id = $2 AND attachment_hash = $3",
+                0xFFFFFFFF + 1,
+                source,
+                "c" * 64,
+            )
+            archive = await export_bank(
+                conn, source, file_storage=memory._file_storage, scope=TransferScope(history=True)
+            )
+
+        with zipfile.ZipFile(io.BytesIO(archive)) as zf:
+            assert zf.testzip() is None
+            blobs = {zf.read(i.filename): i.extract_version for i in zf.infolist() if i.filename.startswith("blobs/")}
+            history = [i.extract_version for i in zf.infolist() if i.filename.startswith("history/")]
+        assert blobs == {payload: 45, payload + b"-plain": 20}
+        assert history and set(history) == {45}
+
+        result = await memory.import_bank_async(archive, request_context, target_bank_id=target)
+        assert result.attachments_imported == 2
+    finally:
+        await memory.delete_bank(source, request_context=request_context)
+        await memory.delete_bank(target, request_context=request_context)
+
+
 def _archive_entries(archive: bytes) -> dict[str, Any]:
     """Every entry of an archive, parsed where it is JSON; ``exported_at`` is the one field allowed to differ."""
     entries: dict[str, Any] = {}
@@ -2768,53 +3235,13 @@ def _archive_entries(archive: bytes) -> dict[str, Any]:
 @pytest.mark.asyncio
 # Seeds the attachment link with a raw INSERT that needs the document's SQL row.
 @pytest.mark.memory_backend_incompatible
-async def test_streamed_bank_archive_matches_the_built_one(memory, request_context):
-    """The streamed export and the clone's in-memory builder write the same archive.
-
-    They are two implementations of one format — the export streams, the clone
-    reads under one transaction and builds — so nothing else stops a section
-    added to one from being forgotten in the other.
-    """
-    from hindsight_api.engine.transfer import TransferScope, build_bank_archive, load_bank_export, stream_export_bank
-
-    bank = _unique_bank("parity")
-    try:
-        await _retain(memory, bank, "Grace shared a diagram of the Paris office.", request_context, "doc-1")
-        await _retain(memory, bank, "Alan moved to Berlin in 2021.", request_context, "doc-2")
-        await _seed_attachment(memory, bank, b"\x89PNG-parity", "b" * 64)
-        backend = await memory._get_backend()
-        scope = TransferScope(data=True, bank_config=True, history=True)
-        streamed = b"".join(
-            [
-                chunk
-                async for chunk in stream_export_bank(
-                    backend, bank, scope=scope, file_storage=memory._file_storage, batch_size=1
-                )
-            ]
-        )
-        async with acquire_with_retry(backend) as conn:
-            payload = await load_bank_export(conn, bank, scope=scope, file_storage=memory._file_storage)
-        built = await build_bank_archive(payload)
-
-        streamed_entries = _archive_entries(streamed)
-        assert streamed_entries == _archive_entries(built)
-        assert streamed_entries["manifest.json"]["document_count"] == 2
-        assert streamed_entries["manifest.json"]["attachment_count"] == 1
-        assert streamed_entries["blobs/000000.bin"] == b"\x89PNG-parity"
-    finally:
-        await memory.delete_bank(bank, request_context=request_context)
-
-
-@pytest.mark.asyncio
-# Seeds the attachment link with a raw INSERT that needs the document's SQL row.
-@pytest.mark.memory_backend_incompatible
-async def test_an_attachment_whose_bytes_are_gone_is_left_out_of_both_archives(memory, request_context):
+async def test_an_attachment_whose_bytes_are_gone_is_left_out_of_the_archive(memory, request_context):
     """A row that outlived its blob is dropped with a warning; the rest of the bank still exports.
 
     Before, the missing blob raised out of storage and failed the whole export —
     one lost file made a bank impossible to move.
     """
-    from hindsight_api.engine.transfer import TransferScope, build_bank_archive, load_bank_export, stream_export_bank
+    from hindsight_api.engine.transfer import stream_export_bank
 
     bank = _unique_bank("att_gone")
     try:
@@ -2828,16 +3255,11 @@ async def test_an_attachment_whose_bytes_are_gone_is_left_out_of_both_archives(m
         streamed = b"".join(
             [chunk async for chunk in stream_export_bank(backend, bank, file_storage=memory._file_storage)]
         )
-        async with acquire_with_retry(backend) as conn:
-            built = await build_bank_archive(
-                await load_bank_export(conn, bank, scope=TransferScope(), file_storage=memory._file_storage)
-            )
-        for archive in (streamed, built):
-            entries = _archive_entries(archive)
-            assert entries["manifest.json"]["attachment_count"] == 1
-            assert [a["attachment_hash"] for a in entries["attachments.json"]] == ["c" * 64]
-            assert entries[entries["attachments.json"][0]["entry"]] == b"kept-bytes"
-            assert entries["manifest.json"]["document_count"] == 1
+        entries = _archive_entries(streamed)
+        assert entries["manifest.json"]["attachment_count"] == 1
+        assert [a["attachment_hash"] for a in entries["attachments.json"]] == ["c" * 64]
+        assert entries[entries["attachments.json"][0]["entry"]] == b"kept-bytes"
+        assert entries["manifest.json"]["document_count"] == 1
     finally:
         await memory.delete_bank(bank, request_context=request_context)
 
@@ -3121,100 +3543,252 @@ async def test_a_copy_keeps_a_name_someone_chose(api_client, memory, request_con
         await memory.delete_bank(target, request_context=request_context)
 
 
-def test_archive_assembly_is_confined_to_threadable_builders():
-    """Every non-streamed ZIP is written by a plain function whose name starts with `_build_`.
+@pytest.mark.asyncio
+async def test_a_big_operation_log_moves_without_being_held_whole(memory, request_context):
+    """Export and import stream the operation log a page at a time (#5737).
 
-    Those are the ones the async wrappers hand to a worker thread. Both document
-    and whole-bank external exports stream directly via ZipStreamer, while internal
-    whole-bank archive assembly for clone_bank runs off the event loop via
-    _build_bank_archive_bytes under a single-transaction read snapshot.
+    Each table was read as one list and encoded as one string, so the export held the
+    rows, the JSON and its bytes at once — on a large bank that OOM-killed the API —
+    and the import then parsed the whole entry back into one list.
     """
-    import ast
-    from pathlib import Path
+    import tracemalloc
 
-    from hindsight_api.engine.transfer import export as export_module
+    from hindsight_api.engine.transfer import TransferScope, stream_export_bank
 
-    source = Path(export_module.__file__).read_text()
-    tree = ast.parse(source)
+    source, target = _unique_bank("big_oplog"), _unique_bank("big_oplog_copy")
+    rows, payload_bytes = 2000, 50_000
+    log_bytes = rows * payload_bytes
+    try:
+        await _retain(memory, source, "Alan moved to Berlin in 2021.", request_context, "doc-1")
+        backend = await memory._get_backend()
+        async with acquire_with_retry(backend) as conn:
+            await conn.executemany(
+                f"INSERT INTO {fq_store_table('async_operations')} "
+                f"(operation_id, bank_id, operation_type, status, task_payload) "
+                f"VALUES ($1, $2, 'retain', 'completed', $3::jsonb)",
+                [(uuid.uuid4(), source, json.dumps({"content": "x" * payload_bytes})) for _ in range(rows)],
+            )
 
-    offenders = []
-    builders = set()
-    for node in ast.walk(tree):
-        if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-            continue
-        if node.name.startswith("_build_"):
-            builders.add(node.name)
-            # A builder has to be callable from a thread, so it must not be async.
-            assert isinstance(node, ast.FunctionDef), f"{node.name} must be a plain def to run in a thread"
-            continue
-        body = ast.get_source_segment(source, node) or ""
-        if "zipfile.ZipFile(" in body:
-            offenders.append(node.name)
+        tracemalloc.start()
+        try:
+            # The payloads compress to almost nothing, so the archive itself barely counts.
+            archive = b"".join(
+                [chunk async for chunk in stream_export_bank(backend, source, scope=TransferScope(data=True))]
+            )
+            _, export_peak = tracemalloc.get_traced_memory()
+            tracemalloc.reset_peak()
+            result = await memory.import_bank_async(io.BytesIO(archive), request_context, target_bank_id=target)
+            _, import_peak = tracemalloc.get_traced_memory()
+        finally:
+            tracemalloc.stop()
 
-    assert offenders == [], f"archive written outside a threadable builder: {offenders}"
-    assert {"_build_bank_archive_bytes"} <= builders
-
-
-def test_the_engine_never_compresses_inside_a_read_transaction():
-    """No archive is built while a transaction is open.
-
-    Splitting load from build only helps if the callers keep them apart: moving
-    the build back inside the `async with conn.transaction()` block would pin a
-    pooled connection for the whole compression again, and would look perfectly
-    reasonable in review — which is why this is asserted structurally rather than
-    left to the next reader to notice.
-    """
-    import ast
-    from pathlib import Path
-
-    from hindsight_api.engine import memory_engine
-
-    source = Path(memory_engine.__file__).read_text()
-    tree = ast.parse(source)
-
-    def builds_an_archive(node: ast.AST) -> bool:
-        return any(
-            isinstance(inner, ast.Call) and getattr(inner.func, "id", "") == "build_bank_archive"
-            for inner in ast.walk(node)
-        )
-
-    offenders = []
-    for node in ast.walk(tree):
-        if not isinstance(node, (ast.With, ast.AsyncWith)):
-            continue
-        header = (ast.get_source_segment(source, node) or "").splitlines()[:1]
-        if header and ".transaction(" in header[0] and builds_an_archive(node):
-            offenders.append(f"line {node.lineno}: {header[0].strip()}")
-
-    assert offenders == [], f"archive built inside a transaction: {offenders}"
+        assert result.operations_imported >= rows
+        assert export_peak < log_bytes / 2, f"export peaked at {export_peak / 1e6:.0f} MB"
+        assert import_peak < log_bytes / 2, f"import peaked at {import_peak / 1e6:.0f} MB"
+    finally:
+        await memory.delete_bank(source, request_context=request_context)
+        await memory.delete_bank(target, request_context=request_context)
 
 
 @pytest.mark.asyncio
-async def test_bank_archive_builds_without_the_connection_that_read_it(memory, request_context):
-    """The compression runs after the read transaction is closed.
+async def test_paged_sections_survive_a_page_boundary(memory, request_context, monkeypatch):
+    """With one row per page, the entity queue and the curation archive still move whole (#5737).
 
-    Loading and building are separate calls precisely so a pooled connection is
-    not held for the length of a whole-bank DEFLATE. Building from a payload with
-    no connection in scope is what proves the two halves are actually independent.
+    Each is read a page at a time and written as one JSON array, so a dropped or
+    repeated row at a page boundary — or a stray separator — would show here.
     """
-    from hindsight_api.engine.transfer import build_bank_archive, load_bank_export
+    from hindsight_api.engine.transfer import export as export_module
+    from hindsight_api.engine.transfer import stream_export_bank
 
-    bank = _unique_bank("export_seam")
+    monkeypatch.setattr(export_module, "_ROW_PAGE", 1)
+    source, target = _unique_bank("paged_src"), _unique_bank("paged_dst")
     try:
-        await _retain(memory, bank, "Rosa sails dinghies.", request_context, "doc-1")
+        invalidated = []
+        for index, text in enumerate(("Helen owns a red bicycle.", "Marco lives in Rome.", "Ada studies Lisbon.")):
+            unit_ids = await _retain(memory, source, text, request_context, f"doc-{index}")
+            invalidated.append(str(unit_ids[0]))
+        for unit_id in invalidated:
+            await memory.update_memory_unit(
+                source, unit_id, state="invalidated", reason="retired", request_context=request_context
+            )
         backend = await memory._get_backend()
         async with acquire_with_retry(backend) as conn:
-            async with conn.transaction():
-                payload = await load_bank_export(bank_id=bank, conn=conn, file_storage=memory._file_storage)
+            # Seeded directly: nothing in the public API enqueues entity maintenance on demand.
+            await conn.execute(
+                f"INSERT INTO {fq_store_table('entity_maintenance_queue')} (bank_id, entity_id) "
+                f"SELECT bank_id, id FROM {fq_store_table('entities')} WHERE bank_id = $1 ON CONFLICT DO NOTHING",
+                source,
+            )
+            queued = await conn.fetchval(
+                f"SELECT count(*) FROM {fq_store_table('entity_maintenance_queue')} WHERE bank_id = $1", source
+            )
+        assert queued >= 2, "the bank needs entities on more than one page"
 
-        # The connection is back in the pool here.
-        archive = await build_bank_archive(payload)
+        archive = b"".join([chunk async for chunk in stream_export_bank(backend, source)])
+        entries = _archive_entries(archive)
+        assert len(entries["data/invalidated_memory_units.json"]) == len(invalidated)
+        assert entries["manifest.json"]["invalidated_memory_count"] == len(invalidated)
+        assert len(entries["data/entity_maintenance_queue.json"]) == queued
 
-        with zipfile.ZipFile(io.BytesIO(archive)) as zf:
-            names = set(zf.namelist())
-            manifest = TransferManifest.model_validate_json(zf.read("manifest.json"))
-        assert any(n.startswith("documents/") for n in names)
-        assert manifest.source_bank_id == bank
-        assert manifest.document_count == 1
+        result = await memory.import_bank_async(io.BytesIO(archive), request_context, target_bank_id=target)
+        assert result.invalidated_memories_imported == len(invalidated)
+        assert result.maintenance_queue_rows_imported >= queued
     finally:
-        await memory.delete_bank(bank, request_context=request_context)
+        await memory.delete_bank(source, request_context=request_context)
+        await memory.delete_bank(target, request_context=request_context)
+
+
+@pytest.mark.asyncio
+async def test_a_big_mental_model_history_moves_without_being_held_whole(memory, request_context):
+    """Export and import stream the mental-model history a page at a time (#6259).
+
+    Every refresh stores a full snapshot of the model, so a busy bank's history runs to
+    gigabytes; it was read as one list on export and parsed as one list on import, and
+    OOM-killed the API. The rows must also come back oldest-first, under the new bank.
+    """
+    import tracemalloc
+
+    from hindsight_api.engine.transfer import TransferScope, stream_export_bank
+
+    source, target = _unique_bank("big_mm_hist"), _unique_bank("big_mm_hist_copy")
+    rows, payload_bytes = 2000, 50_000
+    history_bytes = rows * payload_bytes
+    try:
+        await _retain(memory, source, "Alan moved to Berlin in 2021.", request_context, "doc-1")
+        await memory.create_mental_model(
+            source,
+            name="Moves",
+            source_query="where did Alan move",
+            content="Alan moved to Berlin.",
+            mental_model_id="mm-big",
+            request_context=request_context,
+        )
+        backend = await memory._get_backend()
+        async with acquire_with_retry(backend) as conn:
+            # Seeded directly: the refresh path caps the history, and a fast test can't run 2000 refreshes.
+            await conn.executemany(
+                f"INSERT INTO {fq_store_table('mental_model_history')} (mental_model_id, bank_id, content, changed_at) "
+                f"VALUES ('mm-big', $1, $2::jsonb, now())",
+                [(source, json.dumps({"previous_content": f"{seq:05d}" + "x" * payload_bytes})) for seq in range(rows)],
+            )
+
+        tracemalloc.start()
+        try:
+            # The snapshots compress to almost nothing, so the archive itself barely counts.
+            archive = b"".join(
+                [chunk async for chunk in stream_export_bank(backend, source, scope=TransferScope(data=True))]
+            )
+            _, export_peak = tracemalloc.get_traced_memory()
+            tracemalloc.reset_peak()
+            result = await memory.import_bank_async(io.BytesIO(archive), request_context, target_bank_id=target)
+            _, import_peak = tracemalloc.get_traced_memory()
+        finally:
+            tracemalloc.stop()
+
+        assert result.mental_model_history_imported == rows
+        assert export_peak < history_bytes / 2, f"export peaked at {export_peak / 1e6:.0f} MB"
+        assert import_peak < history_bytes / 2, f"import peaked at {import_peak / 1e6:.0f} MB"
+        # Newest first; every row shares one changed_at, so this order is the reassigned ids' tie-break.
+        history = await memory.get_mental_model_history(target, "mm-big", request_context=request_context)
+        assert [int(h["previous_content"][:5]) for h in history] == list(reversed(range(rows)))
+    finally:
+        await memory.delete_bank(source, request_context=request_context)
+        await memory.delete_bank(target, request_context=request_context)
+
+
+@pytest.mark.asyncio
+async def test_bank_import_checks_the_key_before_reading_the_archive(memory, request_context, monkeypatch):
+    """A caller whose key is refused gets nothing read out of their upload, not even the manifest."""
+    from hindsight_api.extensions.tenant import AuthenticationError
+
+    class _CountingArchive(io.BytesIO):
+        reads = 0
+
+        def read(self, *args):
+            type(self).reads += 1
+            return super().read(*args)
+
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr("manifest.json", b"{}")
+
+    async def refuse(_ctx):
+        raise AuthenticationError("bad key")
+
+    monkeypatch.setattr(memory, "_authenticate_tenant", refuse)
+    archive = _CountingArchive(buf.getvalue())
+    with pytest.raises(AuthenticationError):
+        await memory.submit_bank_import_async("any-bank", archive, request_context)
+    assert _CountingArchive.reads == 0
+
+
+def test_an_oversized_manifest_is_refused_without_unzipping_it():
+    """The manifest is a handful of counts: one that claims megabytes is not a transfer archive."""
+    from hindsight_api.engine.transfer.importer import read_bank_manifest
+
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr("manifest.json", b"{" + b" " * (2 * 1024 * 1024) + b"}")
+    with pytest.raises(ValueError, match="manifest.json is larger than"):
+        read_bank_manifest(buf.getvalue())
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("renamed", [False, True])
+async def test_restored_rows_land_in_the_restored_bank_whatever_the_archive_says(memory, request_context, renamed):
+    """Every restored row belongs to the bank being restored, under its own id or a new one.
+
+    The archive's rows are given other ``bank_id`` values (another bank, none) to show
+    the restore sets the bank itself rather than carrying it.
+    """
+    from hindsight_api.engine.transfer import export_bank
+
+    source = _unique_bank("rows_src")
+    other = _unique_bank("rows_other")
+    target = _unique_bank("rows_dst") if renamed else source
+    hook_url = "https://hooks.example.invalid/restored"
+    try:
+        await _retain(memory, other, "Grace keeps bees.", request_context, "doc-other")
+        await _retain(memory, source, "Frank plays the cello.", request_context, "doc-1")
+        await memory.create_directive(source, "kept", "Kept with its bank.", request_context=request_context)
+        await memory.create_webhook(
+            source,
+            webhook_id=uuid.uuid4(),
+            url=hook_url,
+            secret=None,
+            event_types=["retain.completed"],
+            enabled=True,
+            http_config_json="{}",
+            request_context=request_context,
+        )
+        backend = await memory._get_backend()
+        async with acquire_with_retry(backend) as conn:
+            archive = await export_bank(conn, source, file_storage=memory._file_storage)
+        await memory.delete_bank(source, request_context=request_context)
+
+        src = zipfile.ZipFile(io.BytesIO(archive))
+        out = io.BytesIO()
+        with zipfile.ZipFile(out, "w") as dst:
+            for name in src.namelist():
+                data = src.read(name)
+                if name in ("directives.json", "webhooks.json"):
+                    rows = json.loads(data)
+                    for row in rows:
+                        row["bank_id"] = other if name == "directives.json" else None
+                    data = json.dumps(rows).encode()
+                dst.writestr(name, data)
+
+        await memory.import_bank_async(out.getvalue(), request_context, target_bank_id=target)
+
+        restored = await memory.list_directives(target, request_context=request_context)
+        elsewhere = await memory.list_directives(other, request_context=request_context)
+        assert [d["name"] for d in restored.items] == ["kept"]
+        assert elsewhere.items == []
+        hooks = await memory.list_webhooks(target, request_context=request_context)
+        assert [h["url"] for h in hooks["items"]] == [hook_url]
+        async with acquire_with_retry(backend) as conn:
+            for_other = await backend.ops.get_webhooks_for_dispatch(conn, fq_store_table("webhooks"), other)
+        assert all(r["url"] != hook_url for r in for_other)
+    finally:
+        for bank in {source, target, other}:
+            await memory.delete_bank(bank, request_context=request_context)

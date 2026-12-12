@@ -2,26 +2,28 @@
 LLM wrapper for unified configuration across providers.
 """
 
+import copy
+import importlib.util
 import json
 import logging
 import re
 import time
-import uuid
+from collections.abc import Callable
 from contextlib import AsyncExitStack, asynccontextmanager
-from typing import TYPE_CHECKING, Any, Union
+from typing import TYPE_CHECKING, Any, TypeVar, Union
 
 from json_repair import repair_json
-from pydantic import BaseModel
+from pydantic import BaseModel, ValidationError
+from pydantic_core import ErrorDetails
 
 from .._cross_loop import CrossLoopSemaphore
-from .response_models import LLMCallResult
+from .response_models import LLMCallResult, TokenUsage
 
-# Vertex AI imports (conditional - for LLMProvider to pass credentials to GeminiLLM)
+# Vertex AI credentials (for LLMProvider to pass to GeminiLLM). Only checked for
+# here; google-auth is imported where a key is actually loaded, not on every start.
 try:
-    from google.oauth2 import service_account
-
-    VERTEXAI_AVAILABLE = True
-except ImportError:
+    VERTEXAI_AVAILABLE = importlib.util.find_spec("google.oauth2") is not None
+except ModuleNotFoundError:  # no `google` namespace package at all
     VERTEXAI_AVAILABLE = False
 
 from ..config import (
@@ -31,21 +33,24 @@ from ..config import (
     ENV_RETAIN_LLM_MAX_CONCURRENT,
     _get_raw_config,
 )
+from ..provider_auth import is_custom_llm_provider
+
+# Re-exported: this module is where callers have always imported it from.
+from ..provider_auth import requires_api_key as requires_api_key
 from .cache_affinity import parse_cache_affinity
 from .llm_interface import (
     LLM_TOOL_CHOICE_AUTO,
+    LLM_TOOL_CHOICE_REQUIRED,
     LLMInterface,
     LLMToolChoice,
     LLMToolChoiceMode,
     PromptCachePrefix,
+    ProviderUnavailableError,
 )
 from .llm_interface import (
     OutputTooLongError as OutputTooLongError,
 )
 from .llm_transport import configure_http_logging
-
-# Re-exported: this module is where callers have always imported it from.
-from .provider_auth import requires_api_key as requires_api_key
 
 if TYPE_CHECKING:
     from .multi_llm import MultiLLMProvider
@@ -105,8 +110,8 @@ def _build_per_op_semaphores() -> dict[str, CrossLoopSemaphore]:
 
 _per_op_llm_semaphores: dict[str, CrossLoopSemaphore] = _build_per_op_semaphores()
 
-# Call scopes the automatic mental-model refresh makes: the reflect pass itself, its
-# dry run, and the structured delta/retraction ops that follow it.
+# Operation labels (and call scopes) of the automatic mental-model refresh: the reflect
+# pass itself, its dry run, and the structured delta/retraction ops that follow it.
 _MENTAL_MODEL_REFRESH_SCOPES = (
     "refresh_mental_model",
     "dry_run_refresh_mental_model",
@@ -138,10 +143,19 @@ def _scope_to_operation(scope: str) -> str | None:
 def _semaphores_for_scope(scope: str) -> list[CrossLoopSemaphore]:
     """Return the semaphores a call with the given scope must acquire.
 
-    Always includes the global semaphore; includes the per-op semaphore when
-    one is configured for the scope's operation bucket.
+    Always includes the global semaphore; includes the per-op semaphore when one
+    is configured for the call's bucket — the refresh bucket when the call runs
+    under a refresh operation, otherwise the bucket of its scope.
     """
+    from .llm_trace import current_trace_context
+
+    # The refresh runs the reflect agent, whose calls are scoped reflect/
+    # reflect_tool_call/final_rewrite/...: classify by the operation the call runs
+    # under first, or those calls would land in the interactive reflect bucket (#5027).
+    trace_ctx = current_trace_context()
     op = _scope_to_operation(scope)
+    if trace_ctx is not None and trace_ctx.operation and trace_ctx.operation.startswith(_MENTAL_MODEL_REFRESH_SCOPES):
+        op = "mental_model_refresh"
     per_op = _per_op_llm_semaphores.get(op) if op is not None else None
     if per_op is None:
         return [_global_llm_semaphore]
@@ -157,11 +171,28 @@ async def _acquire_permits(stack: AsyncExitStack, scope: str) -> None:
     slow LLM call can be attributed to queueing rather than to the provider --
     the two are otherwise indistinguishable in the reported duration (#3881).
     """
-    from .llm_trace import record_queue_wait
+    from ..schema_context import get_current_bank_id, get_current_schema
+    from ..worker.background import in_background_task
+    from .llm_trace import current_call_metadata, current_trace_context, record_queue_wait
+    from .permit_wait import waiting_for_permit
 
+    # Calls from a background worker task yield the next free permit to any waiting
+    # live request.
+    background = in_background_task()
+    # Waiters take turns by tenant, then bank, so one bank's big document does not
+    # make every other bank's calls wait behind all of its chunks. Inside a bank, the
+    # document closest to done goes first.
+    tenant = get_current_schema()
+    trace_ctx = current_trace_context()
+    bank = (trace_ctx.bank_id if trace_ctx is not None else None) or get_current_bank_id()
+    call_meta = current_call_metadata()
+    document = call_meta.get("document_id") if call_meta else None
     queue_start = time.monotonic()
-    for sem in _semaphores_for_scope(scope):
-        await stack.enter_async_context(sem)
+    # Queued time is not this operation's work; time limits that opted in exclude it (#6140).
+    with waiting_for_permit():
+        for sem in _semaphores_for_scope(scope):
+            await sem.acquire(background=background, tenant=tenant, bank=bank, document=document)
+            stack.callback(sem.release)
     record_queue_wait(time.monotonic() - queue_start)
 
 
@@ -179,6 +210,8 @@ async def _attempt_permits(scope: str):
             # provider classifies the error and sleeps out its backoff. Suffix
             # the stage so `attempt=N` always means "permits held, request in
             # flight" (#3002); the next attempt re-stamps after re-acquiring.
+            # MemoryEngine.on_task_wall_timeout reads this suffix: a refresh cut off
+            # during a backoff does not pause automatic refresh (#5561).
             stage = get_stage()
             if stage is not None and not stage.endswith(".backoff"):
                 set_stage(f"{stage}.backoff")
@@ -429,10 +462,110 @@ def parse_llm_json(raw: str) -> Any:
         # failing loudly in that case rather than let an empty object masquerade
         # as a successful parse: callers (retry ladders, the #1833 fail-loud path)
         # rely on JSONDecodeError to retry or surface the failure.
-        repaired = repair_json(cleaned, return_objects=True)
+        #
+        # Repair the text as the model wrote it, not ``cleaned``. The escaping pass
+        # tracks string state by counting quotes, so one unescaped quote inside a
+        # value (Gemma 4: ``"... `cmd".",``) flips it, and every newline between
+        # later fields is escaped as if it were string content. The repair then sees
+        # one long string and returns the first fact plus a list of fragments, which
+        # retain drops as malformed (#6729). ``repair_json`` handles raw control
+        # characters on its own, and ``sanitize_value`` scrubs what it keeps.
+        repaired = repair_json(text, return_objects=True)
         if not repaired:
             raise
         return sanitize_value(repaired)
+
+
+ModelT = TypeVar("ModelT", bound=BaseModel)
+#: Pydantic error types for "wanted an array or object here".
+_CONTAINER_ERRORS = frozenset({"list_type", "dict_type", "model_type", "model_attributes_type", "tuple_type"})
+
+
+def validate_reply(model: type[ModelT], data: Any) -> ModelT:
+    """``model.model_validate(data)``, after decoding any array or object field the model sent as a JSON string.
+
+    Claude Haiku 5.5 on Bedrock opens a string where an array or object belongs and writes the
+    rest of the reply inside it: ``{"facts": "[{...}], \\"deletes\\": []}"}`` (#7075, and the same
+    habit as reflect's ``call``, #6956). Pydantic names each field that wanted an array or object and
+    got a string; only those are decoded, so a real string field is never touched. The string is read
+    as the rest of its parent object first, which gives back the siblings it swallowed (``deletes``
+    above); failing that, as one value with whatever trails it ignored. Anything else still raises.
+    """
+    copied = False
+    while True:
+        try:
+            return model.model_validate(data)
+        except ValidationError as exc:
+            errors = [e for e in exc.errors() if e["type"] in _CONTAINER_ERRORS]
+            if not errors:
+                raise
+            if not copied:  # decoded in place, so never on the caller's reply
+                data, copied = copy.deepcopy(data), True
+            decoded = [".".join(map(str, e["loc"])) for e in errors if _decode_stringified(data, e)]
+            if not decoded:
+                raise
+            logger.info(f"[{model.__name__}] decoded field(s) the model sent as a JSON string: {', '.join(decoded)}")
+
+
+def _decode_stringified(data: Any, error: ErrorDetails) -> bool:
+    """Decode, in place, the string a validation error points at. True when it changed ``data``."""
+    *path, key = error["loc"] or (None,)
+    parent = data
+    for step in path:
+        try:
+            parent = parent[step]
+        except (KeyError, IndexError, TypeError):
+            return False
+    if not isinstance(parent, dict | list) or isinstance(parent, list) and not isinstance(key, int):
+        return False
+    try:
+        value = parent[key]
+    except (KeyError, IndexError, TypeError):
+        return False
+    if not isinstance(value, str):
+        return False
+    decoder = json.JSONDecoder()
+    if isinstance(parent, dict) and isinstance(key, str):
+        try:
+            rest, _ = decoder.raw_decode("{" + json.dumps(key) + ": " + value.strip())
+        except json.JSONDecodeError:
+            pass
+        else:
+            parent[key] = rest[key]
+            for sibling, v in rest.items():
+                parent.setdefault(sibling, v)
+            return True
+    try:
+        decoded, _ = decoder.raw_decode(value.strip())
+    except json.JSONDecodeError:
+        return False
+    if not isinstance(decoded, dict | list):
+        return False
+    parent[key] = decoded
+    return True
+
+
+def reask_messages(messages: list[dict[str, Any]], reply: Any, correction: str) -> list[dict[str, Any]]:
+    """The request again, plus the refused reply and what was wrong with it: one re-ask.
+
+    Every structured call that re-asks after a bad reply (retain, consolidation, the
+    mental-model delta) goes through here. At a fixed low temperature an identical prompt
+    returns the identical bad reply (#3421), so the re-ask must change the input: it quotes
+    the reply and the errors. It appends and never rewrites, so the original request stays a
+    byte-identical prefix and the provider's prompt cache still covers it.
+
+    The reply goes back as text. A provider parses the body when the call set a
+    ``response_format`` (a dict under ``skip_validation``, a model otherwise), and a strict
+    request validator refuses anything but a string as ``content`` with a 422 (#4965).
+    Serialized, not stringified, so the model reads back the JSON it wrote.
+    """
+    if isinstance(reply, BaseModel):
+        text = reply.model_dump_json()
+    elif isinstance(reply, dict | list):
+        text = json.dumps(reply, ensure_ascii=False, default=str)
+    else:
+        text = "" if reply is None else str(reply)
+    return [*messages, {"role": "assistant", "content": text}, {"role": "user", "content": correction}]
 
 
 def _validate_ollama_num_ctx(value: Any) -> int | None:
@@ -444,6 +577,43 @@ def _validate_ollama_num_ctx(value: Any) -> int | None:
     if value < 1:
         raise ValueError(f"ollama_num_ctx must be >= 1, got {value}")
     return value
+
+
+def _create_custom_llm_provider(
+    *,
+    provider: str,
+    api_key: str,
+    base_url: str,
+    model: str,
+    reasoning_effort: str | None,
+    timeout: float | None,
+    extra_body: dict[str, Any] | None,
+    default_headers: dict[str, str] | None,
+) -> LLMInterface:
+    """Build the operator's own provider named by ``provider`` (``package.module:ClassName``).
+
+    The class must subclass ``LLMInterface``. It is constructed with keyword arguments
+    only: the ``LLMInterface.__init__`` ones plus ``extra_body`` and ``default_headers``,
+    so a subclass of ``OpenAICompatibleLLM`` takes them as-is and a direct
+    ``LLMInterface`` subclass receives the last two in ``**kwargs``.
+    """
+    # Lazy: the extensions package imports the engine.
+    from ..extensions.loader import ExtensionLoadError, resolve_class_path
+
+    try:
+        provider_class = resolve_class_path(provider, LLMInterface)
+    except ExtensionLoadError as e:
+        raise ValueError(f"Cannot load custom LLM provider {provider!r}: {e}") from e
+    return provider_class(
+        provider=provider,
+        api_key=api_key,
+        base_url=base_url,
+        model=model,
+        reasoning_effort=reasoning_effort,
+        timeout=timeout,
+        extra_body=extra_body,
+        default_headers=default_headers,
+    )
 
 
 def create_llm_provider(
@@ -467,7 +637,7 @@ def create_llm_provider(
     timeout: float | None = None,
     ollama_num_ctx: int | None = None,
     cache_affinity: str | None = None,
-    structured_output_forced_tool: bool = False,
+    structured_output_in_prompt: bool = False,
     # Appended rather than inserted: some callers still pass the older settings
     # positionally (guarded by the positional-compatibility tests in
     # tests/test_llm_wrapper.py), so a parameter added mid-list silently steals
@@ -507,10 +677,10 @@ def create_llm_provider(
             OpenAI-compatible wire format): "none" (default), "xai_conv_id",
             "openai_prompt_cache_key", or "auto". Providers on other branches do their own
             cache work or none at all. See ``engine/cache_affinity.py``.
-        structured_output_forced_tool: Ask the LiteLLM-backed providers (``litellm``,
-            ``litellmrouter``, ``bedrock``) for structured output via a forced tool call
+        structured_output_in_prompt: Give the LiteLLM-backed providers (``litellm``,
+            ``litellmrouter``, ``bedrock``) the structured-output schema in the prompt
             instead of ``response_format``. For backends that reject the response_format
-            route — see ``HINDSIGHT_API_LLM_STRUCTURED_OUTPUT_FORCED_TOOL``. Other
+            route — see ``HINDSIGHT_API_LLM_STRUCTURED_OUTPUT_IN_PROMPT``. Other
             providers ignore it.
         vertexai_project_id: Vertex AI project ID (for VertexAI provider).
         vertexai_region: Vertex AI region (for VertexAI provider).
@@ -529,22 +699,20 @@ def create_llm_provider(
     """
     ollama_num_ctx = _validate_ollama_num_ctx(ollama_num_ctx)
 
-    from .providers import (
-        AnthropicLLM,
-        ClaudeCodeLLM,
-        CodexLLM,
-        CursorLLM,
-        FireworksLLM,
-        GeminiLLM,
-        GitHubCopilotLLM,
-        LiteLLMLLM,
-        LiteLLMRouterLLM,
-        LlamaCppLLM,
-        MockLLM,
-        NoneLLM,
-        OpenAICompatibleLLM,
-        OpenAIResponsesLLM,
-    )
+    # Each provider (and its SDK) loads only when chosen; see providers/__init__.py.
+    from . import providers
+
+    if is_custom_llm_provider(provider):
+        return _create_custom_llm_provider(
+            provider=provider,
+            api_key=api_key,
+            base_url=base_url,
+            model=model,
+            reasoning_effort=reasoning_effort,
+            timeout=timeout,
+            extra_body=extra_body,
+            default_headers=default_headers,
+        )
 
     provider_lower = provider.lower()
     if provider_lower == "gemini":
@@ -555,7 +723,7 @@ def create_llm_provider(
         gemini_service_tier = None
 
     if provider_lower == "openai-codex":
-        return CodexLLM(
+        return providers.CodexLLM(
             provider=provider,
             api_key=api_key,
             base_url=base_url,
@@ -567,7 +735,17 @@ def create_llm_provider(
         )
 
     elif provider_lower == "cursor":
-        return CursorLLM(
+        return providers.CursorLLM(
+            provider=provider,
+            api_key=api_key,
+            base_url=base_url,
+            model=model,
+            reasoning_effort=reasoning_effort,
+            timeout=timeout,
+        )
+
+    elif provider_lower == "antigravity":
+        return providers.AntigravityLLM(
             provider=provider,
             api_key=api_key,
             base_url=base_url,
@@ -577,7 +755,7 @@ def create_llm_provider(
         )
 
     elif provider_lower == "claude-code":
-        return ClaudeCodeLLM(
+        return providers.ClaudeCodeLLM(
             provider=provider,
             api_key=api_key,
             base_url=base_url,
@@ -586,7 +764,7 @@ def create_llm_provider(
         )
 
     elif provider_lower == "github-copilot":
-        return GitHubCopilotLLM(
+        return providers.GitHubCopilotLLM(
             provider=provider,
             api_key=api_key,
             base_url=base_url,
@@ -596,7 +774,7 @@ def create_llm_provider(
         )
 
     elif provider_lower == "mock":
-        return MockLLM(
+        return providers.MockLLM(
             provider=provider,
             api_key=api_key,
             base_url=base_url,
@@ -605,7 +783,7 @@ def create_llm_provider(
         )
 
     elif provider_lower == "none":
-        return NoneLLM(
+        return providers.NoneLLM(
             provider=provider,
             api_key=api_key,
             base_url=base_url,
@@ -614,7 +792,7 @@ def create_llm_provider(
         )
 
     elif provider_lower in ("gemini", "vertexai"):
-        return GeminiLLM(
+        return providers.GeminiLLM(
             provider=provider,
             api_key=api_key,
             base_url=base_url,
@@ -631,7 +809,7 @@ def create_llm_provider(
         )
 
     elif provider_lower == "anthropic":
-        return AnthropicLLM(
+        return providers.AnthropicLLM(
             provider=provider,
             api_key=api_key,
             base_url=base_url,
@@ -643,7 +821,7 @@ def create_llm_provider(
         )
 
     elif provider_lower == "litellm":
-        return LiteLLMLLM(
+        return providers.LiteLLMLLM(
             provider=provider,
             api_key=api_key,
             base_url=base_url,
@@ -652,7 +830,7 @@ def create_llm_provider(
             extra_body=extra_body,
             default_headers=default_headers,
             timeout=timeout,
-            structured_output_forced_tool=structured_output_forced_tool,
+            structured_output_in_prompt=structured_output_in_prompt,
         )
 
     elif provider_lower == "litellmrouter":
@@ -663,7 +841,7 @@ def create_llm_provider(
                 "to a JSON object accepted by litellm.Router. "
                 "See https://docs.litellm.ai/docs/routing."
             )
-        return LiteLLMRouterLLM(
+        return providers.LiteLLMRouterLLM(
             provider=provider,
             api_key=api_key,
             base_url=base_url,
@@ -673,13 +851,13 @@ def create_llm_provider(
             extra_body=extra_body,
             default_headers=default_headers,
             timeout=timeout,
-            structured_output_forced_tool=structured_output_forced_tool,
+            structured_output_in_prompt=structured_output_in_prompt,
         )
 
     elif provider_lower == "bedrock":
         # Bedrock is a first-class alias backed by LiteLLM with auto-prefixed model names
         bedrock_model = model if model.startswith("bedrock/") else f"bedrock/{model}"
-        return LiteLLMLLM(
+        return providers.LiteLLMLLM(
             provider=provider,
             api_key=api_key,
             base_url=base_url,
@@ -689,14 +867,14 @@ def create_llm_provider(
             default_headers=default_headers,
             bedrock_service_tier=bedrock_service_tier,
             timeout=timeout,
-            structured_output_forced_tool=structured_output_forced_tool,
+            structured_output_in_prompt=structured_output_in_prompt,
         )
 
     elif provider_lower == "llamacpp":
         from ..config import get_config
 
         config = get_config()
-        return LlamaCppLLM(
+        return providers.LlamaCppLLM(
             provider=provider,
             api_key=api_key,
             base_url=base_url,
@@ -716,7 +894,7 @@ def create_llm_provider(
         # Fireworks online inference is OpenAI-compatible; FireworksLLM adds the
         # native (non-OpenAI) batch API on top. The existing LiteLLM
         # ``fireworks_ai/...`` online path (provider="litellm") is untouched.
-        return FireworksLLM(
+        return providers.FireworksLLM(
             provider=provider,
             api_key=api_key,
             base_url=base_url,
@@ -765,11 +943,26 @@ def create_llm_provider(
             timeout=timeout,
         )
 
+    elif provider_lower == "chatgpt":
+        # The public Responses API billed to a ChatGPT plan through OpenAI's
+        # Sign in with ChatGPT flow (credentials from `hindsight-admin chatgpt login`).
+        from hindsight_api.engine.providers.chatgpt_llm import ChatGPTLLM
+
+        return ChatGPTLLM(
+            provider=provider,
+            api_key=api_key,
+            base_url=base_url,
+            model=model,
+            reasoning_effort=reasoning_effort,
+            extra_body=extra_body,
+            timeout=timeout,
+        )
+
     elif provider_lower == "openai-responses":
         # OpenAI Responses API (/v1/responses). Unlike chat/completions, it
         # supports reasoning + function tools together, so reflect's tool loop
         # can run with a real reasoning_effort. See OpenAIResponsesLLM.
-        return OpenAIResponsesLLM(
+        return providers.OpenAIResponsesLLM(
             provider=provider,
             api_key=api_key,
             base_url=base_url,
@@ -797,7 +990,7 @@ def create_llm_provider(
         "atlas",
         "meta",
     ):
-        return OpenAICompatibleLLM(
+        return providers.OpenAICompatibleLLM(
             provider=provider,
             api_key=api_key,
             base_url=base_url,
@@ -848,7 +1041,7 @@ class LLMProvider:
         max_backoff: float | None = None,
         ollama_num_ctx: int | None = None,
         cache_affinity: str | None = None,
-        structured_output_forced_tool: bool = False,
+        structured_output_in_prompt: bool = False,
         # Appended rather than inserted — see the note on ``create_llm_provider``:
         # callers that pass these positionally would otherwise have one argument
         # land in the wrong slot.
@@ -900,9 +1093,9 @@ class LLMProvider:
                 ``max_retries``. ``None`` keeps each method's own fallback.
             max_backoff: Default maximum retry backoff (seconds), same resolution as
                 ``max_retries``. ``None`` keeps each method's own fallback.
-            structured_output_forced_tool: Structured output via a forced tool call
+            structured_output_in_prompt: The structured-output schema in the prompt
                 instead of ``response_format``, for the LiteLLM-backed providers - from
-                config (``HINDSIGHT_API_LLM_STRUCTURED_OUTPUT_FORCED_TOOL``).
+                config (``HINDSIGHT_API_LLM_STRUCTURED_OUTPUT_IN_PROMPT``).
             codex_home: Codex credentials directory for ``provider="openai-codex"`` — the
                 directory holding the ``auth.json`` this provider authenticates with. ``None``
                 uses the process-wide ``CODEX_HOME`` (else ``~/.codex``). Set it per member of a
@@ -916,7 +1109,8 @@ class LLMProvider:
         pure function of its arguments — which is what lets each member of a multi-LLM chain be
         configured independently.
         """
-        self.provider = provider.lower()
+        # A custom provider is a class path, and class names are case-sensitive.
+        self.provider = provider if is_custom_llm_provider(provider) else provider.lower()
         self.api_key = api_key
         self.base_url = base_url
         self.model = model
@@ -941,7 +1135,7 @@ class LLMProvider:
         self.gemini_service_tier = gemini_service_tier
         # Structured-output transport for the LiteLLM-backed providers. Used verbatim —
         # the caller resolves the server-level default, like the fields above.
-        self.structured_output_forced_tool = structured_output_forced_tool
+        self.structured_output_in_prompt = structured_output_in_prompt
         self.ollama_num_ctx = _validate_ollama_num_ctx(ollama_num_ctx)
         # Gemini safety settings (instance default; can be overridden per-request via context var)
         self.gemini_safety_settings = gemini_safety_settings
@@ -975,8 +1169,10 @@ class LLMProvider:
             "llamacpp",
             "vertexai",
             "openai-codex",
+            "chatgpt",
             "claude-code",
             "cursor",
+            "antigravity",
             "github-copilot",
             "mock",
             "none",
@@ -996,8 +1192,11 @@ class LLMProvider:
             "xai-oauth",
             "meta",
         ]
-        if self.provider not in valid_providers:
-            raise ValueError(f"Invalid LLM provider: {self.provider}. Must be one of: {', '.join(valid_providers)}")
+        if self.provider not in valid_providers and not is_custom_llm_provider(self.provider):
+            raise ValueError(
+                f"Invalid LLM provider: {self.provider}. Must be one of: {', '.join(valid_providers)}, "
+                "or package.module:ClassName for a custom provider."
+            )
 
         # Set default base URLs
         if not self.base_url:
@@ -1050,6 +1249,8 @@ class LLMProvider:
                         "Vertex AI service account auth requires 'google-auth' package. "
                         "Install with: pip install google-auth"
                     )
+                from google.oauth2 import service_account
+
                 vertexai_credentials = service_account.Credentials.from_service_account_file(
                     service_account_key,
                     scopes=["https://www.googleapis.com/auth/cloud-platform"],
@@ -1081,30 +1282,51 @@ class LLMProvider:
         router_config: dict[str, Any] | None = self.litellmrouter_config
 
         # Create provider implementation using factory
-        self._provider_impl = create_llm_provider(
-            provider=self.provider,
-            api_key=self.api_key,
-            base_url=self.base_url,
-            model=self.model,
-            reasoning_effort=self.reasoning_effort,
-            groq_service_tier=self.groq_service_tier,
-            openai_service_tier=self.openai_service_tier,
-            bedrock_service_tier=self.bedrock_service_tier,
-            gemini_service_tier=self.gemini_service_tier,
-            codex_home=self.codex_home,
-            extra_body=self.extra_body,
-            default_headers=self.default_headers,
-            vertexai_project_id=vertexai_project_id,
-            vertexai_region=vertexai_region,
-            vertexai_credentials=vertexai_credentials,
-            gemini_safety_settings=self.gemini_safety_settings,
-            prompt_cache_enabled=self.prompt_cache_enabled,
-            litellmrouter_config=router_config,
-            ollama_num_ctx=self.ollama_num_ctx,
-            timeout=self.timeout,
-            cache_affinity=self.cache_affinity,
-            structured_output_forced_tool=self.structured_output_forced_tool,
-        )
+        try:
+            self._provider_impl = create_llm_provider(
+                provider=self.provider,
+                api_key=self.api_key,
+                base_url=self.base_url,
+                model=self.model,
+                reasoning_effort=self.reasoning_effort,
+                groq_service_tier=self.groq_service_tier,
+                openai_service_tier=self.openai_service_tier,
+                bedrock_service_tier=self.bedrock_service_tier,
+                gemini_service_tier=self.gemini_service_tier,
+                codex_home=self.codex_home,
+                extra_body=self.extra_body,
+                default_headers=self.default_headers,
+                vertexai_project_id=vertexai_project_id,
+                vertexai_region=vertexai_region,
+                vertexai_credentials=vertexai_credentials,
+                gemini_safety_settings=self.gemini_safety_settings,
+                prompt_cache_enabled=self.prompt_cache_enabled,
+                litellmrouter_config=router_config,
+                ollama_num_ctx=self.ollama_num_ctx,
+                timeout=self.timeout,
+                cache_affinity=self.cache_affinity,
+                structured_output_in_prompt=self.structured_output_in_prompt,
+            )
+        except ProviderUnavailableError as e:
+            from .providers.none_llm import UnavailableLLM
+
+            # A missing or revoked sign-in must not stop the server: build a member
+            # that fails every call instead, so a failover chain moves on to its next
+            # member and recall keeps working (#6095). Bad configuration still raises.
+            logger.warning(
+                "LLM %s/%s is unavailable and will fail every call until it is fixed and the server restarted: %s",
+                self.provider,
+                self.model,
+                e,
+            )
+            self._provider_impl = UnavailableLLM(
+                e,
+                provider=self.provider,
+                api_key=self.api_key,
+                base_url=self.base_url,
+                model=self.model,
+                reasoning_effort=self.reasoning_effort,
+            )
 
         # Backward compatibility: Keep mock provider properties
         self._mock_calls: list[dict] = []
@@ -1222,6 +1444,52 @@ class LLMProvider:
         skip_validation: bool = False,
         strict_schema: bool | None = None,
         prompt_cache: PromptCachePrefix | None = None,
+        accept_reply: Callable[[LLMCallResult], bool] | None = None,
+    ) -> LLMCallResult:
+        """Make an LLM API call with retry logic — see ``_call`` for the arguments.
+
+        ``accept_reply`` is for a fallback chain (``MultiLLMProvider``), which asks its
+        next member when it returns False. A single provider has no other member to ask,
+        so it ignores the check and the caller handles the reply itself.
+
+        An installed LLM request extension decides first how the call is sent: its
+        credentials, or a different LLM altogether, which then runs the call in this
+        one's place. Decided before anything else so a refused call creates nothing
+        (e.g. a provider-side prompt cache) on the way to being refused.
+        """
+        from ..extensions.llm_request import bind_llm_request
+
+        bound = await bind_llm_request(self)
+        try:
+            return await (bound.llm or self)._call(
+                messages=messages,
+                response_format=response_format,
+                max_completion_tokens=max_completion_tokens,
+                temperature=temperature,
+                scope=scope,
+                max_retries=max_retries,
+                initial_backoff=initial_backoff,
+                max_backoff=max_backoff,
+                skip_validation=skip_validation,
+                strict_schema=strict_schema,
+                prompt_cache=prompt_cache,
+            )
+        finally:
+            bound.reset()
+
+    async def _call(
+        self,
+        messages: list[dict[str, str]],
+        response_format: Any | None = None,
+        max_completion_tokens: int | None = None,
+        temperature: float | None = None,
+        scope: str = "memory",
+        max_retries: int | None = None,
+        initial_backoff: float | None = None,
+        max_backoff: float | None = None,
+        skip_validation: bool = False,
+        strict_schema: bool | None = None,
+        prompt_cache: PromptCachePrefix | None = None,
     ) -> LLMCallResult:
         """
         Make an LLM API call with retry logic.
@@ -1311,8 +1579,6 @@ class LLMProvider:
             set_response_usage,
         )
 
-        cached_prefix = await self._cached_prefix_for(prompt_cache) if prompt_cache is not None else None
-
         call_start = time.monotonic()
         request_token = set_request_context(
             _request_params(
@@ -1326,6 +1592,7 @@ class LLMProvider:
         # hand so the error path below can attach it if parsing/validation fails.
         usage_token = set_response_usage(None)
         try:
+            cached_prefix = await self._cached_prefix_for(prompt_cache) if prompt_cache is not None else None
             # Providers that own retry loops acquire the shared permits for each
             # upstream attempt so backoff never occupies request capacity.
             attempt_gated = self._provider_impl.supports_attempt_scoped_concurrency()
@@ -1360,10 +1627,12 @@ class LLMProvider:
                         **cache_kwarg,
                         **attempt_kwarg,
                     )
-                except Exception as e:
+                except BaseException as e:
                     # The provider call may have succeeded (and incurred token
                     # cost) before local parsing/validation raised; attach the
                     # provider-reported usage to the error trace when available.
+                    # BaseException so a cancelled call (client gone mid-reflect)
+                    # still leaves a span; it is re-raised unchanged (#6624).
                     usage = current_response_usage()
                     get_span_recorder().record_llm_call(
                         provider=self.provider,
@@ -1408,12 +1677,159 @@ class LLMProvider:
         max_retries: int | None = None,
         initial_backoff: float | None = None,
         max_backoff: float | None = None,
+        tool_choice: LLMToolChoice = LLM_TOOL_CHOICE_REQUIRED,
+        declared_tools: list[dict[str, Any]] | None = None,
+        strict_schema: bool = True,
+        accept_reply: Callable[["LLMToolCallResult"], bool] | None = None,
+    ) -> "LLMToolCallResult":
+        """One turn of a tool-using conversation: the call the model makes next.
+
+        ``accept_reply`` is for a fallback chain, as on ``call``: a single provider has
+        no other member to ask, so it ignores it.
+
+        Made through ``call`` with a response schema, for every provider — no provider is
+        sent ``tools`` or ``tool_choice`` (see ``providers/tools_via_schema.py``). ``tool_choice``
+        names the function this turn must call, or leaves the model to pick one (``auto`` and
+        ``required`` both mean "exactly one"). ``messages`` may hold earlier calls
+        (``tool_calls`` on an assistant turn) and their results (``role: tool``).
+
+        ``declared_tools`` are the functions described in the system prompt, when they are
+        not just ``tools`` (the ones this turn may call): declaring the same functions on
+        every turn of a conversation keeps its prompt prefix, and the provider's cache of
+        it, the same while a turn narrows what it may call.
+
+        ``strict_schema`` holds the reply to the schema with the provider's grammar; ``False``
+        sends it the soft way (in the prompt), for models that run away under the grammar.
+        """
+        from .llm_trace import SchemaToolTurn, reset_schema_tool_turn, set_schema_tool_turn
+        from .providers import tools_via_schema
+        from .providers.mock_llm import MockLLM
+        from .response_models import LLMToolCallResult
+
+        if isinstance(self._provider_impl, MockLLM):
+            # The test double scripts calls directly; it sends nothing anywhere.
+            return await self._call_with_tools(
+                messages=messages,
+                tools=tools,
+                max_completion_tokens=max_completion_tokens,
+                temperature=temperature,
+                scope=scope,
+                max_retries=max_retries,
+                initial_backoff=initial_backoff,
+                max_backoff=max_backoff,
+                tool_choice=tool_choice,
+            )
+        declared = declared_tools or tools
+        # Claude keeps a cached prefix only while the reply schema stays the same, so there every
+        # turn is held to "one of the declared functions" and a forced or narrowed turn is checked
+        # below instead: with a schema per turn kind, no reflect turn read a cache back on Bedrock.
+        # Elsewhere a forced turn keeps its own schema, which small models need to follow it
+        # (Gemma 4 made 1/12 forced searches without it, see tools_via_schema).
+        # The price on Claude: the reply schema no longer holds a turn's own limits. A forced or
+        # narrowed turn is checked below, and the closing ``done``'s cited-handle limits
+        # (reflect's ``_with_cited_handles``) go: an invented handle is dropped when the answer
+        # is read (``_cited_ids``), and a reply that runs to the token cap fails the closing
+        # call, which falls back to the standalone synthesis prompt.
+        shared_shape = self._provider_impl.caches_marked_prefix()
+        reply_choice = LLM_TOOL_CHOICE_REQUIRED if shared_shape else tool_choice
+        held = tools_via_schema.response_schema(declared if shared_shape else tools, reply_choice)
+        request = tools_via_schema.turn_request(tools, tool_choice, as_call=shared_shape)
+        if shared_shape:
+            text_messages = tools_via_schema.with_cached_turn_request(
+                tools_via_schema.as_text_messages(messages, declared, keep_parts=True), request
+            )
+        else:
+            text_messages = tools_via_schema.as_text_messages(
+                [*messages, {"role": "user", "content": request}], declared
+            )
+        # The model-call record is built inside ``call``: bound here, it carries the turn's calls.
+        turn_token = set_schema_tool_turn(SchemaToolTurn(tools=tools, tool_choice=tool_choice))
+        usage = TokenUsage()  # a correction is billed too
+        try:
+            for correction in range(2):
+                for attempt in range(2):
+                    try:
+                        result = await self.call(
+                            messages=text_messages,
+                            response_format=tools_via_schema.schema_format(held),
+                            max_completion_tokens=max_completion_tokens,
+                            temperature=temperature,
+                            scope=scope,
+                            max_retries=max_retries,
+                            initial_backoff=initial_backoff,
+                            max_backoff=max_backoff,
+                            skip_validation=True,
+                            strict_schema=strict_schema,
+                        )
+                        break
+                    except OutputTooLongError:
+                        # A held reply that loops (whitespace, a digit run) until the cap is a sampling
+                        # accident: one more sample came back whole in every case measured on Gemma 4.
+                        if attempt:
+                            raise
+                        logger.warning(f"[{scope}] schema reply hit the token cap; sampling once more")
+                    except json.JSONDecodeError as exc:
+                        # Prose where the schema asked for JSON, after the provider's own retries: a
+                        # model that does not follow the schema. A turn with no call, as a prose reply
+                        # always was, so the caller can say the model is the problem (reflect raises
+                        # ReflectToolCallError on a first turn) rather than fail on a parse error.
+                        logger.warning(f"[{scope}] reply did not follow the response schema: {exc}")
+                        # The prose rides as content, so the error can quote what the model said.
+                        return LLMToolCallResult(content=exc.doc or None, tool_calls=[], finish_reason="stop")
+                usage = usage + result.usage
+                reply = (
+                    result.content
+                    if isinstance(result.content, str)
+                    else json.dumps(result.content, ensure_ascii=False)
+                )
+                tool_calls = tools_via_schema.calls_from_reply(reply, tools, reply_choice)
+                violation = tools_via_schema.reply_violation(reply, tool_calls, tools)
+                forced = tool_choice.function_name
+                if violation is None and forced is not None and tool_calls[0].name != forced:
+                    violation = f"this turn must call `{forced}`, not `{tool_calls[0].name}`"
+                if violation is None:
+                    break
+                if correction:
+                    # Corrected once and still wrong: a model (or endpoint) that does not follow
+                    # the schema. A turn with no call, so the caller reports that, not a missing answer.
+                    logger.warning(f"[{scope}] reply broke the response schema after a correction: {violation}")
+                    tool_calls = []
+                    break
+                logger.warning(f"[{scope}] reply broke the response schema, asking once more: {violation}")
+                text_messages = [
+                    *text_messages,
+                    {"role": "assistant", "content": reply},
+                    {
+                        "role": "user",
+                        "content": f"That reply does not fit the required format: {violation}. " + request,
+                    },
+                ]
+        finally:
+            reset_schema_tool_turn(turn_token)
+        return LLMToolCallResult(
+            content=None if tool_calls else reply,
+            tool_calls=tool_calls,
+            finish_reason="tool_calls" if tool_calls else "stop",
+            input_tokens=usage.input_tokens,
+            output_tokens=usage.output_tokens,
+            cached_tokens=usage.cached_tokens,
+            thoughts_tokens=usage.thoughts_tokens,
+        )
+
+    async def _call_with_tools(
+        self,
+        messages: list[dict[str, Any]],
+        tools: list[dict[str, Any]],
+        max_completion_tokens: int | None = None,
+        temperature: float | None = None,
+        scope: str = "tools",
+        max_retries: int | None = None,
+        initial_backoff: float | None = None,
+        max_backoff: float | None = None,
         tool_choice: LLMToolChoice = LLM_TOOL_CHOICE_AUTO,
-        cached_prefix: str | None = None,
-        cached_prefix_message_count: int = 0,
     ) -> "LLMToolCallResult":
         """
-        Make an LLM API call with tool/function calling support.
+        The mock provider's scripted tool call, with the wrapper's permits and tracing.
 
         Args:
             messages: List of message dicts. Can include tool results with role='tool'.
@@ -1484,15 +1900,6 @@ class LLMProvider:
                     # `attempt=N` stamp (see call() above, #3002).
                     set_stage(base_stage)
 
-                # cached_prefix is only set for providers that returned a handle
-                # from get_or_create_cached_prefix() / create_incremental_cache();
-                # forward it (plus how many leading messages it covers) only when
-                # present so non-caching providers keep their signature.
-                cache_kwarg = (
-                    {"cached_prefix": cached_prefix, "cached_prefix_message_count": cached_prefix_message_count}
-                    if cached_prefix is not None
-                    else {}
-                )
                 try:
                     # Delegate to provider implementation
                     attempt_kwarg = {"attempt_context": lambda: _attempt_permits(scope)} if attempt_gated else {}
@@ -1506,13 +1913,14 @@ class LLMProvider:
                         initial_backoff=initial_backoff,
                         max_backoff=max_backoff,
                         tool_choice=tool_choice,
-                        **cache_kwarg,
                         **attempt_kwarg,
                     )
-                except Exception as e:
+                except BaseException as e:
                     # The provider call may have succeeded (and incurred token
                     # cost) before local parsing/validation raised; attach the
                     # provider-reported usage to the error trace when available.
+                    # BaseException so a cancelled call (client gone mid-reflect)
+                    # still leaves a span; it is re-raised unchanged (#6624).
                     usage = current_response_usage()
                     get_span_recorder().record_llm_call(
                         provider=self.provider,
@@ -1676,21 +2084,9 @@ class LLMProvider:
             A ``ConfiguredLLMProvider`` that delegates to this provider with
             the supplied config applied.
         """
-        trace_ctx = None
-        if bank_id is not None or operation is not None or metadata:
-            from .llm_trace import LLMTraceContext
+        from .llm_trace import operation_trace_context
 
-            # One trace + operation span per with_config() call — i.e. per
-            # operation invocation. Every LLM call made through this wrapper
-            # shares them, so a reflect/retain/consolidation run groups its
-            # calls as parent (operation) → children (LLM calls).
-            trace_ctx = LLMTraceContext(
-                bank_id=bank_id,
-                operation=operation,
-                metadata=dict(metadata or {}),
-                trace_id=str(uuid.uuid4()),
-                operation_span_id=str(uuid.uuid4()),
-            )
+        trace_ctx = operation_trace_context(bank_id, operation, metadata)
         return ConfiguredLLMProvider(self, config.llm_gemini_safety_settings, trace_ctx)
 
     async def cleanup(self) -> None:
@@ -1746,7 +2142,7 @@ class LLMProvider:
             vertexai_region=config.llm_vertexai_region,
             vertexai_service_account_key=config.llm_vertexai_service_account_key,
             timeout=config.llm_timeout,
-            structured_output_forced_tool=config.llm_structured_output_forced_tool,
+            structured_output_in_prompt=config.llm_structured_output_in_prompt,
         )
 
 

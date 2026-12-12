@@ -9,6 +9,7 @@ const TAGS_MATCH_MODES = new Set(["any", "all", "any_strict", "all_strict", "exa
 // Time axes accepted by list_documents. Validated here rather than passed through so a
 // typo is a dropped parameter, not a 422 from the dataplane.
 type TimeField = "created_at" | "updated_at";
+type TagsMatch = "any" | "all" | "any_strict" | "all_strict" | "exact";
 const TIME_FIELDS = new Set<string>(["created_at", "updated_at"]);
 
 export async function GET(request: NextRequest) {
@@ -32,13 +33,16 @@ export async function GET(request: NextRequest) {
   const q = searchParams.get("q") || undefined;
   const limit = searchParams.get("limit") ? Number(searchParams.get("limit")) : undefined;
   const offset = searchParams.get("offset") ? Number(searchParams.get("offset")) : undefined;
+  const cursor = searchParams.get("cursor") || undefined;
   const tagList = searchParams.getAll("tags").filter((tag) => tag.length > 0);
   const tags = tagList.length > 0 ? tagList : undefined;
   // Only forward tags_match alongside tags — on its own it would override the
   // dataplane default for an unfiltered listing.
   const tagsMatchParam = searchParams.get("tags_match");
   const tagsMatch =
-    tags && tagsMatchParam && TAGS_MATCH_MODES.has(tagsMatchParam) ? tagsMatchParam : undefined;
+    tags && tagsMatchParam && TAGS_MATCH_MODES.has(tagsMatchParam)
+      ? (tagsMatchParam as TagsMatch)
+      : undefined;
 
   const timeFieldParam = searchParams.get("time_field");
   // Set.has() does not narrow, so the cast is what carries the check into the type.
@@ -60,6 +64,7 @@ export async function GET(request: NextRequest) {
       end_date: endDate,
       limit,
       offset,
+      cursor,
     },
   });
   return respondWithSdk(response, "Failed to fetch documents", { request });
